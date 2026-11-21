@@ -1,6 +1,8 @@
 LIBRARY()
 
 SRCS(
+    cache/cache_space.cpp
+    cache/cache_space_resize.cpp
     cache/cache_thread.cpp
     cache/cache_accounting.cpp
     cache/cache_memory.cpp
