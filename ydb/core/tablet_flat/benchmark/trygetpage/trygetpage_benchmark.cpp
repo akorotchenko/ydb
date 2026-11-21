@@ -1,14 +1,20 @@
 #include <benchmark/benchmark.h>
 
+#include <ydb/core/tablet_flat/cache/cache.h>
+#include <ydb/core/tablet_flat/flat_database.h>
 #include <ydb/core/tablet_flat/flat_executor_tx_env.h>
 #include <ydb/core/tablet_flat/flat_page_conf.h>
 #include <ydb/core/tablet_flat/flat_part_iter.h>
 #include <ydb/core/tablet_flat/flat_part_store.h>
+#include <ydb/core/tablet_flat/flat_part_store_cache.h>
 #include <ydb/core/tablet_flat/flat_sausage_packet.h>
 #include <ydb/core/tablet_flat/flat_sausage_record.h>
+#include <ydb/core/tablet_flat/flat_sausagecache.h>
+#include <ydb/core/tablet_flat/test/libs/table/cache_context.h>
 #include <ydb/core/tablet_flat/test/libs/table/test_writer.h>
 
 #include <algorithm>
+#include <bit>
 #include <numeric>
 #include <random>
 #include <vector>
@@ -156,14 +162,24 @@ TVector<TSharedData> BuildCollectionMetadata(const NTest::TPartStore& source, ui
     return result;
 }
 
-THolder<TPrivatePartStore> MakePart(
-    const NTest::TPartStore& source,
-    const TVector<TVector<TSourcePage>>& slots,
+TIntrusiveConstPtr<NPageCollection::IPageCollection> MakePageCollection(
+    const NTest::TStore& store,
     TConstArrayRef<TSharedData> metadata,
-    TPrivatePageCache& cache,
-    const TIntrusivePtr<TSharedPageGCList>& gcList,
-    ui32 partId) {
-    TPart::TParams params{
+    ui32 partId,
+    ui32 slot)
+{
+    if (metadata) {
+        auto raw = TSharedData::Copy(metadata[slot].data(), metadata[slot].size());
+        const TLogoBlobID label(1, 1, partId, 1, raw.size(), slot);
+        return MakeIntrusiveConst<NPageCollection::TPageCollection>(
+            NPageCollection::TLargeGlobId(0, label), std::move(raw));
+    }
+    return MakeIntrusiveConst<TBenchmarkPageCollection>(
+        store, slot, TLogoBlobID(1, 1, partId, 1, 0, slot));
+}
+
+TPart::TParams CopyPartParams(const NTest::TPartStore& source) {
+    return {
         .Epoch = source.Epoch,
         .Scheme = source.Scheme,
         .IndexPages = source.IndexPages,
@@ -178,27 +194,88 @@ THolder<TPrivatePartStore> MakePart(
         .TxIdStats = source.TxIdStats,
         .Layout = source.Slots.GetLayout(),
     };
-    auto part = MakeHolder<TPrivatePartStore>(
-        TLogoBlobID(1, 1, partId, 1, 0, 0), std::move(params), source.Stat);
+}
+
+TIntrusiveConstPtr<TPart> MakePrivatePart(
+    const NTest::TPartStore& source,
+    const TVector<TVector<TSourcePage>>& slots,
+    TConstArrayRef<TSharedData> metadata,
+    IExecutorPageCache& backend,
+    const TIntrusivePtr<TSharedPageGCList>& gcList,
+    ui32 partId)
+{
+    auto part = MakeIntrusive<TPrivatePartStore>(
+        TLogoBlobID(1, 1, partId, 1, 0, 0), CopyPartParams(source), source.Stat);
+    auto ignore = [](THolder<NActors::IEventBase>) {
+    };
     for (ui32 slot = 0; slot < slots.size(); ++slot) {
-        TIntrusiveConstPtr<NPageCollection::IPageCollection> descriptor;
-        if (metadata) {
-            auto raw = TSharedData::Copy(metadata[slot].data(), metadata[slot].size());
-            const TLogoBlobID label(1, 1, partId, 1, raw.size(), slot);
-            descriptor = MakeIntrusiveConst<NPageCollection::TPageCollection>(
-                NPageCollection::TLargeGlobId(0, label), std::move(raw));
-        } else {
-            descriptor = MakeIntrusiveConst<TBenchmarkPageCollection>(
-                *source.Store, slot, TLogoBlobID(1, 1, partId, 1, 0, slot));
-        }
+        auto descriptor = MakePageCollection(*source.Store, metadata, partId, slot);
         auto collection = MakeIntrusive<TPrivatePageCache::TPageCollection>(descriptor);
-        cache.AddPageCollection(collection);
         for (const auto& page : slots[slot]) {
             auto handle = MakeIntrusive<TBenchmarkPage>(
                 TSharedData::Copy(page.Body->data(), page.Body->size()));
             const auto location = descriptor->GetLocation(page.Id);
-            const auto ref = TSharedPageRef::MakeUsed(std::move(handle), gcList, page.Type);
-            cache.AddPage(location.Offset, location.Size, ref, collection.Get());
+            Y_ENSURE(collection->AddPage(
+                location.Offset, location.Size,
+                TSharedPageRef::MakeUsed(std::move(handle), gcList, page.Type)));
+        }
+        part->PageCollections.push_back(std::move(collection));
+        backend.RegisterCollection(*part, slot, NPage::ECacheMode::Regular, {}, false, ignore);
+    }
+    return part;
+}
+
+NSharedCache::TCacheCapacityConfig MakeLockFreeCapacity(
+    const TVector<TVector<TSourcePage>>& slots,
+    TConstArrayRef<TSharedData> metadata,
+    ui32 partCount)
+{
+    ui64 pages = 0;
+    ui64 bytes = 0;
+    for (const auto& pagesInSlot : slots) {
+        pages += pagesInSlot.size();
+        for (const auto& page : pagesInSlot) {
+            bytes += page.Body->size();
+        }
+    }
+    for (const auto& raw : metadata) {
+        bytes += raw.size();
+    }
+    Y_ENSURE(pages > 0);
+
+    // Include all copied pages and collection owners, with room in the Hot rings
+    // for pages displaced from their initial level
+    const ui64 entries = (pages + slots.size()) * partCount;
+    Y_ENSURE(entries > 0 && entries <= (ui64{ 1 } << NSharedCache::MaxCacheAddressBits) / 3);
+    const auto addressBits = std::bit_width(3 * entries - 1);
+    const ui64 expectedPageSize = Max<ui64>(128, (bytes + pages - 1) / pages);
+    NSharedCache::TCacheCapacityConfig capacity;
+    Y_ENSURE(
+        NSharedCache::TryCalculateCacheFootprint(
+            addressBits, expectedPageSize, 0, NActors::MaxWorkers, capacity));
+    return capacity;
+}
+
+TIntrusiveConstPtr<TPart> MakeLockFreePart(
+    const NTest::TPartStore& source,
+    const TVector<TVector<TSourcePage>>& slots,
+    TConstArrayRef<TSharedData> metadata,
+    ui32 partId)
+{
+    auto part = MakeIntrusive<TCachePartStore>(
+        TLogoBlobID(1, 1, partId, 1, 0, 0), CopyPartParams(source), source.Stat);
+    auto cacheOp = NSharedCache::TCache::Get().BeginOperation();
+    for (ui32 slot = 0; slot < slots.size(); ++slot) {
+        auto descriptor = MakePageCollection(*source.Store, metadata, partId, slot);
+        NSharedCache::TCacheCollectionRef collection;
+        const auto status = cacheOp.AdmitCollection(descriptor, collection);
+        Y_ENSURE(status != NSharedCache::ECacheResultStatus::NoResource && collection);
+        for (const auto& page : slots[slot]) {
+            const auto location = descriptor->GetLocation(page.Id);
+            auto cached = cacheOp.AdmitPage(
+                collection.CacheItem(), location,
+                TSharedData::Copy(page.Body->data(), page.Body->size()), false);
+            Y_ENSURE(cached);
         }
         part->PageCollections.push_back(std::move(collection));
     }
@@ -207,10 +284,12 @@ THolder<TPrivatePartStore> MakePart(
 
 template <ui32 PageCount>
 TRowId ReadRange(
-    const TPrivatePartStore& part,
-    TPageCollectionReadEnv& env,
+    const TPart& part,
+    IPages& env,
     const TKeyCellDefaults* keyDefaults,
-    ui32 firstRow) {
+    ui32 firstRow)
+{
+    auto readScope = env.BeginOpBatch();
     TPartGroupKeyIter iter(&part, &env, {});
     const auto key = TCell::Make(firstRow);
     if (iter.Seek({ &key, 1 }, ESeek::Lower, part.Scheme->Groups[0], keyDefaults) != EReady::Data) {
@@ -224,7 +303,7 @@ TRowId ReadRange(
     return iter.GetRowId();
 }
 
-template <ui32 PageCount>
+template <ui32 PageCount, bool LockFree = false>
 void MeasureBTreeReads(benchmark::State& state, bool v2) {
     const ui32 partCount = state.range(0);
     const ui32 cachedData = state.range(1);
@@ -248,16 +327,29 @@ void MeasureBTreeReads(benchmark::State& state, bool v2) {
     const auto metadata =
         v2 ? TVector<TSharedData>() : BuildCollectionMetadata(*source, slots.size());
 
-    TPrivatePageCache cache;
-    const auto gcList = MakeIntrusive<TSharedPageGCList>();
-    std::vector<THolder<TPrivatePartStore>> parts;
+    THolder<NTest::TTableCacheContext> cacheContext;
+    THolder<IExecutorPageCache> pageCache;
+    TIntrusivePtr<TSharedPageGCList> gcList;
+    if constexpr (LockFree) {
+        cacheContext =
+            MakeHolder<NTest::TTableCacheContext>(MakeLockFreeCapacity(slots, metadata, partCount));
+        pageCache = MakeLFExecutorPageCache();
+    } else {
+        pageCache = MakePrivateExecutorPageCache();
+        gcList = MakeIntrusive<TSharedPageGCList>();
+    }
+    IExecutorPageCache& backend = *pageCache;
+    backend.PrepareRegistration();
+    std::vector<TIntrusiveConstPtr<TPart>> parts;
     parts.reserve(partCount);
     for (ui32 part = 0; part < partCount; ++part) {
-        parts.push_back(MakePart(*source, slots, metadata, cache, gcList, part + 1));
+        if constexpr (LockFree) {
+            parts.push_back(MakeLockFreePart(*source, slots, metadata, part + 1));
+        } else {
+            parts.push_back(MakePrivatePart(*source, slots, metadata, backend, gcList, part + 1));
+        }
     }
 
-    TPrivateSeat seat(1, TAutoPtr<ITransaction>(new TBenchmarkTransaction));
-    TPageCollectionReadEnv env(cache, seat);
     const auto* keyDefaults = scheme->Keys.Get();
     std::vector<ui32> rows;
     rows.reserve(cachedData / PageCount);
@@ -267,30 +359,33 @@ void MeasureBTreeReads(benchmark::State& state, bool v2) {
         }
     }
     Y_ENSURE(rows.size() == cachedData / PageCount);
-    for (const auto& part : parts) {
-        for (ui32 row : { rows.front(), rows.back() }) {
-            Y_ENSURE(ReadRange<PageCount>(*part, env, keyDefaults, row) == row + PageCount - 1);
-            seat.ClearPins();
-        }
-    }
-    Y_ENSURE(env.GetStats().ToLoadPages == 0);
-
     std::vector<ui32> trace(partCount * rows.size());
     std::iota(trace.begin(), trace.end(), 0);
     std::mt19937 random(42);
     std::shuffle(trace.begin(), trace.end(), random);
     constexpr ui32 IterationsPerRange = PageCount == ScanPages ? ScanPages : 1;
-    bool invalidRange = false;
-    while (state.KeepRunningBatch(trace.size() * IterationsPerRange)) {
-        for (ui32 ordinal : trace) {
-            const auto& part = *parts[ordinal / rows.size()];
-            const auto row = rows[ordinal % rows.size()];
-            invalidRange |=
-                ReadRange<PageCount>(part, env, keyDefaults, row) != row + PageCount - 1;
-            seat.ClearPins();
+    TDatabase database;
+    auto seat = backend.MakeSeat(1, TAutoPtr<ITransaction>(new TBenchmarkTransaction));
+    backend.WithTransactionPages(database, *seat, [&](ITransactionPages& env, TTransactionEnv&) {
+        for (const auto& part : parts) {
+            for (ui32 row : { rows.front(), rows.back() }) {
+                Y_ENSURE(ReadRange<PageCount>(*part, env, keyDefaults, row) == row + PageCount - 1);
+                backend.ReleasePins(*seat);
+            }
         }
-    }
-    Y_ENSURE(!invalidRange && env.GetStats().ToLoadPages == 0);
+        Y_ENSURE(env.GetStats().ToLoadPages == 0);
+        bool invalidRange = false;
+        while (state.KeepRunningBatch(trace.size() * IterationsPerRange)) {
+            for (ui32 ordinal : trace) {
+                const auto& part = *parts[ordinal / rows.size()];
+                const auto row = rows[ordinal % rows.size()];
+                invalidRange |=
+                    ReadRange<PageCount>(part, env, keyDefaults, row) != row + PageCount - 1;
+                backend.ReleasePins(*seat);
+            }
+        }
+        Y_ENSURE(!invalidRange && env.GetStats().ToLoadPages == 0);
+    });
     state.counters["live_data_pages"] = ui64(partCount) * cachedData;
     state.counters["btree_levels"] = source->IndexPages.GetBTree({}).LevelCount();
 }
@@ -321,6 +416,27 @@ void CacheBTreeV2Scan(benchmark::State& state) {
 
 BENCHMARK(CacheBTreeV2RangeStart)->Apply(Cases);
 BENCHMARK(CacheBTreeV2Scan)->Apply(Cases);
+
+void CacheBTreeV1RangeStartLF(benchmark::State& state) {
+    MeasureBTreeReads<RangePages, true>(state, false);
+}
+
+void CacheBTreeV1ScanLF(benchmark::State& state) {
+    MeasureBTreeReads<ScanPages, true>(state, false);
+}
+
+void CacheBTreeV2RangeStartLF(benchmark::State& state) {
+    MeasureBTreeReads<RangePages, true>(state, true);
+}
+
+void CacheBTreeV2ScanLF(benchmark::State& state) {
+    MeasureBTreeReads<ScanPages, true>(state, true);
+}
+
+BENCHMARK(CacheBTreeV1RangeStartLF)->Apply(Cases);
+BENCHMARK(CacheBTreeV1ScanLF)->Apply(Cases);
+BENCHMARK(CacheBTreeV2RangeStartLF)->Apply(Cases);
+BENCHMARK(CacheBTreeV2ScanLF)->Apply(Cases);
 
 } // namespace
 } // namespace NKikimr::NTabletFlatExecutor
