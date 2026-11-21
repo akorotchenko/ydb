@@ -38,6 +38,20 @@ public:
         , Tail_(tailPosition)
     {}
 
+    Y_FORCE_INLINE std::atomic<TRingItem>* SelectPopSlot(TSlots slots) noexcept {
+        const ui64 position = Head_.Value.fetch_add(ui64{ 1 }, std::memory_order_relaxed);
+        return SlotAt(slots, position);
+    }
+
+    template <bool AdvanceHead>
+    Y_FORCE_INLINE std::atomic<TRingItem>* SelectPutAndPopSlot(TSlots slots) noexcept {
+        const ui64 position = Tail_.Value.fetch_add(ui64{ 1 }, std::memory_order_relaxed);
+        if constexpr (AdvanceHead) {
+            Head_.Value.fetch_add(ui64{ 1 }, std::memory_order_relaxed);
+        }
+        return SlotAt(slots, position);
+    }
+
     Y_FORCE_INLINE TRingExchangeResult PopExchange(TSlots slots) noexcept {
         return PopExchange(slots, [] {
         });
@@ -49,8 +63,7 @@ public:
         TOnReserved&& onReserved) noexcept(noexcept(std::forward<TOnReserved>(onReserved)()))
     {
         Y_DEBUG_ABORT_UNLESS(slots.data() && !slots.empty());
-        const ui64 position = Head_.Value.fetch_add(ui64{ 1 }, std::memory_order_relaxed);
-        auto* slot = SlotAt(slots, position);
+        auto* slot = SelectPopSlot(slots);
         std::forward<TOnReserved>(onReserved)();
         return { slot, slot->exchange(0, std::memory_order_acquire) };
     }
@@ -64,11 +77,7 @@ public:
         Y_DEBUG_ABORT_UNLESS(item != 0);
         Y_DEBUG_ABORT_UNLESS(slots.data() && !slots.empty());
 
-        const ui64 position = Tail_.Value.fetch_add(ui64{ 1 }, std::memory_order_relaxed);
-        if constexpr (AdvanceHead) {
-            Head_.Value.fetch_add(ui64{ 1 }, std::memory_order_relaxed);
-        }
-        auto* slot = SlotAt(slots, position);
+        auto* slot = SelectPutAndPopSlot<AdvanceHead>(slots);
         std::forward<TOnReserved>(onReserved)();
         return { slot, slot->exchange(item, std::memory_order_acq_rel) };
     }
@@ -115,8 +124,22 @@ public:
             return Backing_.Cursors.PopExchange(Slots_).Previous;
         }
 
+        Y_FORCE_INLINE std::atomic<TRingItem>* TryPut(TRingItem item) const noexcept {
+            Y_DEBUG_ABORT_UNLESS(Slots_.data() && !Slots_.empty() && item);
+            auto* slot = Backing_.Cursors.SelectPutAndPopSlot<true>(Slots_);
+            TRingItem empty = 0;
+            return slot->compare_exchange_strong(
+                       empty, item, std::memory_order_acq_rel, std::memory_order_relaxed)
+                ? slot
+                : nullptr;
+        }
+
     private:
+        template <class TTraits>
+        friend class TCacheHotPolicy;
         friend class TCacheCyclicBufferTestAccess;
+        friend class TCacheSpaceTestAccess;
+        friend class TCacheTestAccess;
 
         template <class TOnReserved>
         Y_FORCE_INLINE TRingExchangeResult
@@ -186,6 +209,7 @@ public:
         }
 
     private:
+        friend class TCacheSpace;
         friend class TCacheCyclicBufferTestAccess;
 
         // Hooks run after the slot changes and must not throw
@@ -233,6 +257,7 @@ public:
     }
 
 private:
+    friend class TCacheSpace;
     friend class TCacheCyclicBufferTestAccess;
 
     // Clears may target slots in a retired mapping
