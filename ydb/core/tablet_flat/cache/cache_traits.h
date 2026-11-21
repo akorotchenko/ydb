@@ -16,6 +16,7 @@ namespace NKikimr::NSharedCache {
 
 enum class ECacheHookPoint {
     AfterPageRetierClaim,
+    BeforeKeepRingPut,
     BeforeColdEraseClaim,
     BeforeReferencedColdTicketReset,
     AfterLastColdRefReleased,
