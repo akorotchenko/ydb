@@ -1,0 +1,505 @@
+#include "cache_eviction.h"
+#include "cache.h"
+
+#include <cmath>
+
+namespace NKikimr::NSharedCache {
+
+template <class TTraits>
+ui64 TCacheEviction<TTraits>::FractionCeil(ui64 value, double fraction) noexcept {
+    return fraction == 1.0 ? value
+                           : static_cast<ui64>(std::ceil(static_cast<double>(value) * fraction));
+}
+
+template <class TTraits>
+ui64 TCacheEviction<TTraits>::KeepLimit() const noexcept {
+    return Min(KeepRequestedBytes_.load(std::memory_order_relaxed), KeepAllocation());
+}
+
+template <class TTraits>
+ui64 TCacheEviction<TTraits>::KeepAllocation() const noexcept {
+    const ui64 allocated = KeepAllocatedBytes_.load(std::memory_order_relaxed);
+    return Min(
+        allocated == Max<ui64>() ? KeepRequestedBytes_.load(std::memory_order_relaxed) : allocated,
+        EvictableByteBudget());
+}
+
+template <class TTraits>
+void TCacheEviction<TTraits>::SetKeepAllocation(ui64 bytes) noexcept {
+    if (KeepAllocatedBytes_.exchange(bytes, std::memory_order_relaxed) != bytes) {
+        Cache_.Capacity_.RequestTierRebalance();
+    }
+}
+
+template <class TTraits>
+bool TCacheEviction<TTraits>::UpdateKeepLimit(ui64 limit) noexcept {
+    if (limit > Cache_.Memory_.HardLimit()) {
+        return false;
+    }
+    if (KeepRequestedBytes_.exchange(limit, std::memory_order_relaxed) != limit) {
+        RefreshKeepLimits();
+        Cache_.Capacity_.RequestTierRebalance();
+    }
+    return true;
+}
+
+template <class TTraits>
+void TCacheEviction<TTraits>::RefreshKeepLimits() noexcept {
+    const auto& keep = Cache_.Space_->CurrentConfiguration().Tiers[ECacheTier::InMemory];
+    const ui64 bytes = KeepLimit();
+    const ui64 pages = keep.HotSlots + keep.ColdSlots;
+    const ui64 observed = ObservedKeepLimit_.exchange(bytes, std::memory_order_acq_rel);
+    const ui64 oldPages = Cache_.Memory_.InMemoryPageLimit();
+    const bool changed = observed != bytes || oldPages != pages;
+    Cache_.Memory_.SetInMemoryPageLimit(pages);
+    if (!changed || (oldPages == 0 && observed == bytes)) {
+        return;
+    }
+    Cache_.Capacity_.RequestTierRebalance();
+}
+
+template <class TTraits>
+bool TCacheEviction<TTraits>::TrimKeep(TSpaceOperation& spaceOp, TKeepReclaimScan* scan) noexcept {
+    if (!NeedsKeepTrim()) {
+        return false;
+    }
+    if (KeepAllocatedBytes_.load(std::memory_order_relaxed) != Max<ui64>()) {
+        return ReclaimForKeepPreload(spaceOp, ECacheTier::InMemory, scan, 0, 0, Max<ui64>(), true);
+    }
+    if (scan) {
+        scan->Reset();
+    }
+    if (ReclaimCold(spaceOp, ECacheTier::InMemory)) {
+        return true;
+    }
+    return HotPolicy_.ProcessBatch(spaceOp, spaceOp.View().Tiers[ECacheTier::InMemory]);
+}
+
+template <class TTraits>
+bool TCacheEviction<TTraits>::ReclaimRegularForKeep(
+    TSpaceOperation& spaceOp,
+    ui64 bytes,
+    ui64 stepBytes,
+    TKeepReclaimScan* scan) noexcept
+{
+    return ReclaimForKeepPreload(spaceOp, ECacheTier::Regular, scan, bytes, stepBytes);
+}
+
+template <class TTraits>
+bool TCacheEviction<TTraits>::ReclaimStaleKeep(
+    TSpaceOperation& spaceOp,
+    ui64 bytes,
+    TKeepReclaimScan* scan) noexcept
+{
+    return ReclaimForKeepPreload(spaceOp, ECacheTier::InMemory, scan, bytes, 0);
+}
+
+template <class TTraits>
+bool TCacheEviction<TTraits>::ReclaimRegularTo(
+    TSpaceOperation& spaceOp,
+    ui64 regularTarget,
+    ui64 stepBytes,
+    TKeepReclaimScan* scan) noexcept
+{
+    return ReclaimForKeepPreload(spaceOp, ECacheTier::Regular, scan, 0, stepBytes, regularTarget);
+}
+
+template <class TTraits>
+bool TCacheEviction<TTraits>::ReclaimForKeepPreload(
+    TSpaceOperation& spaceOp,
+    ECacheTier source,
+    TKeepReclaimScan* scan,
+    ui64 bytes,
+    ui64 stepBytes,
+    ui64 regularTarget,
+    bool trimKeep) noexcept
+{
+    const ui64 limit = Cache_.PreloadPayloadLimit();
+    const ui64 before = Cache_.Memory_.PayloadUsage();
+    const ui64 keepBefore = Cache_.Memory_.InMemoryOwnedPages();
+    if (bytes > limit
+        || (source == ECacheTier::InMemory && !trimKeep && (bytes > KeepLimit() || NeedsKeepTrim()))) {
+        if (scan) {
+            scan->Reset();
+        }
+        return false;
+    }
+    const ui64 target =
+        stepBytes ? Max(limit - bytes, before - Min(before, stepBytes)) : limit - bytes;
+    const ui64 keepTarget =
+        Min(KeepRequestedBytes_.load(std::memory_order_relaxed), EvictableByteBudget());
+    const auto regularBytes = [&] {
+        return Cache_.RegularBytesWithoutKeepMoves(keepTarget);
+    };
+    const bool transfer = regularTarget != Max<ui64>();
+    const ui64 regularBefore = transfer ? regularBytes() : 0;
+    if (transfer && stepBytes) {
+        regularTarget = Max(regularTarget, regularBefore - Min(regularBefore, stepBytes));
+    }
+    const auto needsWork = [&] {
+        if (trimKeep) {
+            return NeedsKeepTrim();
+        }
+        if (transfer) {
+            return regularBytes() > regularTarget;
+        }
+        const auto room = Cache_.KeepLoadRoom(spaceOp);
+        const bool hasCredit = room.Bytes >= bytes && room.Pages != 0;
+        return source == ECacheTier::Regular ? hasCredit && Cache_.Memory_.PayloadUsage() > target
+                                             : !hasCredit && !NeedsKeepTrim();
+    };
+    const auto& tier = spaceOp.View().Tiers[source];
+    const ui64 coldSlots = tier.ColdStorage.SlotCount;
+    const THotRingLayout hot{ tier.EffectiveHotSlotCount() };
+    if (scan) {
+        if (!needsWork()) {
+            scan->Reset();
+            return false;
+        }
+        const ui64 generation = spaceOp.EntryGeneration();
+        if (scan->Generation_ != generation || scan->HotSlots_ != hot.SlotCount) {
+            ui64 largest = 0;
+            for (ui32 level = 0; level < HotLevelCount; ++level) {
+                largest = Max(largest, hot.Ring(static_cast<EHotLevel>(level)).Size);
+            }
+            scan->Generation_ = generation;
+            scan->HotSlots_ = hot.SlotCount;
+            // Each chunk covers 256 Cold positions and 64 positions in each Hot level
+            scan->ChunksRemaining_ =
+                1 + (Max(coldSlots, largest * HotLevelCount) - 1) / CacheTransitionWorkBatch;
+        }
+        if (!scan->HasMore()) {
+            return false;
+        }
+    }
+    for (ui64 attempt = 0; attempt < Min<ui64>(coldSlots, CacheTransitionWorkBatch) && needsWork();
+         ++attempt) {
+        const ui64 position = scan
+            ? scan->ColdPosition_++
+            : ColdGrowthCursor_[source].fetch_add(1, std::memory_order_relaxed);
+        auto& slot = tier.ColdStorage.Slots[position % coldSlots];
+        ui64 raw = slot.load(std::memory_order_acquire);
+        if (TryReclaimPage(spaceOp, source, raw, true, nullptr, trimKeep)
+            && slot.compare_exchange_strong(
+                raw, 0, std::memory_order_relaxed, std::memory_order_relaxed)) {
+            tier.Rings->RemoveColdEntry();
+        }
+    }
+    ui64 aged = 0;
+    for (ui32 attempt = 0; attempt < CacheTransitionWorkBatch && needsWork(); ++attempt) {
+        const ui64 position = scan
+            ? scan->HotPosition_++
+            : HotGrowthCursor_[source].fetch_add(1, std::memory_order_relaxed);
+        const auto level = static_cast<EHotLevel>(position % HotLevelCount);
+        const auto range = hot.Ring(level);
+        if (attempt / HotLevelCount >= range.Size) {
+            continue;
+        }
+        const ui64 raw =
+            tier.HotStorage.Slots[range.Offset + position / HotLevelCount % range.Size].load(
+                std::memory_order_acquire);
+        TryReclaimPage(spaceOp, source, raw, false, &aged, trimKeep);
+    }
+    if (aged != 0 && needsWork()) {
+        // Prefer pages that already had no recorded hits before revisiting an aged page
+        TryReclaimPage(spaceOp, source, aged, false, nullptr, trimKeep);
+    }
+    const bool reclaimed = transfer     ? regularBytes() < regularBefore
+        : source == ECacheTier::Regular ? Cache_.Memory_.PayloadUsage() < before
+                                        : Cache_.Memory_.InMemoryOwnedPages() < keepBefore;
+    if (scan) {
+        if (reclaimed || !needsWork()) {
+            scan->Reset();
+        } else {
+            --scan->ChunksRemaining_;
+        }
+    }
+    return reclaimed;
+}
+
+template <class TTraits>
+bool TCacheEviction<TTraits>::TryReclaimPage(
+    TSpaceOperation& spaceOp,
+    ECacheTier source,
+    ui64 raw,
+    bool cold,
+    ui64* aged,
+    bool trimKeep) noexcept
+{
+    const auto token = TCacheItem::FromRaw(raw);
+    if (!spaceOp.Contains(token) || token.IsFrozen()) {
+        return false;
+    }
+    auto& handle = spaceOp.Handles()[token.Index()];
+    ui64 expected = handle.State.load(std::memory_order_acquire);
+    auto state = THandleState::FromRaw(expected);
+    if (!state.IsPageKind() || !state.IsStickyNoneField() || state.Refs() != 0) {
+        return false;
+    }
+    if (cold) {
+        if (!state.IsColdInTier(source)
+            || (handle.ColdVersion.load(std::memory_order_acquire) & MaxItemVersion)
+                != TColdCacheItem::FromRaw(raw).ColdVersion()) {
+            return false;
+        }
+    } else {
+        if (!token.Matches(state) || !state.IsHotInTier(source)) {
+            return false;
+        }
+        // A Hot page with recorded hits gets another chance
+        if ((source == ECacheTier::Regular || trimKeep) && state.Frequency() != 0) {
+            if (handle.State.compare_exchange_strong(
+                    expected, state.WithFrequency(0).Raw(), std::memory_order_relaxed,
+                    std::memory_order_relaxed)
+                && aged
+                && *aged == 0) {
+                *aged = raw;
+            }
+            return false;
+        }
+    }
+    const auto page = TCacheItem::Make(state.Version(), token.Index());
+    if (TryReTier(spaceOp, page, state)) {
+        return true;
+    }
+    if (source == ECacheTier::InMemory && (!trimKeep || !NeedsKeepTrim())) {
+        return false;
+    }
+    TOperationItemRef<TTraits> owner(spaceOp);
+    if (!Cache_.Table_.TryBeginErase(spaceOp, page, state, owner.Get())) {
+        return false;
+    }
+    if (cold) {
+        const ui64 bytes = TCacheItems<TTraits>::PageBytes(handle);
+        Cache_.UpdateColdReclaimable(
+            bytes, state, state.IncrementRefs().WithState(EHandleState::Tombstone));
+    }
+    FinishPageErase(spaceOp, page);
+    return true;
+}
+
+template <class TTraits>
+bool TCacheEviction<TTraits>::Reclaim(TSpaceOperation& spaceOp, ui64 bytes) noexcept {
+    return ReclaimCold(spaceOp, ECacheTier::Regular)
+        || ReclaimCold(spaceOp, ECacheTier::InMemory)
+        || EnforceCurrentLimit(spaceOp, bytes);
+}
+
+template <class TTraits>
+bool TCacheEviction<TTraits>::ReclaimToLimits(
+    TSpaceOperation& spaceOp,
+    ui64 softLimit,
+    ui32 step,
+    ui64 bytes) noexcept
+{
+    bool progress = false;
+    for (ui32 attempt = 0; attempt < step; ++attempt) {
+        if (ExceedsLimit(Cache_.Memory_.PayloadUsage(), Cache_.Memory_.CurrentLimit(), bytes)
+            || (softLimit == 0 && Cache_.Memory_.Residency.ColdReclaimableItems() != 0)) {
+            if (!ReclaimCold(spaceOp, ECacheTier::Regular)
+                && !ReclaimCold(spaceOp, ECacheTier::InMemory)) {
+                break;
+            }
+        } else if (Cache_.Memory_.RetainedBytes() > softLimit) {
+            if (!ProcessHotAtMinimum(spaceOp, ECacheTier::Regular)
+                && !ProcessHotAtMinimum(spaceOp, ECacheTier::InMemory)) {
+                break;
+            }
+        } else {
+            break;
+        }
+        progress = true;
+    }
+    return progress;
+}
+
+template <class TTraits>
+ui32 TCacheEviction<TTraits>::ShrinkHotTarget(ui32 slots, ui32 step, ui32 minimum) const noexcept {
+    return slots <= minimum ? 0 : slots - Min(slots - minimum, step);
+}
+
+template <class TTraits>
+ui32 TCacheEviction<TTraits>::GrowHotTarget(
+    const TSpaceOperation& spaceOp,
+    ECacheTier tier,
+    ui32 slots,
+    ui32 step) const noexcept
+{
+    const ui32 maximum = static_cast<ui32>(spaceOp.View().Tiers[tier].HotStorage.SlotCount);
+    return slots < maximum ? slots + Min(maximum - slots, Max<ui32>(1, step / 2)) : 0;
+}
+
+template <class TTraits>
+ui32 TCacheEviction<TTraits>::HotResizeStep(ui32 slots) const noexcept {
+    return Max(
+        Cache_.Policy_.MinResizeStep,
+        static_cast<ui32>(std::ceil(slots * Cache_.Policy_.ResizeStep)));
+}
+
+template <class TTraits>
+bool TCacheEviction<TTraits>::DrainHotResize(TSpaceOperation& spaceOp) noexcept {
+    bool progress = false;
+    while (Cache_.HotResize_.Phase() == EHotResizePhase::Cut) {
+        const ECacheTier tier = Cache_.HotResize_.Tier();
+        ui32 level;
+        ui64 raw;
+        if (!Cache_.Space_->DrainHotResize(Cache_.HotResize_, level, raw)) {
+            break;
+        }
+        progress = true;
+        if (raw != 0) {
+            ProcessHot(spaceOp, tier, static_cast<EHotLevel>(level), TCacheItem::FromRaw(raw));
+        }
+    }
+    return progress;
+}
+
+template <class TTraits>
+bool TCacheEviction<TTraits>::EnforceCurrentLimit(
+    TSpaceOperation& spaceOp,
+    ui64 bytes,
+    bool forceShrinkHot) noexcept
+{
+    const ui64 liveKeep = KeepLimit();
+    if (ObservedKeepLimit_.exchange(liveKeep, std::memory_order_acq_rel) != liveKeep) {
+        Cache_.Capacity_.RequestTierRebalance();
+    }
+    const ui64 soft = Cache_.RetentionLimit();
+    const bool currentPressure =
+        ExceedsLimit(Cache_.Memory_.PayloadUsage(), Cache_.Memory_.CurrentLimit(), bytes);
+    const bool softPressure = SoftLimitPressure_.exchange(false, std::memory_order_relaxed)
+        || Cache_.Memory_.RetainedBytes() > soft;
+    bool progress = false;
+    if (currentPressure) {
+        progress =
+            ReclaimCold(spaceOp, ECacheTier::Regular) || ReclaimCold(spaceOp, ECacheTier::InMemory);
+    }
+    if (auto guard = Cache_.HotResize_.TryLock()) {
+        auto current = Cache_.Space_->BeginOperation();
+        if (Cache_.HotResize_.Phase() == EHotResizePhase::Cut) {
+            progress = DrainHotResize(current) || progress;
+        } else {
+            const ui64 physical = Cache_.Memory_.PayloadUsage();
+            const ui64 limit = Cache_.Memory_.CurrentLimit();
+            const ui64 free = limit - Min(limit, physical);
+            const ui64 headroom = Cache_.Memory_.Residency.ColdReclaimableBytes() + free - Min(free, bytes);
+            const ui64 freeHandles =
+                Cache_.Memory_.Residency.ColdReclaimableItems() + current.View().FreeState->Count();
+            const ui64 usable = current.AllocationLimit()
+                - 2
+                - Min(current.AllocationLimit() - 2, Cache_.Memory_.Residency.Sticky().Pages());
+            const bool low = headroom < FractionCeil(EvictableByteBudget(), Cache_.Policy_.ColdMin)
+                || freeHandles < (usable + 4) / 5;
+            const bool high = headroom > FractionCeil(EvictableByteBudget(), Cache_.Policy_.Grow)
+                && freeHandles > (usable * 3 + 9) / 10;
+            const bool pressure =
+                ExceedsLimit(physical, limit, bytes) || forceShrinkHot || softPressure;
+            const auto minimums = Cache_.Policy_.HotMinimums(HasKeepWork());
+            for (auto tier : { ECacheTier::Regular, ECacheTier::InMemory }) {
+                const ui32 slots =
+                    static_cast<ui32>(current.View().Tiers[tier].EffectiveHotSlotCount());
+                const ui32 minimum = static_cast<ui32>(
+                    Min<ui64>(minimums[tier], current.View().Tiers[tier].HotStorage.SlotCount));
+                const ui32 step = HotResizeStep(slots);
+                ui32 target = 0;
+                if (slots < minimum) {
+                    target = minimum;
+                } else if (
+                    pressure
+                    || low
+                    || (tier == ECacheTier::InMemory
+                        && KeepAllocatedBytes_.load(std::memory_order_relaxed) == Max<ui64>()
+                        && NeedsKeepTrim())) {
+                    target = ShrinkHotTarget(slots, step, minimum);
+                    if (!target) {
+                        progress = ProcessHotAtMinimum(current, tier) || progress;
+                    }
+                } else if (high && !currentPressure) {
+                    target = GrowHotTarget(current, tier, slots, step);
+                }
+                if (target && Cache_.Space_->BeginHotResize(tier, target, Cache_.HotResize_)) {
+                    progress = true;
+                    progress = DrainHotResize(current) || progress;
+                    break;
+                }
+                if (progress && tier == ECacheTier::Regular && !pressure) {
+                    break;
+                }
+            }
+        }
+    }
+    if (currentPressure || softPressure || soft == 0) {
+        progress = ReclaimToLimits(spaceOp, soft, CacheTransitionWorkBatch, bytes) || progress;
+        if (Cache_.Memory_.RetainedBytes() > soft) {
+            SoftLimitPressure_.store(true, std::memory_order_relaxed);
+        }
+    }
+    return progress;
+}
+
+template ui64 TCacheEviction<TProdTraits>::FractionCeil(ui64, double) noexcept;
+template ui64 TCacheEviction<TProdTraits>::KeepLimit() const noexcept;
+template ui64 TCacheEviction<TProdTraits>::KeepAllocation() const noexcept;
+template void TCacheEviction<TProdTraits>::SetKeepAllocation(ui64) noexcept;
+template bool TCacheEviction<TProdTraits>::ReclaimRegularTo(
+    TSpaceOperation&,
+    ui64,
+    ui64,
+    TKeepReclaimScan*) noexcept;
+template bool TCacheEviction<TProdTraits>::UpdateKeepLimit(ui64) noexcept;
+template bool TCacheEviction<TProdTraits>::ReclaimRegularForKeep(
+    TSpaceOperation&,
+    ui64,
+    ui64,
+    TKeepReclaimScan*) noexcept;
+template bool
+TCacheEviction<TProdTraits>::ReclaimStaleKeep(TSpaceOperation&, ui64, TKeepReclaimScan*) noexcept;
+template void TCacheEviction<TProdTraits>::RefreshKeepLimits() noexcept;
+template bool TCacheEviction<TProdTraits>::TrimKeep(TSpaceOperation&, TKeepReclaimScan*) noexcept;
+template bool TCacheEviction<TProdTraits>::Reclaim(TSpaceOperation&, ui64) noexcept;
+template bool
+TCacheEviction<TProdTraits>::ReclaimToLimits(TSpaceOperation&, ui64, ui32, ui64) noexcept;
+template ui32 TCacheEviction<TProdTraits>::ShrinkHotTarget(ui32, ui32, ui32) const noexcept;
+template ui32 TCacheEviction<TProdTraits>::GrowHotTarget(
+    const TSpaceOperation&,
+    ECacheTier,
+    ui32,
+    ui32) const noexcept;
+template ui32 TCacheEviction<TProdTraits>::HotResizeStep(ui32) const noexcept;
+template bool TCacheEviction<TProdTraits>::DrainHotResize(TSpaceOperation&) noexcept;
+template bool
+TCacheEviction<TProdTraits>::EnforceCurrentLimit(TSpaceOperation&, ui64, bool) noexcept;
+template ui64 TCacheEviction<TTestTraits>::FractionCeil(ui64, double) noexcept;
+template ui64 TCacheEviction<TTestTraits>::KeepLimit() const noexcept;
+template ui64 TCacheEviction<TTestTraits>::KeepAllocation() const noexcept;
+template void TCacheEviction<TTestTraits>::SetKeepAllocation(ui64) noexcept;
+template bool TCacheEviction<TTestTraits>::ReclaimRegularTo(
+    TSpaceOperation&,
+    ui64,
+    ui64,
+    TKeepReclaimScan*) noexcept;
+template bool TCacheEviction<TTestTraits>::UpdateKeepLimit(ui64) noexcept;
+template bool TCacheEviction<TTestTraits>::ReclaimRegularForKeep(
+    TSpaceOperation&,
+    ui64,
+    ui64,
+    TKeepReclaimScan*) noexcept;
+template bool
+TCacheEviction<TTestTraits>::ReclaimStaleKeep(TSpaceOperation&, ui64, TKeepReclaimScan*) noexcept;
+template void TCacheEviction<TTestTraits>::RefreshKeepLimits() noexcept;
+template bool TCacheEviction<TTestTraits>::TrimKeep(TSpaceOperation&, TKeepReclaimScan*) noexcept;
+template bool TCacheEviction<TTestTraits>::Reclaim(TSpaceOperation&, ui64) noexcept;
+template bool
+TCacheEviction<TTestTraits>::ReclaimToLimits(TSpaceOperation&, ui64, ui32, ui64) noexcept;
+template ui32 TCacheEviction<TTestTraits>::ShrinkHotTarget(ui32, ui32, ui32) const noexcept;
+template ui32 TCacheEviction<TTestTraits>::GrowHotTarget(
+    const TSpaceOperation&,
+    ECacheTier,
+    ui32,
+    ui32) const noexcept;
+template ui32 TCacheEviction<TTestTraits>::HotResizeStep(ui32) const noexcept;
+template bool TCacheEviction<TTestTraits>::DrainHotResize(TSpaceOperation&) noexcept;
+template bool
+TCacheEviction<TTestTraits>::EnforceCurrentLimit(TSpaceOperation&, ui64, bool) noexcept;
+
+} // namespace NKikimr::NSharedCache
