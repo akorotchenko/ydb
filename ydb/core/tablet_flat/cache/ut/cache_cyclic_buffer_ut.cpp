@@ -150,6 +150,18 @@ Y_UNIT_TEST_SUITE(TCacheCyclicBufferTest) {
         UNIT_ASSERT_VALUES_EQUAL(first[0].load(), 33);
     }
 
+    Y_UNIT_TEST(TryPutPreservesOccupiedSlot) {
+        std::atomic<ui64> slot{ 0 };
+        TRingState state;
+        const auto ring = state.MakeRing({ &slot, 1 });
+
+        UNIT_ASSERT(ring.TryPut(1));
+        UNIT_ASSERT(!ring.TryPut(2));
+        UNIT_ASSERT_VALUES_EQUAL(ring.Pop(), 1);
+        UNIT_ASSERT(ring.TryPut(2));
+        UNIT_ASSERT_VALUES_EQUAL(ring.Pop(), 2);
+    }
+
     Y_UNIT_TEST(PausedProducerAfterReservation) {
         TTestRing<1> buffer;
         std::atomic<bool> reserved = false;
