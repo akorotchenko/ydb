@@ -12,12 +12,23 @@ namespace NKikimrConfig {
 class TAppConfig;
 }
 
+namespace NActors {
+
+struct TActorContext;
+
+}
+
 namespace NKikimr::NSharedCache {
 
 using TSharedCacheConfig = NKikimrSharedCache::TSharedCacheConfig;
 
 TSharedCacheConfig ResolveSharedCacheConfig(
     const NKikimrConfig::TAppConfig& config, const TAppData* fallback = nullptr);
+void SanitizeInMemoryRatio(
+    TSharedCacheConfig& config,
+    double fallbackRatio,
+    const NActors::TActorContext& ctx);
+ui64 GetInMemoryRatioLimit(ui64 cacheLimit, double ratio) noexcept;
 
 IActor* CreateSharedPageCache(
     const TSharedCacheConfig& config,

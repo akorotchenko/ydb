@@ -38,6 +38,24 @@ TSharedCacheConfig ResolveSharedCacheConfig(const NKikimrConfig::TAppConfig& con
     return result;
 }
 
+void SanitizeInMemoryRatio(
+    TSharedCacheConfig& config,
+    double fallbackRatio,
+    const NActors::TActorContext& ctx) {
+    const double ratio = config.GetTryKeepInMemoryMaxRatio();
+    if (!(ratio >= 0.0 && ratio <= 1.0)) {
+        LOG_ERROR_S(
+            ctx, NKikimrServices::TABLET_SAUSAGECACHE,
+            "Invalid TryKeepInMemoryMaxRatio: " << ratio << ", using " << fallbackRatio);
+        config.SetTryKeepInMemoryMaxRatio(fallbackRatio);
+    }
+}
+
+ui64 GetInMemoryRatioLimit(ui64 cacheLimit, double ratio) noexcept {
+    // Keep an unlimited ui64 limit out of the floating-point conversion
+    return ratio == 1.0 ? cacheLimit : static_cast<ui64>(cacheLimit * ratio);
+}
+
 using namespace NTabletFlatExecutor;
 using TPageLocation = NTable::NPage::TPageLocation;
 
@@ -208,19 +226,8 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>, private IC
         return Min(AliveInMemoryBytes + remainInFlyLimit, TargetInMemoryBytes);
     }
 
-    static void SanitizeInMemoryRatio(TSharedCacheConfig& config, double fallbackRatio, const TActorContext& ctx) {
-        const double ratio = config.GetTryKeepInMemoryMaxRatio();
-        if (!(ratio >= 0.0 && ratio <= 1.0)) {
-            LOG_ERROR_S(ctx, NKikimrServices::TABLET_SAUSAGECACHE,
-                "Invalid TryKeepInMemoryMaxRatio: " << ratio << ", using " << fallbackRatio);
-            config.SetTryKeepInMemoryMaxRatio(fallbackRatio);
-        }
-    }
-
     ui64 GetMaxInMemoryBytes(ui64 cacheLimit) const {
-        const double ratio = Config.GetTryKeepInMemoryMaxRatio();
-        // Avoid converting the unlimited ui64 value through double when no cap is configured.
-        return ratio == 1.0 ? cacheLimit : static_cast<ui64>(cacheLimit * ratio);
+        return GetInMemoryRatioLimit(cacheLimit, Config.GetTryKeepInMemoryMaxRatio());
     }
 
     // Reloading into a full tier would evict another page, and the two would trade places forever.
