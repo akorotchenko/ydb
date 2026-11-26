@@ -2035,6 +2035,703 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
         sharedCache.CheckFetches({});
         sharedCache.CheckResults({ TFetch{ 3, sharedCache.Collection1, { _P(1) } } });
     }
+    Y_UNIT_TEST(CollectionAdmitHitDoesNotPrepareMetadata) {
+        TSharedPageCacheMock sharedCache;
+        auto& cache = TCache::Get();
+        TIntrusiveConstPtr<TPageCollectionMock> canonical =
+            MakeIntrusive<TPageCollectionMock>(ui64{ 7 }, ui32{ 1 }, TSharedData{}, ui64{ 13 });
+        TIntrusiveConstPtr<TPageCollectionMock> duplicate =
+            MakeIntrusive<TPageCollectionMock>(ui64{ 7 }, ui32{ 1 }, TSharedData{}, ui64{ 19 });
+        auto owner = NTable::NTest::AdmitCollection(cache, canonical);
+        auto hit = NTable::NTest::AdmitCollection(cache, duplicate);
+        UNIT_ASSERT(owner.CacheItem() == hit.CacheItem());
+        UNIT_ASSERT_VALUES_EQUAL(hit->PageCollection().Get(), canonical.Get());
+        UNIT_ASSERT_VALUES_EQUAL(canonical->MetadataReads.load(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(duplicate->MetadataReads.load(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(cache.StorageBytes(), 13);
+    }
+
+    Y_UNIT_TEST(CollectionPreparedHolderSurvivesPendingThenHit) {
+        TSharedPageCacheMock sharedCache;
+        auto& cache = TCache::Get();
+        TIntrusiveConstPtr<TPageCollectionMock> source =
+            MakeIntrusive<TPageCollectionMock>(ui64{ 9 }, ui32{ 1 }, TSharedData{}, ui64{ 19 });
+        TIntrusiveConstPtr<TPageCollectionMock> canonical =
+            MakeIntrusive<TPageCollectionMock>(ui64{ 9 }, ui32{ 1 }, TSharedData{}, ui64{ 13 });
+        auto value = cache.PrepareCollection(source, ECacheMode::Regular);
+        TCollectionCacheItem publisher;
+        TCacheCollectionRef hit;
+        UNIT_ASSERT(cache.FindOrInsert(TCollectionLocation{ .Id = source->Label() }, publisher, hit)
+            == ECacheResultStatus::Inserted);
+        TCollectionCacheItem inserted;
+        UNIT_ASSERT(
+            cache.FindOrInsert(source, value, inserted, hit) == ECacheResultStatus::Pending);
+        UNIT_ASSERT(value);
+        UNIT_ASSERT_VALUES_EQUAL(source->MetadataReads.load(), 1);
+        UNIT_ASSERT(
+            cache.MakeReady(publisher, cache.PrepareCollection(canonical, ECacheMode::Regular)));
+        UNIT_ASSERT(cache.FindOrInsert(source, value, inserted, hit) == ECacheResultStatus::Hit);
+        UNIT_ASSERT(hit.CacheItem() == publisher);
+        UNIT_ASSERT_VALUES_EQUAL(source->MetadataReads.load(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(cache.StorageBytes(), 32);
+        value.Destroy();
+        UNIT_ASSERT_VALUES_EQUAL(cache.StorageBytes(), 32);
+        source.Reset();
+        UNIT_ASSERT_VALUES_EQUAL(cache.StorageBytes(), 13);
+    }
+
+    Y_UNIT_TEST(CollectionPreparationFailureLeavesNoPendingEntry) {
+        TSharedPageCacheMock sharedCache;
+        auto& cache = TCache::Get();
+        TIntrusiveConstPtr<TPageCollectionMock> invalid =
+            MakeIntrusive<TPageCollectionMock>(ui64{ 8 }, ui32{ 1 }, TSharedData{}, Max<ui64>());
+        const ui64 handles = cache.AvailableHandleCount();
+        // Track rejects the negative footprint before allocating or publishing a Begin item
+        UNIT_ASSERT_EXCEPTION(NTable::NTest::AdmitCollection(cache, invalid), yexception);
+        UNIT_ASSERT_VALUES_EQUAL(invalid->MetadataReads.load(), 1);
+        TCacheCollectionRef missing;
+        UNIT_ASSERT(cache.Find(invalid->Label(), missing) == ECacheResultStatus::Miss);
+        UNIT_ASSERT_VALUES_EQUAL(cache.AvailableHandleCount(), handles);
+        UNIT_ASSERT_VALUES_EQUAL(cache.StorageBytes(), 0);
+        TIntrusiveConstPtr<TPageCollectionMock> valid =
+            MakeIntrusive<TPageCollectionMock>(ui64{ 8 }, ui32{ 1 }, TSharedData{}, ui64{ 13 });
+        auto owner = NTable::NTest::AdmitCollection(cache, valid);
+        UNIT_ASSERT(owner);
+        UNIT_ASSERT_VALUES_EQUAL(owner->PageCollection().Get(), valid.Get());
+        UNIT_ASSERT_VALUES_EQUAL(cache.StorageBytes(), 13);
+    }
+
+    Y_UNIT_TEST(GlobsPageAndDescriptorChargesEndWithTheirCacheOwners) {
+        auto config = TSharedPageCacheMock::DefaultConfig();
+        config.SetMemoryLimit(128_KB);
+        TSharedPageCacheMock sharedCache(config);
+        auto raw = TSharedData::Uninitialized(64);
+        raw.TrimBack(10);
+        constexpr ui64 fixedBytes = 17;
+        auto mutableDescriptor = MakeIntrusive<TPageCollectionMock>(
+            ui64{ 4 }, ui32{ 1 }, TSharedData::Uninitialized(64), fixedBytes);
+        mutableDescriptor->PageTypes = { EPage::Globs };
+        TIntrusiveConstPtr<TPageCollectionMock> descriptor(std::move(mutableDescriptor));
+        const auto location = _P(0, EPage::Globs);
+        auto& cache = TCache::Get();
+        sharedCache.Attach(sharedCache.Sender1, descriptor);
+        sharedCache.Request(sharedCache.Sender1, descriptor, { location });
+        sharedCache.CheckFetches({ TFetch{ 10, descriptor, { location } } });
+        sharedCache.ProvideBuffer(descriptor, location, raw);
+        auto pages = sharedCache.CheckResults({ TFetch{ 1, descriptor, { _P(0) } } });
+        const ui64 footprint = fixedBytes + raw.GetAllocationSize();
+        const ui64 resident = footprint + raw.GetAllocationSize();
+        UNIT_ASSERT_VALUES_EQUAL(cache.StorageBytes(), resident);
+        UNIT_ASSERT_VALUES_EQUAL(cache.MetadataBytes(), resident);
+        UNIT_ASSERT_VALUES_EQUAL(cache.BufferBytes(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(cache.PayloadUsage(), PAGE_TOTAL_SIZE);
+        UNIT_ASSERT_VALUES_EQUAL(cache.OverallUsage(), cache.StaticBytes() + resident);
+        sharedCache.Wakeup();
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->BufferBytes->Val(), cache.BufferBytes());
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->MetadataBytes->Val(), cache.MetadataBytes());
+
+        TCacheCollectionRef collection;
+        UNIT_ASSERT(cache.Find(descriptor->Label(), collection) == ECacheResultStatus::Hit);
+        const auto item = collection.CacheItem();
+        sharedCache.Detach(sharedCache.Sender1, descriptor);
+        sharedCache.SetLimit(0).Wakeup();
+        UNIT_ASSERT_VALUES_EQUAL(cache.StorageBytes(), resident);
+        UNIT_ASSERT(pages.at(0).data() == raw.data());
+        pages.clear();
+        sharedCache.ReclaimUnusedCollections(0);
+        UNIT_ASSERT(!collection->HasPageItems());
+        UNIT_ASSERT(!collection->GetActorState());
+        UNIT_ASSERT_VALUES_EQUAL(cache.StorageBytes(), footprint);
+        UNIT_ASSERT(cache.EraseCollection(item));
+        UNIT_ASSERT_VALUES_EQUAL(cache.StorageBytes(), footprint);
+        TCacheCollectionRef missing;
+        UNIT_ASSERT(cache.Find(descriptor->Label(), missing) == ECacheResultStatus::Miss);
+
+        std::thread releasing([actorSystem = sharedCache.Runtime.GetActorSystem(0),
+                                  collection = std::move(collection)]() mutable {
+            TCacheTestThreadContext context(*actorSystem, 1);
+            collection.Drop();
+        });
+        releasing.join();
+        // The last cache holder refunds the entire descriptor footprint
+        UNIT_ASSERT_VALUES_EQUAL(cache.StorageBytes(), 0);
+        descriptor.Reset();
+        UNIT_ASSERT_VALUES_EQUAL(cache.MetadataBytes(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(cache.BufferBytes(), 0);
+        raw = {};
+        UNIT_ASSERT_VALUES_EQUAL(cache.StorageBytes(), 0);
+    }
+
+    Y_UNIT_TEST(PageChargesEndAtEvictionEvenWithExternalBufferCopies) {
+        auto config = TSharedPageCacheMock::DefaultConfig();
+        config.SetMemoryLimit(128_KB);
+        TSharedPageCacheMock sharedCache(config);
+        auto& cache = TCache::Get();
+        TIntrusiveConstPtr<TPageCollectionMock> descriptor =
+            MakeIntrusive<TPageCollectionMock>(ui64{ 14 }, ui32{ 2 }, TSharedData{}, ui64{ 13 });
+        auto raw = TSharedData::Uninitialized(10);
+        auto first = NTable::NTest::AdmitPage(cache, descriptor, _P(0), TSharedData(raw));
+        auto second =
+            NTable::NTest::AdmitPage(cache, descriptor, _P(1), TSharedData::Uninitialized(10));
+        UNIT_ASSERT(first && second);
+        UNIT_ASSERT_VALUES_EQUAL(cache.BufferBytes(), 2 * raw.GetAllocationSize());
+        UNIT_ASSERT_VALUES_EQUAL(cache.MetadataBytes(), 13);
+        UNIT_ASSERT_VALUES_EQUAL(cache.PayloadUsage(), 2 * PAGE_TOTAL_SIZE);
+        UNIT_ASSERT_VALUES_EQUAL(cache.RetentionLimit(), cache.SoftLimit() - 13);
+        TCacheCollectionRef collection;
+        UNIT_ASSERT(cache.Find(descriptor->Label(), collection) == ECacheResultStatus::Hit);
+        const auto item = collection.CacheItem();
+        first.Drop();
+        second.Drop();
+        UNIT_ASSERT(cache.UpdateSoftLimitOverride(0));
+        for (ui32 step = 0; step < 10000 && cache.PayloadUsage(); ++step) {
+            cache.EnforceCurrentLimit();
+            cache.RunMaintenance();
+        }
+        UNIT_ASSERT_VALUES_EQUAL(cache.PayloadUsage(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(cache.BufferBytes(), 0);
+        UNIT_ASSERT(cache.DetachCollection(item));
+        UNIT_ASSERT(cache.EraseCollection(item));
+        collection.Drop();
+        descriptor.Reset();
+        UNIT_ASSERT_VALUES_EQUAL(cache.MetadataBytes(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(cache.BufferBytes(), 0);
+        raw = {};
+        UNIT_ASSERT_VALUES_EQUAL(cache.StorageBytes(), 0);
+    }
+
+    Y_UNIT_TEST(CanonicalCollectionSurvivesCacheActorAndBioPoison) {
+        auto config = TSharedPageCacheMock::DefaultConfig();
+        config.SetMemoryLimit(128_KB);
+        TSharedPageCacheMock sharedCache(config);
+        auto mutableCanonical =
+            MakeIntrusive<TPageCollectionMock>(ui64{ 5 }, ui32{ 1 }, TSharedData{}, ui64{ 13 });
+        auto mutableOriginal = MakeIntrusive<TPageCollectionMock>(
+            ui64{ 5 }, ui32{ 1 }, TSharedData::Uninitialized(64), ui64{ 19 });
+        constexpr ui32 group = 77;
+        mutableCanonical->BlobGroup = group;
+        mutableOriginal->BlobGroup = group;
+        TIntrusiveConstPtr<TPageCollectionMock> canonical(std::move(mutableCanonical));
+        TIntrusiveConstPtr<TPageCollectionMock> original(std::move(mutableOriginal));
+        auto& cache = TCache::Get();
+        auto collection = NTable::NTest::AdmitCollection(cache, canonical);
+        const auto item = collection.CacheItem();
+        const auto proxy = sharedCache.Runtime.AllocateEdgeActor();
+        sharedCache.Runtime.RegisterService(MakeBlobStorageProxyID(group), proxy);
+        sharedCache.Request(sharedCache.Sender1, original, { _P(0) });
+        sharedCache.Runtime.WaitFor(
+            "canonical descriptor fetch",
+            [&] {
+                return !sharedCache.Fetches->empty();
+            },
+            TDuration::Seconds(5));
+        auto& fetch = *sharedCache.Fetches->front()->Get();
+        UNIT_ASSERT_VALUES_EQUAL(fetch.PageCollection.Get(), canonical.Get());
+        UNIT_ASSERT(fetch.Collection);
+        UNIT_ASSERT(fetch.Collection.CacheItem() == item);
+        UNIT_ASSERT_VALUES_EQUAL(fetch.Collection->PageCollection().Get(), canonical.Get());
+        UNIT_ASSERT_VALUES_EQUAL(original->MetadataReads.load(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(collection->PageCollection().Get(), canonical.Get());
+        const auto bio = sharedCache.Fetches->front()->GetRecipientRewrite();
+        sharedCache.Fetches->Unblock();
+        auto read =
+            sharedCache.Runtime.GrabEdgeEvent<TEvBlobStorage::TEvGet>(proxy, TDuration::Seconds(5));
+        UNIT_ASSERT_VALUES_EQUAL(read->Sender, bio);
+        UNIT_ASSERT_VALUES_EQUAL(cache.PendingBufferBytes(), PAGE_TOTAL_SIZE);
+        collection.Drop();
+        sharedCache.Unregister(sharedCache.Sender1);
+        sharedCache.Send(sharedCache.Sender1, new TEvents::TEvPoison);
+        sharedCache.Runtime.SimulateSleep(TDuration::MilliSeconds(1));
+        // Cache-side requests are gone; BIO retains the canonical collection
+        UNIT_ASSERT_VALUES_EQUAL(cache.ReservedPages(), 0);
+        TCacheCollectionRef observer;
+        UNIT_ASSERT(cache.Find(canonical->Label(), observer) == ECacheResultStatus::Hit);
+        UNIT_ASSERT(!observer->HasPageItems());
+        observer.Drop();
+        UNIT_ASSERT(cache.EraseCollection(item));
+        UNIT_ASSERT_VALUES_EQUAL(cache.StorageBytes(), 13 + PAGE_TOTAL_SIZE);
+        UNIT_ASSERT_VALUES_EQUAL(cache.PendingBufferBytes(), PAGE_TOTAL_SIZE);
+
+        TBlockEvents<NBlockIO::TEvData> terminal(sharedCache.Runtime);
+        sharedCache.Runtime.Send(
+            new IEventHandle(bio, sharedCache.Sender1, new TEvents::TEvPoison), 0, true);
+        sharedCache.Runtime.WaitFor(
+            "BIO poison completion",
+            [&] {
+                return !terminal.empty();
+            },
+            TDuration::Seconds(5));
+        sharedCache.Runtime.SimulateSleep(TDuration::MilliSeconds(1));
+        UNIT_ASSERT_VALUES_EQUAL(terminal.front()->Get()->Status, NKikimrProto::ERROR);
+        UNIT_ASSERT(terminal.front()->Get()->Collection);
+        UNIT_ASSERT(terminal.front()->Get()->Collection.CacheItem() == item);
+        UNIT_ASSERT_VALUES_EQUAL(terminal.front()->Get()->PageCollection.Get(), canonical.Get());
+        UNIT_ASSERT_VALUES_EQUAL(cache.StorageBytes(), 13);
+        UNIT_ASSERT_VALUES_EQUAL(cache.PendingBufferBytes(), 0);
+        terminal.clear();
+        UNIT_ASSERT_VALUES_EQUAL(cache.StorageBytes(), 13);
+        UNIT_ASSERT_VALUES_EQUAL(original->MetadataReads.load(), 0);
+        // The cancellation reply also owns the canonical descriptor
+        sharedCache.CheckResults({ TFetch{ 1, canonical, {} } }, NKikimrProto::RACE);
+        canonical.Reset();
+        UNIT_ASSERT_VALUES_EQUAL(cache.StorageBytes(), 0);
+    }
+
+    Y_UNIT_TEST(RequestCompletionBindsTheCanonicalCollectionOnce) {
+        TSharedPageCacheMock sharedCache;
+        auto& cache = TCache::Get();
+        TIntrusiveConstPtr<TPageCollectionMock> seed =
+            MakeIntrusive<TPageCollectionMock>(ui64{ 12 }, ui32{ 1 }, TSharedData{}, ui64{ 19 });
+        cache.AccountMetadata(*seed);
+        auto completion = MakeIntrusive<TRequestCompletion>(TRequestCompletionParams{
+            .ActorSystem = sharedCache.Runtime.GetActorSystem(0),
+            .ReplyTo = sharedCache.Sender1,
+            .PageCollection = seed,
+            .Pages = { _P(0) },
+            .Cookie = 97,
+        });
+        UNIT_ASSERT(!completion->Collection());
+        UNIT_ASSERT_VALUES_EQUAL(cache.StorageBytes(), 19);
+        TIntrusiveConstPtr<TPageCollectionMock> descriptor =
+            MakeIntrusive<TPageCollectionMock>(ui64{ 12 }, ui32{ 1 }, TSharedData{}, ui64{ 13 });
+        auto canonical = NTable::NTest::AdmitCollection(cache, descriptor);
+        UNIT_ASSERT_VALUES_EQUAL(cache.StorageBytes(), 32);
+        UNIT_ASSERT(completion->BindCollection(canonical.Acquire()));
+        UNIT_ASSERT(completion->Collection().CacheItem() == canonical.CacheItem());
+        UNIT_ASSERT_VALUES_EQUAL(completion->PageCollection().Get(), descriptor.Get());
+        UNIT_ASSERT_VALUES_EQUAL(cache.StorageBytes(), 32);
+        seed.Reset();
+        UNIT_ASSERT_VALUES_EQUAL(cache.StorageBytes(), 13);
+        auto other = NTable::NTest::AdmitCollection(cache,
+            TIntrusiveConstPtr<TPageCollectionMock>(
+                MakeIntrusive<TPageCollectionMock>(ui64{ 13 }, ui32{ 1 })));
+        UNIT_ASSERT(!completion->BindCollection(std::move(other)));
+        UNIT_ASSERT(completion->Collection().CacheItem() == canonical.CacheItem());
+        completion->Cancel(TRequestCompletion::EReplyMode::Now);
+        sharedCache.CheckResults({ TFetch{ 97, descriptor, {} } }, NKikimrProto::RACE);
+    }
+
+    Y_UNIT_TEST(CanonicalizationReleasesSoleMessageOwnedDescriptorBeforeIo) {
+        std::atomic<ui32> destroyed = 0;
+        TSharedPageCacheMock sharedCache;
+        TIntrusiveConstPtr<TPageCollectionMock> canonical =
+            MakeIntrusive<TPageCollectionMock>(ui64{ 11 }, ui32{ 1 }, TSharedData{}, ui64{ 13 });
+        auto collection = NTable::NTest::AdmitCollection(TCache::Get(), canonical);
+        TIntrusiveConstPtr<TPageCollectionMock> seed =
+            new TPageCollectionMock(11, 1, TSharedData{}, 19, &destroyed);
+        auto* request = new TEvRequest(EPriority::Fast, seed, { _P(0) }, ++sharedCache.RequestId);
+        seed.Reset();
+        sharedCache.Send(sharedCache.Sender1, request, ui64(ERequestTypeCookie::Transaction));
+        TWaitForFirstEvent<TEvRequest> waiter(sharedCache.Runtime);
+        waiter.Wait();
+        sharedCache.CheckFetches({ TFetch{ 10, canonical, { _P(0) } } });
+        UNIT_ASSERT_VALUES_EQUAL(destroyed.load(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(TCache::Get().StorageBytes(), 13);
+        sharedCache.Provide(canonical, { _P(0) });
+        sharedCache.CheckResults({ TFetch{ 1, canonical, { _P(0) } } });
+    }
+
+    Y_UNIT_TEST(OverBudgetMetadataAllowsRequiredFetchAndFiniteMaintenance) {
+        auto config = TSharedPageCacheMock::DefaultConfig();
+        config.SetMemoryLimit(128_KB);
+        TSharedPageCacheMock sharedCache(config);
+        auto& cache = TCache::Get();
+        const ui64 fixedBytes = cache.CurrentLimit() + 1;
+        TIntrusiveConstPtr<TPageCollectionMock> descriptor =
+            MakeIntrusive<TPageCollectionMock>(ui64{ 6 }, ui32{ 1 }, TSharedData{}, fixedBytes);
+        sharedCache.Attach(sharedCache.Sender1, descriptor);
+        sharedCache.Request(sharedCache.Sender1, descriptor, { _P(0) });
+        sharedCache.CheckFetches({ TFetch{ 10, descriptor, { _P(0) } } });
+        sharedCache.Provide(descriptor, { _P(0) });
+        auto pages = sharedCache.CheckResults({ TFetch{ 1, descriptor, { _P(0) } } });
+        UNIT_ASSERT_VALUES_EQUAL(cache.MetadataBytes(), fixedBytes);
+        UNIT_ASSERT_VALUES_EQUAL(cache.BufferBytes(), PAGE_TOTAL_SIZE);
+        UNIT_ASSERT_VALUES_EQUAL(cache.RetentionLimit(), 0);
+        UNIT_ASSERT(cache.OverallUsage() > cache.CurrentLimit());
+        UNIT_ASSERT(cache.CanReserve(PAGE_TOTAL_SIZE));
+        TCacheCollectionRef collection;
+        UNIT_ASSERT(cache.Find(descriptor->Label(), collection) == ECacheResultStatus::Hit);
+        const auto item = collection.CacheItem();
+        pages.clear();
+        ui32 work = 0;
+        for (; work < 10000; ++work) {
+            const bool reclaimed = cache.EnforceCurrentLimit();
+            const bool maintained = cache.RunMaintenance();
+            if (!reclaimed && !maintained && !cache.NeedsCapacityMaintenance()) {
+                break;
+            }
+        }
+        UNIT_ASSERT_C(work < 10000, "Pinned metadata must not keep maintenance running");
+        UNIT_ASSERT_VALUES_EQUAL(cache.PayloadUsage(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(cache.StorageBytes(), fixedBytes);
+        sharedCache.Detach(sharedCache.Sender1, descriptor);
+        sharedCache.ReclaimUnusedCollections(0);
+        UNIT_ASSERT(cache.EraseCollection(item));
+        collection.Drop();
+        UNIT_ASSERT_VALUES_EQUAL(cache.StorageBytes(), fixedBytes);
+        descriptor.Reset();
+        UNIT_ASSERT_VALUES_EQUAL(cache.StorageBytes(), 0);
+    }
+
+    Y_UNIT_TEST(CorePageReferenceSurvivesOwnerDetach) {
+        TSharedCacheConfig config = TSharedPageCacheMock::DefaultConfig();
+        config.SetMemoryLimit(128_MB);
+        TSharedPageCacheMock sharedCache(config);
+        const TPageLocation page = _P(1, EPage::DataPage);
+
+        sharedCache.Attach(sharedCache.Sender1, sharedCache.Collection1);
+        sharedCache.Request(sharedCache.Sender1, sharedCache.Collection1, { page });
+        sharedCache.CheckFetches({ TFetch{ 10, sharedCache.Collection1, { page } } });
+        sharedCache.Provide(sharedCache.Collection1, { page });
+        auto heldPages =
+            sharedCache.CheckResults({ TFetch{ 1, sharedCache.Collection1, { _P(1) } } });
+
+        sharedCache.Attach(
+            sharedCache.Sender1, sharedCache.Collection1, ECacheMode::Regular, {}, true);
+        sharedCache.Detach(sharedCache.Sender1, sharedCache.Collection1);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PageCollections->Val(), 1);
+        TCachePageRef pinned = std::move(heldPages.at(1));
+        UNIT_ASSERT_VALUES_EQUAL(pinned.BuildSharedData().size(), 10);
+
+        heldPages.clear();
+        sharedCache.SetLimit(0).Wakeup();
+        sharedCache.Runtime.SimulateSleep(TDuration::MilliSeconds(1));
+        UNIT_ASSERT_VALUES_EQUAL(pinned.BuildSharedData().size(), 10);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PageCollections->Val(), 1);
+        pinned.Drop();
+        sharedCache.ReclaimUnusedCollections(0);
+    }
+    Y_UNIT_TEST(CoreSharedPageRefStickyQueryTracksModeChanges) {
+        TSharedPageCacheMock sharedCache;
+        const auto page = _P(0);
+        sharedCache.Attach(sharedCache.Sender1, sharedCache.Collection1, ECacheMode::Sticky);
+        sharedCache.Request(sharedCache.Sender1, sharedCache.Collection1, { page });
+        sharedCache.CheckFetches({ TFetch{ 10, sharedCache.Collection1, { page } } });
+        sharedCache.Provide(sharedCache.Collection1, { page });
+        auto pages = sharedCache.CheckResults({ TFetch{ 1, sharedCache.Collection1, { page } } });
+        auto* core = &NSharedCache::TCache::Get();
+        UNIT_ASSERT(pages.at(0).IsSticky());
+        TCachePageRef copy;
+        TCacheCollectionRef collection;
+        UNIT_ASSERT(
+            core->Find(sharedCache.Collection1->Label(), collection) == ECacheResultStatus::Hit);
+        UNIT_ASSERT(core->Find(collection.CacheItem(), static_cast<ui64>(page.Offset), copy)
+            == ECacheResultStatus::Hit);
+        sharedCache.Attach(sharedCache.Sender1, sharedCache.Collection1, ECacheMode::Regular);
+        UNIT_ASSERT(!pages.at(0).IsSticky());
+        UNIT_ASSERT(!copy.IsSticky());
+        sharedCache.Attach(sharedCache.Sender1, sharedCache.Collection1, ECacheMode::Sticky);
+        sharedCache.Request(sharedCache.Sender1, sharedCache.Collection1, { page });
+        sharedCache.CheckFetches({});
+        sharedCache.CheckResults({ TFetch{ 2, sharedCache.Collection1, { page } } });
+        UNIT_ASSERT(pages.at(0).IsSticky());
+        UNIT_ASSERT(copy.IsSticky());
+        copy.Drop();
+        pages.clear();
+    }
+
+    Y_UNIT_TEST(CoreInMemoryCollectionKeepsPages) {
+        TSharedCacheConfig config = TSharedPageCacheMock::DefaultConfig();
+        config.SetMemoryLimit(128_MB);
+        TSharedPageCacheMock sharedCache(config);
+        const TPageLocation page = _P(1, EPage::DataPage);
+        sharedCache.Attach(
+            sharedCache.Sender1, sharedCache.Collection1, ECacheMode::TryKeepInMemory, {}, true);
+        sharedCache.Request(sharedCache.Sender1, sharedCache.Collection1, { page });
+        sharedCache.CheckFetches({ TFetch{ 10, sharedCache.Collection1, { page } } });
+        sharedCache.Provide(sharedCache.Collection1, { page }, CORE_FETCH_COOKIE);
+        sharedCache.CheckResults({ TFetch{ 1, sharedCache.Collection1, { _P(1) } } });
+
+        // The protected Keep share still fits this page after reducing the soft limit
+        sharedCache.SetLimit(3 * PAGE_TOTAL_SIZE);
+        sharedCache.Wakeup();
+        sharedCache.Request(sharedCache.Sender1, sharedCache.Collection1, { page });
+        sharedCache.CheckFetches({});
+        sharedCache.CheckResults({ TFetch{ 2, sharedCache.Collection1, { _P(1) } } });
+    }
+
+    Y_UNIT_TEST(CoreKeepAttachRetainsReferencedPage) {
+        TSharedCacheConfig config = TSharedPageCacheMock::DefaultConfig();
+        config.SetMemoryLimit(128_MB);
+        config.SetMaxLimitDecreaseStepBytes(128_MB);
+        TSharedPageCacheMock sharedCache(config);
+        const TPageLocation page = _P(1, EPage::DataPage);
+
+        sharedCache.Attach(sharedCache.Sender1, sharedCache.Collection1);
+        sharedCache.Request(sharedCache.Sender1, sharedCache.Collection1, { page });
+        sharedCache.CheckFetches({ TFetch{ 10, sharedCache.Collection1, { page } } });
+        sharedCache.Provide(sharedCache.Collection1, { page });
+        auto usedPages =
+            sharedCache.CheckResults({ TFetch{ 1, sharedCache.Collection1, { _P(1) } } });
+        UNIT_ASSERT(usedPages.contains(1));
+
+        sharedCache.SetLimit(1);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PassivePages->Val(), 1);
+        sharedCache.SetLimit(128_MB);
+
+        sharedCache.Attach(
+            sharedCache.Sender1, sharedCache.Collection1, ECacheMode::TryKeepInMemory, {}, true);
+        sharedCache.CheckFetches({});
+        sharedCache.Request(sharedCache.Sender1, sharedCache.Collection1, { page });
+        sharedCache.CheckFetches({});
+        sharedCache.CheckResults({ TFetch{ 2, sharedCache.Collection1, { _P(1) } } });
+    }
+
+    Y_UNIT_TEST(CoreKeepModeChangeUsesKnownHiddenOffset) {
+        TSharedCacheConfig config = TSharedPageCacheMock::DefaultConfig();
+        config.SetMemoryLimit(128_MB);
+        config.SetMaxLimitDecreaseStepBytes(128_MB);
+        TSharedPageCacheMock sharedCache(config);
+        const TPageLocation page = _P(1, EPage::DataPage);
+
+        sharedCache.Attach(sharedCache.Sender1, sharedCache.Collection1);
+        sharedCache.Request(sharedCache.Sender1, sharedCache.Collection1, { page });
+        sharedCache.CheckFetches({ TFetch{ 10, sharedCache.Collection1, { page } } });
+        sharedCache.Provide(sharedCache.Collection1, { page });
+        auto usedPages =
+            sharedCache.CheckResults({ TFetch{ 1, sharedCache.Collection1, { _P(1) } } });
+        UNIT_ASSERT(usedPages.contains(1));
+
+        sharedCache.SetLimit(1);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PassivePages->Val(), 1);
+        sharedCache.SetLimit(128_MB);
+
+        sharedCache.Attach(
+            sharedCache.Sender1, sharedCache.Collection1, ECacheMode::Regular, {}, true);
+        sharedCache.CheckFetches({});
+        sharedCache.Attach(
+            sharedCache.Sender1, sharedCache.Collection1, ECacheMode::TryKeepInMemory);
+        sharedCache.CheckFetches({});
+        sharedCache.Request(sharedCache.Sender1, sharedCache.Collection1, { page });
+        sharedCache.CheckFetches({});
+        sharedCache.CheckResults({ TFetch{ 2, sharedCache.Collection1, { _P(1) } } });
+    }
+
+    Y_UNIT_TEST(CoreInMemoryCollectionKeepsCoreRouteOnModeChange) {
+        TSharedCacheConfig config = TSharedPageCacheMock::DefaultConfig();
+        config.SetMemoryLimit(128_MB);
+        TSharedPageCacheMock sharedCache(config);
+        const TPageLocation page = _P(1, EPage::DataPage);
+        sharedCache.Attach(
+            sharedCache.Sender1, sharedCache.Collection1, ECacheMode::TryKeepInMemory, {}, true);
+        sharedCache.Request(sharedCache.Sender1, sharedCache.Collection1, { page });
+        sharedCache.CheckFetches({ TFetch{ 10, sharedCache.Collection1, { page } } });
+        sharedCache.Provide(sharedCache.Collection1, { page }, CORE_FETCH_COOKIE);
+        sharedCache.CheckResults({ TFetch{ 1, sharedCache.Collection1, { _P(1) } } });
+
+        // A cache mode change is applied to the core record instead of moving the collection back to this cache.
+        sharedCache.Attach(
+            sharedCache.Sender1, sharedCache.Collection1, ECacheMode::Regular, {}, false);
+        sharedCache.Request(sharedCache.Sender1, sharedCache.Collection1, { page });
+        sharedCache.CheckFetches({});
+        sharedCache.CheckResults({ TFetch{ 2, sharedCache.Collection1, { _P(1) } } });
+
+        sharedCache.Attach(
+            sharedCache.Sender1, sharedCache.Collection1, ECacheMode::TryKeepInMemory, {}, false);
+        sharedCache.Request(sharedCache.Sender1, sharedCache.Collection1, { page });
+        sharedCache.CheckFetches({});
+        sharedCache.CheckResults({ TFetch{ 3, sharedCache.Collection1, { _P(1) } } });
+    }
+
+    Y_UNIT_TEST(CoreInMemoryEvictionUsesPendingPages) {
+        TSharedCacheConfig config = TSharedPageCacheMock::DefaultConfig();
+        config.SetMemoryLimit(128_MB);
+        config.SetInMemoryInFlyLimit(2 * (10 + NActors::TSharedData::OverheadSize));
+        config.SetScanQueueInFlyLimit(1_MB);
+        TSharedPageCacheMock sharedCache(config);
+        const TPageLocation page = _P(1, EPage::DataPage);
+        const TPageLocation second = _P(2, EPage::DataPage);
+        TBlockEvents<TEvAttached> attached(sharedCache.Runtime);
+        sharedCache.Attach(
+            sharedCache.Sender1, sharedCache.Collection1, ECacheMode::TryKeepInMemory, {}, true);
+        sharedCache.Runtime.WaitFor("core attach result", [&] {
+            return !attached.empty();
+        });
+        const TCollectionCacheItem cacheItem = attached.front()->Get()->CacheItem;
+
+        sharedCache.Send(sharedCache.Sender1,
+            new TEvKeepPageEvicted(sharedCache.Collection1->Label(), cacheItem, 0, page));
+        sharedCache.CheckFetches({});
+
+        sharedCache.Send(sharedCache.Sender1,
+            new TEvKeepPageEvicted(sharedCache.Collection1->Label(), cacheItem, 1, page));
+        sharedCache.CheckFetches({ TFetch{ 10, sharedCache.Collection1, { page } } });
+
+        sharedCache.Send(sharedCache.Sender1,
+            new TEvKeepPageEvicted(sharedCache.Collection1->Label(), cacheItem, 1, page));
+        sharedCache.CheckFetches({});
+        sharedCache.Send(sharedCache.Sender1,
+            new TEvKeepPageEvicted(sharedCache.Collection1->Label(), cacheItem, 1, second));
+        sharedCache.CheckFetches({ TFetch{ 10, sharedCache.Collection1, { second } } });
+
+        sharedCache.Provide(sharedCache.Collection1, { page }, CORE_FETCH_COOKIE);
+        sharedCache.Provide(sharedCache.Collection1, { second }, CORE_FETCH_COOKIE);
+        sharedCache.CheckFetches({});
+    }
+
+    Y_UNIT_TEST(CoreKeepPreloadRecordsSurviveDetachUntilResult) {
+        auto config = TSharedPageCacheMock::DefaultConfig();
+        config.SetInMemoryInFlyLimit(PAGE_TOTAL_SIZE);
+        TSharedPageCacheMock sharedCache(config);
+        sharedCache.Collection1 = MakeIntrusiveConst<TPageCollectionMock>(1ul, 1u);
+        sharedCache.Collection2 = MakeIntrusiveConst<TPageCollectionMock>(2ul, 1u);
+        std::deque<TEvResult::TPtr> results;
+        auto observer = sharedCache.Runtime.AddObserver<TEvResult>([&](TEvResult::TPtr& event) {
+            if (event->GetRecipientRewrite() == sharedCache.ActorId) {
+                results.emplace_back(std::move(event));
+            }
+        });
+
+        sharedCache.Attach(
+            sharedCache.Sender1, sharedCache.Collection1, ECacheMode::TryKeepInMemory);
+        sharedCache.CheckFetches({ TFetch{ 10, sharedCache.Collection1, { _P(0) } } });
+        auto* core = &NSharedCache::TCache::Get();
+        TCacheCollectionRef collection;
+        {
+            UNIT_ASSERT(core->Find(sharedCache.Collection1->Label(), collection)
+                == ECacheResultStatus::Hit);
+        }
+        UNIT_ASSERT_VALUES_EQUAL(collection->GetActorState()->KeepPreloadRequests.size(), 1);
+        const auto& preload = collection->GetActorState()->KeepPreloadRequests.begin()->second;
+        UNIT_ASSERT_VALUES_EQUAL(preload.ChargedBytes, PAGE_TOTAL_SIZE);
+        UNIT_ASSERT_VALUES_EQUAL(preload.Locations.size(), 1);
+
+        sharedCache.Provide(sharedCache.Collection1, { _P(0) });
+        sharedCache.Runtime.WaitFor(
+            "preload result held after request acknowledgement",
+            [&] {
+                return results.size() == 1 && collection->GetActorState()->PendingRequests == 0;
+            },
+            TDuration::Seconds(5));
+        sharedCache.Detach(sharedCache.Sender1, sharedCache.Collection1);
+        UNIT_ASSERT(collection->GetActorState());
+        UNIT_ASSERT(collection->GetActorState()->Owners.empty());
+        UNIT_ASSERT_VALUES_EQUAL(collection->GetActorState()->KeepPreloadRequests.size(), 1);
+
+        // The completed first batch remains charged until its result is consumed.
+        sharedCache.Attach(
+            sharedCache.Sender2, sharedCache.Collection2, ECacheMode::TryKeepInMemory);
+        sharedCache.CheckFetches({});
+        observer.Remove();
+        while (!results.empty()) {
+            sharedCache.Runtime.Send(results.front().Release(), 0, true);
+            results.pop_front();
+        }
+        sharedCache.CheckFetches({ TFetch{ 10, sharedCache.Collection2, { _P(0) } } });
+        UNIT_ASSERT(collection->GetActorState());
+        UNIT_ASSERT(collection->GetActorState()->KeepPreloadRequests.empty());
+        UNIT_ASSERT_VALUES_EQUAL(collection->GetActorState()->PendingRequests, 0);
+        sharedCache.Provide(sharedCache.Collection2, { _P(0) });
+        sharedCache.CheckFetches({});
+        sharedCache.Detach(sharedCache.Sender2, sharedCache.Collection2);
+        sharedCache.ReclaimUnusedCollections(0);
+        UNIT_ASSERT(!collection->GetActorState());
+    }
+
+    Y_UNIT_TEST(CoreKeepIgnoresEvictionFromRecreatedCollection) {
+        TSharedPageCacheMock sharedCache;
+        sharedCache.Collection1 = MakeIntrusiveConst<TPageCollectionMock>(1ul, 1u);
+        TBlockEvents<TEvAttached> attached(sharedCache.Runtime);
+        sharedCache.Attach(
+            sharedCache.Sender1, sharedCache.Collection1, ECacheMode::TryKeepInMemory, {}, true);
+        sharedCache.Runtime.WaitFor("first core attach", [&] {
+            return !attached.empty();
+        });
+        const TCollectionCacheItem oldItem = attached.front()->Get()->CacheItem;
+        attached.clear();
+        sharedCache.Detach(sharedCache.Sender1, sharedCache.Collection1);
+        auto* core = &NSharedCache::TCache::Get();
+        {
+            UNIT_ASSERT(core->EraseCollection(oldItem));
+        }
+        sharedCache.Attach(
+            sharedCache.Sender1, sharedCache.Collection1, ECacheMode::TryKeepInMemory, {}, true);
+        sharedCache.Runtime.WaitFor("new core attach", [&] {
+            return !attached.empty();
+        });
+        UNIT_ASSERT(attached.front()->Get()->CacheItem != oldItem);
+        sharedCache.Send(sharedCache.Sender1,
+            new TEvKeepPageEvicted(sharedCache.Collection1->Label(), oldItem, 1, _P(0)));
+        sharedCache.CheckFetches({});
+    }
+
+    Y_UNIT_TEST(CoreInMemoryWalkPreloadsPagesThroughCore) {
+        TSharedCacheConfig config = TSharedPageCacheMock::DefaultConfig();
+        config.SetMemoryLimit(128_MB);
+        TSharedPageCacheMock sharedCache(config);
+        const TPageLocation root = _P(0, EPage::DataPage);
+        TEvAttach::TBtreeSeed seed;
+        seed.IndexCollectionId = sharedCache.Collection1->Label();
+        seed.DataCollectionId = sharedCache.Collection1->Label();
+        seed.Root = root;
+        seed.LevelCount = 0; // the root of a zero-level tree is the data page itself
+        sharedCache.Attach(sharedCache.Sender1, sharedCache.Collection1,
+            ECacheMode::TryKeepInMemory, { seed }, true);
+
+        // An in-memory collection preloads its pages through the core, without a request from the tablet.
+        sharedCache.CheckFetches({ TFetch{ 10, sharedCache.Collection1, { root } } });
+        sharedCache.Provide(sharedCache.Collection1, { root }, CORE_FETCH_COOKIE);
+        sharedCache.Runtime.WaitFor(
+            "preloaded leaf",
+            [&] {
+                return sharedCache.Counters->LoadInFlyPages->Val() == 0;
+            },
+            TDuration::Seconds(5));
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->LoadInFlyPages->Val(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->ActivePages->Val(), 1);
+    }
+
+    Y_UNIT_TEST(CoreInMemoryLeafWalkWaitsForPreloadBudget) {
+        const ui64 pageBytes = 10 + NActors::TSharedData::OverheadSize;
+        TSharedCacheConfig config = TSharedPageCacheMock::DefaultConfig();
+        config.SetMemoryLimit(128_MB);
+        config.SetInMemoryInFlyLimit(pageBytes - 1);
+        TSharedPageCacheMock sharedCache(config);
+
+        TEvAttach::TBtreeSeed seed;
+        seed.IndexCollectionId = sharedCache.Collection1->Label();
+        seed.DataCollectionId = sharedCache.Collection1->Label();
+        seed.Root = _P(0, EPage::DataPage);
+        seed.LevelCount = 0;
+        sharedCache.Attach(sharedCache.Sender1, sharedCache.Collection1,
+            ECacheMode::TryKeepInMemory, { seed }, true);
+        sharedCache.CheckFetches({});
+
+        NKikimrConfig::TAppConfig appConfig;
+        appConfig.MutableSharedCacheConfig()->CopyFrom(config);
+        appConfig.MutableSharedCacheConfig()->SetInMemoryInFlyLimit(pageBytes);
+        sharedCache.UpdateConfig(appConfig);
+        sharedCache.CheckFetches({ TFetch{ 10, sharedCache.Collection1, { seed.Root } } });
+        sharedCache.Provide(sharedCache.Collection1, { seed.Root }, CORE_FETCH_COOKIE);
+        sharedCache.CheckFetches({});
+    }
+
+    Y_UNIT_TEST(CoreInMemoryIndexWalkWaitsForPreloadBudget) {
+        const ui64 pageBytes = 10 + NActors::TSharedData::OverheadSize;
+        TSharedCacheConfig config = TSharedPageCacheMock::DefaultConfig();
+        config.SetMemoryLimit(128_MB);
+        config.SetInMemoryInFlyLimit(pageBytes - 1);
+        TSharedPageCacheMock sharedCache(config);
+
+        TEvAttach::TBtreeSeed seed;
+        seed.IndexCollectionId = sharedCache.Collection1->Label();
+        seed.DataCollectionId = sharedCache.Collection1->Label();
+        seed.Root = _P(0, EPage::BTreeIndexV2);
+        seed.LevelCount = 1;
+        seed.QueueDataPages = false;
+        sharedCache.Attach(sharedCache.Sender1, sharedCache.Collection1,
+            ECacheMode::TryKeepInMemory, { seed }, true);
+        sharedCache.CheckFetches({});
+
+        NKikimrConfig::TAppConfig appConfig;
+        appConfig.MutableSharedCacheConfig()->CopyFrom(config);
+        appConfig.MutableSharedCacheConfig()->SetInMemoryInFlyLimit(pageBytes);
+        sharedCache.UpdateConfig(appConfig);
+        sharedCache.CheckFetches({ TFetch{ 10, sharedCache.Collection1, { seed.Root } } });
+        sharedCache.Fail(sharedCache.Collection1, { seed.Root }, CORE_FETCH_COOKIE);
+        sharedCache.CheckResults({ TFetch{ 0, sharedCache.Collection1, {} } }, NKikimrProto::ERROR);
+        sharedCache.CheckFetches({});
+    }
 }
 
 } // namespace NKikimr::NSharedCache
