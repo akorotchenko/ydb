@@ -54,6 +54,15 @@ ui64 SafeDiff(ui64 a, ui64 b) {
     return a - Min(a, b);
 }
 
+ui64 GetCacheCapacityCeiling(ui64 hardLimitBytes, const TProcessMemoryInfo& memoryInfo) {
+    if (hardLimitBytes) {
+        return hardLimitBytes;
+    }
+    bool hasMemTotalHardLimit = false;
+    const ui64 detectedLimit = GetHardLimitBytes({}, memoryInfo, hasMemTotalHardLimit);
+    return detectedLimit ? detectedLimit : GetHardLimitBytes({}, {}, hasMemTotalHardLimit);
+}
+
 ui64 GetMemoryMapsCountOrZero() {
     try {
         return GetMemoryMapsCount();
@@ -374,6 +383,8 @@ private:
 
         bool hasMemTotalHardLimit = false;
         ui64 hardLimitBytes = GetHardLimitBytes(Config, processMemoryInfo, hasMemTotalHardLimit);
+        const ui64 cacheCapacityCeiling =
+            GetCacheCapacityCeiling(hardLimitBytes, processMemoryInfo);
         ui64 softLimitBytes = GetSoftLimitBytes(Config, hardLimitBytes);
         ui64 targetUtilizationBytes = GetTargetUtilizationBytes(Config, hardLimitBytes);
         ui64 activitiesLimitBytes = ResourceBrokerSelfConfig.LimitBytes
@@ -491,15 +502,29 @@ private:
                 const ui64 growthReduction = consumer.RequestedGrowth - reservation;
                 limitReduction += Min(growthReduction, Max<ui64>() - limitReduction);
             }
-            const auto plan = PlanConsumerLimits(
-                consumer, consumer.GetLimit(coefficient), proportionalCoefficient, limitReduction);
+            const ui64 nominalLimit = consumer.GetLimit(coefficient);
+            const auto plan =
+                PlanConsumerLimits(consumer, nominalLimit, proportionalCoefficient, limitReduction);
             consumersLimitBytes += Min(plan.LimitBytes, ui64(Max<i64>()) - consumersLimitBytes);
             if (GetConsumerTraits(consumer.Kind).ElasticLimit) {
                 resultingConsumersConsumption += plan.ReservationBytes;
             }
 
             ReportConsumer(ctx, consumer, plan, memoryStats);
-            ApplyLimit(consumer, plan);
+            ui64 maxLimitBytes = 0;
+            std::optional<TConsumerLimitPlan> currentPlan;
+            const TVector<TConsumerShare>* currentShares = nullptr;
+            if (consumer.Kind == EMemoryConsumerKind::SharedCache) {
+                maxLimitBytes = consumer.MaxBytes ? consumer.MaxBytes : cacheCapacityCeiling;
+                Y_ENSURE(maxLimitBytes > 0, "Shared-cache maximum allocation must be positive");
+                // Current limits use the shares before reductions on the same report.
+                if (limitReduction) {
+                    currentPlan =
+                        PlanConsumerLimits(consumer, nominalLimit, proportionalCoefficient, 0);
+                }
+                currentShares = currentPlan ? &currentPlan->Shares : &plan.Shares;
+            }
+            ApplyLimit(consumer, plan, maxLimitBytes, currentShares);
         }
 
         Counters->GetCounter("Stats/ConsumersLimit")->Set(consumersLimitBytes);
@@ -735,13 +760,18 @@ private:
                  .ReservationBytes = SafeDiff(limitBytes, consumer.Consumption) };
     }
 
-    void ApplyLimit(const TConsumerState& consumer, const TConsumerLimitPlan& plan) const {
+    void ApplyLimit(
+        const TConsumerState& consumer,
+        const TConsumerLimitPlan& plan,
+        ui64 maxLimitBytes,
+        const TVector<TConsumerShare>* currentShares) const
+    {
         switch (GetConsumerTraits(consumer.Kind).LimitDelivery) {
             case ELimitDelivery::MemTableCompaction:
                 ApplyMemTableLimit(plan.LimitBytes);
                 break;
             case ELimitDelivery::LimitShares:
-                SendLimitShares(plan.Shares);
+                SendLimitShares(plan.Shares, maxLimitBytes, currentShares);
                 break;
             case ELimitDelivery::PortionsCacheSetter:
                 NKikimr::NOlap::NStorageOptimizer::IOptimizerPlanner::SetPortionsCacheLimit(
@@ -750,10 +780,22 @@ private:
         }
     }
 
-    void SendLimitShares(const TVector<TConsumerShare>& shares) const {
-        for (const auto& share : shares) {
+    void SendLimitShares(
+        const TVector<TConsumerShare>& shares,
+        ui64 maxLimitBytes,
+        const TVector<TConsumerShare>* currentShares) const
+    {
+        Y_DEBUG_ABORT_UNLESS(!currentShares || shares.size() == currentShares->size());
+        for (size_t index = 0; index < shares.size(); ++index) {
+            const auto& share = shares[index];
+            Y_DEBUG_ABORT_UNLESS(
+                !currentShares || share.Registrant == (*currentShares)[index].Registrant);
+            const ui64 currentLimitBytes = currentShares ? (*currentShares)[index].Bytes : 0;
             // Delivery tracking turns a send to a dead registrant into TEvUndelivered, which drops its entry
-            Send(share.Registrant, new TEvConsumerLimit(share.Bytes), IEventHandle::FlagTrackDelivery);
+            Send(
+                share.Registrant,
+                new TEvConsumerLimit(share.Bytes, maxLimitBytes, currentLimitBytes),
+                IEventHandle::FlagTrackDelivery);
         }
     }
 
