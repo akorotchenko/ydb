@@ -77,6 +77,7 @@ SRCS(
     ut_bloom.cpp
     ut_shared_sausagecache.cpp
     ut_shared_sausagecache_actor.cpp
+    ut_shared_sausagecache_lf_actor.cpp
     ut_slice.cpp
     ut_slice_loader.cpp
     ut_tier_predicate.cpp
