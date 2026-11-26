@@ -1,8 +1,10 @@
+#include <ydb/core/tablet_flat/test/libs/table/cache_fixture.h>
 #include "flat_part_charge_range.h"
 #include "flat_stat_table.h"
 #include "flat_stat_table_mixed_index.h"
 #include "flat_stat_table_btree_index.h"
 #include "flat_stat_part.h"
+#include "flat_stat_page.h"
 #include <test/libs/table/wrap_iter.h>
 #include <test/libs/table/wrap_part.h>
 #include <ydb/core/tablet_flat/test/libs/rows/layout.h>
@@ -13,6 +15,8 @@
 #include <ydb/core/tablet_flat/test/libs/table/test_writer.h>
 
 #include <library/cpp/testing/unittest/registar.h>
+#include <util/generic/scope.h>
+#include <type_traits>
 
 namespace NKikimr::NTable {
 
@@ -29,7 +33,8 @@ namespace {
             return Touch(part, location, groupId, type, NTest::TTestEnv::TryGetPage(part, location, groupId));
         }
 
-        const TSharedData* TryGetIndexPage(const TPart *part, const TPageLocation& location, TGroupId groupId) override
+        const TSharedData* TryGetIndexPage(
+            const TPart* part, const TPageLocation& location, TGroupId groupId) override
         {
             auto type = location.Type;
             if (type == EPage::Undef && location.Offset.IsPageIndex()) {
@@ -39,7 +44,8 @@ namespace {
             return Touch(part, location, TGroupId(part->IndexSlot(groupId)), type, NTest::TTestEnv::TryGetIndexPage(part, location, groupId));
         }
 
-        const TSharedData* Touch(const TPart *part, const TPageLocation& location, TGroupId groupId, EPage type, const TSharedData* page)
+        const TSharedData* Touch(const TPart* part, const TPageLocation& location, TGroupId groupId,
+            EPage type, const TSharedData* page)
         {
             bool newTouch = Touched[{part, groupId}].insert(location.Offset).second;
 
@@ -58,9 +64,10 @@ namespace {
                 }
             }
 
-            return newTouch && Faulty
-                ? nullptr
-                : page;
+            if (newTouch && Faulty) {
+                return {};
+            }
+            return page;
         }
 
         TMap<std::pair<const TPart*, TGroupId>, TSet<TPageOffset>> Touched;
@@ -142,9 +149,10 @@ namespace {
         UNIT_ASSERT_VALUES_EQUAL(stats.DataSize.Size, expectedData);
         UNIT_ASSERT_VALUES_EQUAL(stats.IndexSize.Size, expectedIndex);
     }
-}
 
-Y_UNIT_TEST_SUITE(BuildStatsFlatIndex) {
+} // namespace
+
+Y_UNIT_TEST_SUITE_F(BuildStatsFlatIndex, ::NKikimr::NTable::NTest::TTableCacheTest) {
     using namespace NTest;
     const bool WriteBTreeIndex = false;
 
@@ -240,7 +248,7 @@ Y_UNIT_TEST_SUITE(BuildStatsFlatIndex) {
     }
 }
 
-Y_UNIT_TEST_SUITE(BuildStatsMixedIndex) {
+Y_UNIT_TEST_SUITE_F(BuildStatsMixedIndex, ::NKikimr::NTable::NTest::TTableCacheTest) {
     using namespace NTest;
     const bool WriteBTreeIndex = true;
 
@@ -375,7 +383,7 @@ Y_UNIT_TEST_SUITE(BuildStatsMixedIndex) {
     }
 }
 
-Y_UNIT_TEST_SUITE(BuildStatsBTreeIndex) {
+Y_UNIT_TEST_SUITE_F(BuildStatsBTreeIndex, ::NKikimr::NTable::NTest::TTableCacheTest) {
     using namespace NTest;
     const bool WriteBTreeIndex = true;
 
@@ -450,7 +458,7 @@ Y_UNIT_TEST_SUITE(BuildStatsBTreeIndex) {
     }
 }
 
-Y_UNIT_TEST_SUITE(BuildStatsHistogram) {
+Y_UNIT_TEST_SUITE_F(BuildStatsHistogram, ::NKikimr::NTable::NTest::TTableCacheTest) {
     using namespace NTest;
 
     enum TMode {
@@ -1175,7 +1183,7 @@ Y_UNIT_TEST_SUITE(BuildStatsHistogram) {
 // Section 3.4: V2 twin stats tests
 // ========================================================================
 
-Y_UNIT_TEST_SUITE(BuildStatsBTreeIndexV2) {
+Y_UNIT_TEST_SUITE_F(BuildStatsBTreeIndexV2, ::NKikimr::NTable::NTest::TTableCacheTest) {
     using namespace NTest;
 
     // Shared twin-conf builder: V1 and V2 differ only in WriteBTreeIndexV2 and

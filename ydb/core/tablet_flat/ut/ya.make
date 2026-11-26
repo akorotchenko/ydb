@@ -11,9 +11,6 @@ ELSE()
 ENDIF()
 
 SRCS(
-    cache_item_ut.cpp
-    cache_cyclic_buffer_ut.cpp
-    cache_accounting_ut.cpp
     flat_cxx_database_ut.cpp
     ut_db_iface.cpp
     ut_db_scheme.cpp
@@ -32,9 +29,16 @@ SRCS(
     shared_cache_s3fifo_ut.cpp
     shared_cache_tiered_ut.cpp
     shared_handle_ut.cpp
+    cache_cyclic_buffer_ut.cpp
+    cache_item_ut.cpp
+    cache_accounting_ut.cpp
+    cache_space_ut.cpp
+    cache_table_ut.cpp
+    cache_thread_ut.cpp
     ut_btree_index_nodes.cpp
     ut_btree_index_iter_charge.cpp
     ut_page_read_env.cpp
+    ut_page_cache_backend.cpp
     ut_self.cpp
     ut_iterator.cpp
     ut_key_blocks.cpp

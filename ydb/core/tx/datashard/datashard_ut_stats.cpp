@@ -1,6 +1,9 @@
+#include <ydb/core/tablet_flat/cache_thread_test.h>
 #include "datashard_ut_common_kqp.h"
 #include <ydb/core/tablet_flat/shared_cache_counters.h>
-#include <ydb/core/tablet_flat/shared_cache_events.h>
+#include <ydb/core/tablet_flat/shared_cache_events_lf.h>
+#include <ydb/core/base/memory_controller_iface.h>
+#include <util/generic/scope.h>
 #include <ydb/core/tx/datashard/ut_common/datashard_ut_common.h>
 #include <ydb/core/tx/schemeshard/ut_helpers/helpers_flags_n.h>  // for Y_UNIT_TEST_FLAGS_N
 #include <ydb/core/tablet_flat/shared_sausagecache.h>
@@ -393,7 +396,9 @@ Y_UNIT_TEST_SUITE(DataShardStats) {
         }
 
         // each batch ~70KB, ~700KB in total
-        auto counters = MakeHolder<TSharedPageCacheCounters>(GetServiceCounters(runtime.GetDynamicCounters(), "tablets")->GetSubgroup("type", "S_CACHE"));
+        auto counters =
+            MakeHolder<TCacheCounters>(GetServiceCounters(runtime.GetDynamicCounters(), "tablets")
+                    ->GetSubgroup("type", "S_CACHE"));
         Cerr << "ActiveBytes = " << counters->ActiveBytes->Val() << " PassiveBytes = " << counters->PassiveBytes->Val() << Endl;
         UNIT_ASSERT_LE(counters->Owners->Val(), 2);
         UNIT_ASSERT_LE(counters->PageCollectionOwners->Val(), 2);
@@ -476,6 +481,7 @@ Y_UNIT_TEST_SUITE(DataShardStats) {
 
         TPortManager pm;
         TServerSettings serverSettings(pm.GetPort(2134));
+        serverSettings.AppConfig->MutableFeatureFlags()->SetEnableLockFreePageCache(true);
         serverSettings.SetDomainName("Root")
             .SetUseRealThreads(false);
 
@@ -494,15 +500,43 @@ Y_UNIT_TEST_SUITE(DataShardStats) {
 
         UpsertRows(server, sender);
 
-        TBlockEvents<NSharedCache::TEvResult> block(runtime, [&](const NSharedCache::TEvResult::TPtr& event) {
-            return runtime.FindActorName(event->GetRecipientRewrite()) == "DATASHARD_STATS_BUILDER";
+        // Cached pages do not send a reply; force a statistics page miss after compaction.
+        auto& cache = *runtime.GetAppData().SharedCache;
+        TBlockEvents<NMemory::TEvConsumerLimit> limits(runtime, [&](const auto& event) {
+            return event->GetRecipientRewrite() == NSharedCache::MakeSharedPageCacheId()
+                && event->Sender != sender;
+        });
+        runtime.Send(new IEventHandle(NSharedCache::MakeSharedPageCacheId(), sender,
+            new NMemory::TEvConsumerLimit(0, cache.HardLimit(), cache.CurrentLimit())));
+        runtime.WaitFor(
+            "disabled cache retention",
+            [&] {
+                return cache.SoftLimit() == 0;
+            },
+            TDuration::Seconds(10));
+        std::deque<NSharedCache::TEvResult::TPtr> blocked;
+        auto block = runtime.AddObserver<NSharedCache::TEvResult>([&](auto& event) {
+            if (runtime.FindActorName(event->GetRecipientRewrite()) == "DATASHARD_STATS_BUILDER") {
+                blocked.emplace_back(std::move(event));
+            }
         });
 
         CompactTable(runtime, shard1, tableId1, false);
 
-        runtime.WaitFor("blocked read", [&]{ return block.size(); }, TDuration::Seconds(10));
+        runtime.WaitFor(
+            "blocked read",
+            [&] {
+                return !blocked.empty();
+            },
+            TDuration::Seconds(10));
 
-        block.Stop().Unblock();
+        block.Remove();
+        while (!blocked.empty()) {
+            const ui32 nodeIndex =
+                blocked.front()->GetRecipientRewrite().NodeId() - runtime.GetFirstNodeId();
+            runtime.Send(blocked.front().Release(), nodeIndex, true);
+            blocked.pop_front();
+        }
 
         {
             Cerr << "Waiting stats.." << Endl;
