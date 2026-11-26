@@ -777,6 +777,198 @@ Y_UNIT_TEST_SUITE(TPDiskToolRestoreTablet) {
         bundle->SetEpoch(NTable::TEpoch::Zero().ToProto());
     }
 
+    void ExportPart(TExport & dir, const TWrittenPart& part, const TString& scheme) {
+        for (const auto& glob : part.Blobs) {
+            dir.PutGlob(glob.GId, glob.Data);
+        }
+        const auto alter = dir.PutWhole(1, 1, 0, CookieFor(EIdx::Alter), scheme);
+        NKikimrExecutorFlat::TLogSnapshot snap;
+        snap.SetSerial(1);
+        PutLogoBlobId(snap.AddSchemeInfoBodies(), alter);
+        FillBundle(snap.AddDbParts(), part);
+        const auto snapId =
+            dir.PutWhole(1, 2, 0, CookieFor(EIdx::SnapLz4), Pack(snap.SerializeAsString()));
+        dir.PutWhole(
+            1, 2, 0, 0, TLogEntryBuilder(1, 2).Snapshot().Confirmed(0).Ref(snapId).Serialize());
+    }
+
+    struct TPartReader {
+        TExport Dir;
+        TIssueLog Issues;
+        TBlobStore Store;
+        THolder<TTabletBoot> Boot;
+
+        TPartReader(const TWrittenPart& part, const TString& scheme)
+            : Store({}, Issues)
+        {
+            ExportPart(Dir, part, scheme);
+            UNIT_ASSERT(Store.AddDirectory(Dir.Path()));
+            const auto history = RebuildTabletHistory(Store, Tablet, 0, Issues);
+            UNIT_ASSERT_C(history.Ok, Complaints(Issues));
+            Boot = MakeHolder<TTabletBoot>(Store, Tablet, Issues, 8_MB);
+            UNIT_ASSERT_C(Boot->Run(history), Complaints(Issues));
+        }
+    };
+
+    Y_UNIT_TEST(IteratorRetainsExternalValuesAcrossRowVersions) {
+        TSourceDb source;
+        const TString scheme = source.MakeScheme(1, 1);
+        const TVector<std::pair<ui64, TString>> rows{ { 1, TString(64_KB, 'a') },
+            { 1, TString(64_KB, 'b') } };
+        const auto written = WritePart(source.Db.GetRowScheme(TableId), rows, true, true);
+        TPartReader reader(written, scheme);
+        auto& db = reader.Boot->Database();
+        const auto parts = db.GetTableParts(TableId);
+        UNIT_ASSERT_VALUES_EQUAL(parts.size(), 1u);
+        const auto* part = parts[0].Part.Get();
+        const TVector<NTable::TTag> tags{ 1, 2 };
+        NTable::TPartIter it(part, tags, db.GetRowScheme(TableId)->Keys, &reader.Boot->Pages());
+        UNIT_ASSERT(it.Seek(NTable::TRowId(0)) == NTable::EReady::Data);
+        NTable::TRowState newer(tags.size());
+        it.Apply(newer, nullptr, nullptr);
+        UNIT_ASSERT_VALUES_EQUAL(newer.Get(1).AsBuf(), rows[0].second);
+        NTable::TIteratorStats stats;
+        NTable::TTransactionSet decided;
+        UNIT_ASSERT(it.SkipToRowVersion(TRowVersion(1, 1), stats, nullptr, nullptr, decided)
+            == NTable::EReady::Data);
+        NTable::TRowState older(tags.size());
+        it.Apply(older, nullptr, nullptr);
+        auto& cache = NSharedCache::TCache::Get();
+        cache.RunMaintenance();
+        UNIT_ASSERT_VALUES_EQUAL(newer.Get(1).AsBuf(), rows[0].second);
+        UNIT_ASSERT_VALUES_EQUAL(older.Get(1).AsBuf(), rows[1].second);
+        UNIT_ASSERT(cache.PayloadUsage() >= rows[0].second.size() + rows[1].second.size());
+        UNIT_ASSERT(it.Next() == NTable::EReady::Gone);
+        ReleaseRowBuffers(reader.Boot->Pages());
+        UNIT_ASSERT(cache.PayloadUsage() < rows[0].second.size());
+    }
+
+    Y_UNIT_TEST(PointSelectRetainsExternalValues) {
+        TSourceDb source;
+        const TString scheme = source.MakeScheme(1, 1);
+        const TVector<std::pair<ui64, TString>> rows{ { 1, TString(64_KB, 'a') },
+            { 2, TString(64_KB, 'b') } };
+        const auto written = WritePart(source.Db.GetRowScheme(TableId), rows, true);
+        TPartReader reader(written, scheme);
+        auto& db = reader.Boot->Database();
+        db.Begin(NTable::TTxStamp(Max<ui32>(), 0), reader.Boot->Pages());
+        const TVector<NTable::TTag> tags{ 1, 2 };
+        auto& cache = NSharedCache::TCache::Get();
+        for (const auto& [key, value] : rows) {
+            const TRawTypeValue keyValue(&key, sizeof(key), NScheme::NTypeIds::Uint64);
+            NTable::TRowState row;
+            UNIT_ASSERT(db.Select(TableId, { &keyValue, 1 }, tags, row) == NTable::EReady::Data);
+            cache.RunMaintenance();
+            UNIT_ASSERT_VALUES_EQUAL(row.Get(1).AsBuf(), value);
+            UNIT_ASSERT(cache.PayloadUsage() >= value.size());
+        }
+        const ui64 missing = 100;
+        const TRawTypeValue keyValue(&missing, sizeof(missing), NScheme::NTypeIds::Uint64);
+        NTable::TRowState row;
+        UNIT_ASSERT(db.Select(TableId, { &keyValue, 1 }, tags, row) == NTable::EReady::Gone);
+        ReleaseRowBuffers(reader.Boot->Pages());
+        UNIT_ASSERT(cache.PayloadUsage() < rows.back().second.size());
+    }
+
+    Y_UNIT_TEST(ScanReleasesPagesBeyondInitialCapacity) {
+        TSourceDb source;
+        const TString scheme = source.MakeScheme(1, 1);
+        const TString value(64_KB, 'x');
+        TVector<std::pair<ui64, TString>> rows;
+        for (ui64 key = 1; key <= 2304; ++key) {
+            rows.emplace_back(key, value);
+        }
+        const auto part = WritePart(source.Db.GetRowScheme(TableId), rows, true);
+        TExport dir;
+        ExportPart(dir, part, scheme);
+        TRestored restored;
+        Restore(dir.Path(), restored, {}, 1_MB);
+        UNIT_ASSERT_C(restored.Ok, Complaints(restored.Issues));
+        UNIT_ASSERT_VALUES_EQUAL(restored.Dump.Incomplete, 0u);
+        UNIT_ASSERT_VALUES_EQUAL(restored.Dump.Rows, rows.size());
+        UNIT_ASSERT(restored.Dump.Tables[0].Bytes > 128_MB);
+        UNIT_ASSERT(rows.size() > restored.InitialCacheHandles);
+        UNIT_ASSERT_VALUES_EQUAL(restored.FinalCacheHandles, restored.InitialCacheHandles);
+        UNIT_ASSERT_VALUES_EQUAL(restored.FinalCacheBytes, 1_MB);
+        const auto lines = restored.Lines(TableId, "data");
+        UNIT_ASSERT_VALUES_EQUAL(lines.size(), rows.size() + 1);
+        for (const auto& [key, body] : rows) {
+            UNIT_ASSERT_VALUES_EQUAL(lines[key], TStringBuilder() << key << "\t" << body);
+        }
+    }
+
+    Y_UNIT_TEST(LargerPageReclaimsSmallerPagesWithinBudget) {
+        TSourceDb source;
+        const TString scheme = source.MakeScheme(1, 1);
+        TVector<std::pair<ui64, TString>> rows;
+        for (ui64 key = 1; key <= 400; ++key) {
+            rows.emplace_back(key, TString(4096, 's'));
+        }
+        rows.emplace_back(rows.size() + 1, TString(8_MB - 256_KB, 'l'));
+        const auto part = WritePart(source.Db.GetRowScheme(TableId), rows, true);
+        TExport dir;
+        ExportPart(dir, part, scheme);
+        TIssueLog issues;
+        TBlobStore store({}, issues);
+        UNIT_ASSERT(store.AddDirectory(dir.Path()));
+        const auto history = RebuildTabletHistory(store, Tablet, 0, issues);
+        UNIT_ASSERT_C(history.Ok, Complaints(issues));
+        TTabletBoot boot(store, Tablet, issues, 8_MB);
+        UNIT_ASSERT_C(boot.Run(history), Complaints(issues));
+        auto& cache = NSharedCache::TCache::Get();
+        const ui64 handles = cache.PhysicalHandleCount();
+        UNIT_ASSERT(cache.UpdateSoftLimitOverride(1));
+        auto& db = boot.Database();
+        db.Begin(NTable::TTxStamp(Max<ui32>(), 0), boot.Pages());
+        const TVector<NTable::TTag> tags{ 1, 2 };
+        auto it = db.IterateRange(TableId, {}, tags, TRowVersion::Max());
+        for (size_t index = 0; index + 1 < rows.size(); ++index) {
+            ReleaseRowBuffers(boot.Pages());
+            UNIT_ASSERT(it->Next(NTable::ENext::Data) == NTable::EReady::Data);
+            UNIT_ASSERT_VALUES_EQUAL(it->Row().Get(1).AsBuf(), rows[index].second);
+        }
+        ReleaseRowBuffers(boot.Pages());
+        UNIT_ASSERT(cache.ColdReclaimableItems() > NSharedCache::CacheTransitionWorkBatch);
+        const ui64 smallPageBytes = 4096 + 128 + NActors::TSharedData::OverheadSize;
+        UNIT_ASSERT(cache.PayloadUsage() + rows.back().second.size()
+            > cache.CurrentLimit() + NSharedCache::CacheTransitionWorkBatch * smallPageBytes);
+        UNIT_ASSERT(it->Next(NTable::ENext::Data) == NTable::EReady::Data);
+        UNIT_ASSERT_VALUES_EQUAL(it->Row().Get(1).AsBuf(), rows.back().second);
+        UNIT_ASSERT_VALUES_EQUAL(cache.PhysicalHandleCount(), handles);
+        UNIT_ASSERT_VALUES_EQUAL(cache.CurrentLimit(), 8_MB);
+    }
+
+    Y_UNIT_TEST(ExternalValuesRemainValidUntilRendered) {
+        constexpr ui32 valueColumns = 256;
+        TSourceDb source;
+        const TString scheme = source.MakeScheme(1, 1, valueColumns);
+        const TVector<std::pair<ui64, TString>> rows{ { 1, TString(4096, 'a') },
+            { 2, TString(4096, 'b') } };
+        const auto part = WritePart(source.Db.GetRowScheme(TableId), rows, true);
+        TExport dir;
+        ExportPart(dir, part, scheme);
+        TRestored restored;
+        Restore(dir.Path(), restored, {}, 8_MB);
+        UNIT_ASSERT_C(restored.Ok, Complaints(restored.Issues));
+        UNIT_ASSERT_VALUES_EQUAL(restored.Dump.Incomplete, 0u);
+        UNIT_ASSERT_VALUES_EQUAL(restored.Dump.Rows, rows.size());
+        UNIT_ASSERT(valueColumns < restored.InitialCacheHandles);
+        UNIT_ASSERT_VALUES_EQUAL(restored.FinalCacheHandles, restored.InitialCacheHandles);
+        const auto lines = restored.Lines(TableId, "data");
+        UNIT_ASSERT_VALUES_EQUAL(lines.size(), rows.size() + 1);
+        for (const auto& [key, body] : rows) {
+            TStringBuilder expected;
+            expected << key;
+            for (ui32 index = 1; index <= valueColumns; ++index) {
+                expected << "\t" << body;
+                if (index > 1) {
+                    expected << ":" << index;
+                }
+            }
+            UNIT_ASSERT_VALUES_EQUAL(lines[key], TString(expected));
+        }
+    }
+
     Y_UNIT_TEST(PartEndToEnd) {
         TSourceDb source;
         const TString scheme = source.MakeScheme(1, 1);
