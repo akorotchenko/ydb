@@ -23,36 +23,44 @@ namespace NBoot {
 
         TBundleLoadStep() = delete;
 
-        TBundleLoadStep(IStep *owner, ui32 table, TSwitch::TBundle &bundle)
+        TBundleLoadStep(
+                IStep* owner,
+                ui32 table,
+                TSwitch::TBundle& bundle,
+                TIntrusivePtr<IPageMetadataWorkingSet> workingSet)
             : IStep(owner, NBoot::EStep::Bundle)
             , Table(table)
+            , WorkingSet(std::move(workingSet))
             , PageCollections(std::move(bundle.PageCollections))
-            , Legacy(std::move(bundle.Legacy))
-            , Opaque(std::move(bundle.Opaque))
-            , Deltas(std::move(bundle.Deltas))
-            , Epoch(bundle.Epoch)
+            , Parts(
+                  NTable::TPartComponents{
+                      .PageCollectionComponents =
+                          NTable::TPartComponents::MakePageCollections(PageCollections),
+                      .Legacy = std::move(bundle.Legacy),
+                      .Opaque = std::move(bundle.Opaque),
+                      .Deltas = std::move(bundle.Deltas),
+                      .Epoch = bundle.Epoch,
+                  })
         {
-
+            // Boot queues every bundle step before starting metadata requests
+            if (WorkingSet) {
+                WorkingSet->AddCollections(Parts.PageCollectionComponents);
+            }
         }
 
     private: /* IStep, boot logic DSL actor interface   */
-        void Start() override
-        {
-            auto environment = Logic->PageCache.MakeLoaderEnvironment(PageCollections, Back->PageCollections.Get());
-            NTable::TPartComponents parts{
-                .PageCollectionComponents = NTable::TPartComponents::MakePageCollections(PageCollections),
-                .Legacy = std::move(Legacy),
-                .Opaque = std::move(Opaque),
-                .Deltas = std::move(Deltas),
-                .Epoch = Epoch,
-            };
-            Loader = new NTable::TLoader(std::move(environment), std::move(parts));
+        void Start() override {
+            if (Logic->Cancelled) {
+                return;
+            }
+            auto environment = Logic->PageCache.MakeLoaderEnvironment(
+                PageCollections, Back->PageCollections.Get());
+            Loader = new NTable::TLoader(std::move(environment), std::move(Parts));
             Loader->BeginMetadata(MetadataContext());
             TryFinalize();
         }
 
-        bool HandleBio(const TPageCacheResult& msg, NActors::IEventBase& event) override
-        {
+        bool HandleBio(const TPageCacheResult& msg, NActors::IEventBase& event) override {
             Y_ENSURE(Loader, "PageCollections loader got un unexpected pages fetch");
 
             LeftReads -= 1;
@@ -71,8 +79,7 @@ namespace NBoot {
             return msg.Status == NKikimrProto::OK;
         }
 
-        void HandleStep(TIntrusivePtr<IStep> step) override
-        {
+        void HandleStep(TIntrusivePtr<IStep> step) override {
             auto* load = step->FinalCast<TLoadBlobs>();
             const auto result = Loader->SaveMetadata(load->Cookie, load->PlainData());
             if (result == NTable::EMetadataLoadResult::Error) {
@@ -104,30 +111,33 @@ namespace NBoot {
         }
 
     private:
-        NTable::TMetadataLoadContext MetadataContext()
-        {
-            return { *this, TActivationContext::ActorSystem(), Logic->SelfId, Logic->BootAttempt,
-                NBlockIO::EPriority::Fast };
+        NTable::TMetadataLoadContext MetadataContext() {
+            return {
+                *this,
+                TActivationContext::ActorSystem(),
+                Logic->SelfId,
+                Logic->BootAttempt,
+                NBlockIO::EPriority::Fast,
+                WorkingSet.Get(),
+            };
         }
 
-        void LoadRawMetadata(ui32 slot, const NPageCollection::TLargeGlobId& id)
-        {
-            Spawn<TLoadBlobs>(id, slot);
+        void LoadRawMetadata(ui32 slot, const NPageCollection::TLargeGlobId& descriptor) {
+            Spawn<TLoadBlobs>(descriptor, slot);
         }
 
-        bool SendMetadataRequest(ui32 slot, const void* request, THolder<NActors::IEventBase> event)
-        {
-            return Logic->LoadMetadata(this, slot, PageCollections[slot].LargeGlobId, request, std::move(event));
+        bool SendMetadataRequest(ui32 slot, const void* request, THolder<NActors::IEventBase> event) {
+            return Logic->LoadMetadata(
+                this, slot, PageCollections.at(slot).LargeGlobId, request, std::move(event));
         }
 
-        void SendMetadataUpdate(THolder<NActors::IEventBase> event)
-        {
+        void SendMetadataUpdate(THolder<NActors::IEventBase> event) {
             Logic->UpdateMetadata(std::move(event));
         }
 
         void TryFinalize()
         {
-            if (!Loader->MetadataReady()) {
+            if (Logic->Cancelled || !Loader->MetadataReady()) {
                 return;
             }
             if (!LeftReads) {
@@ -145,8 +155,9 @@ namespace NBoot {
                         << NFmt::Do(*Back) << " table " << Table
                         << " part loaded, page collections [";
 
-                    for (ui32 slot : xrange(partStore->GetPageCollectionCount()))
-                        logl << " " << partStore->GetPageCollectionRef(slot)->Label();
+                    for (ui32 slot : xrange(partStore->GetPageCollectionCount())) {
+                        logl << " " << partStore->GetPageCollection(slot)->Label();
+                    }
 
                     logl << " ]";
                 }
@@ -160,13 +171,11 @@ namespace NBoot {
 
     private:
         const ui32 Table = Max<ui32>();
+        TIntrusivePtr<IPageMetadataWorkingSet> WorkingSet;
 
         TAutoPtr<NTable::TLoader> Loader;
         TVector<NPageCollection::TPageCollectionId> PageCollections;
-        TString Legacy;
-        TString Opaque;
-        TVector<TString> Deltas;
-        NTable::TEpoch Epoch;
+        NTable::TPartComponents Parts;
 
         TLeft LeftReads;
     };

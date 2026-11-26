@@ -3,6 +3,7 @@
 #include <ydb/core/grpc_services/base/base.h>
 #include <ydb/core/mon/mon.h>
 #include <ydb/core/tablet/tablet_monitoring_proxy.h>
+#include <ydb/core/tablet_flat/shared_cache_events_lf.h>
 #include <ydb/core/tablet_flat/shared_sausagecache.h>
 #include <ydb/core/testlib/actors/wait_events.h>
 #include <ydb/library/actors/http/http_proxy.h>
@@ -288,9 +289,23 @@ public:
 
     void SetSharedCacheLimit(ui64 memoryLimit)
     {
+        const bool lockFree = Env.GetAppData().UseLockFreePageCache();
         TWaitForFirstEvent<NMemory::TEvConsumerLimit> wait(Env);
-        Env.Send(NSharedCache::MakeSharedPageCacheId(), TActorId{}, new NMemory::TEvConsumerLimit(memoryLimit));
+        Env.Send(
+            NSharedCache::MakeSharedPageCacheId(), TActorId{},
+            new NMemory::TEvConsumerLimit(memoryLimit, lockFree ? 8_MB : 0));
         wait.Wait();
+        if (lockFree && !memoryLimit) {
+            auto& cache = NSharedCache::TCache::Get();
+            for (ui32 step = 0;
+                 step < 400 && (cache.HotPages() != 0 || cache.ColdRingEntries() != 0); ++step) {
+                TWaitForFirstEvent<TKikimrEvents::TEvWakeup> maintenance(Env);
+                Env.Send(
+                    NSharedCache::MakeSharedPageCacheId(), TActorId{},
+                    new TKikimrEvents::TEvWakeup(ui64(NSharedCache::EWakeupTag::DoGCManual)));
+                maintenance.Wait();
+            }
+        }
     }
 
     ui64 GetExecutorCumulativeCounter(TStringBuf name)

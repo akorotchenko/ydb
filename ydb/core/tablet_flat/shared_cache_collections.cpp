@@ -33,7 +33,7 @@ bool TCollectionLoadWorkingSet::AddCollection(const TLogoBlobID& id) {
     return true;
 }
 
-bool TCollectionRequest::Resolve(ECollectionLoadKind kind) noexcept {
+bool TCacheMetadataRequest::Resolve(ECollectionLoadKind kind) noexcept {
     if (kind != ECollectionLoadKind::Regular && kind != ECollectionLoadKind::Outer) {
         return false;
     }
@@ -43,13 +43,15 @@ bool TCollectionRequest::Resolve(ECollectionLoadKind kind) noexcept {
         || expected == kind;
 }
 
-bool TCollectionRequest::TryComplete() noexcept {
+bool TCacheMetadataRequest::TryComplete() noexcept {
     return !Cancelled_.load(std::memory_order_acquire)
         && !Completed_.exchange(true, std::memory_order_acq_rel);
 }
 
-TCollectionLoadController::TCollectionLoadController(
-    TCache& cache, const TActorId& owner, TCollectionLoadLimits limits)
+TCacheMetadataFetches::TCacheMetadataFetches(
+    TCache& cache,
+    const TActorId& owner,
+    TCollectionLoadLimits limits)
     : Cache_(cache)
     , Owner_(owner)
     , Limits_(limits)
@@ -57,8 +59,16 @@ TCollectionLoadController::TCollectionLoadController(
     Y_ENSURE(Limits_.Count >= 2 && Limits_.Bytes > 0, "Invalid collection-load work limits");
 }
 
-void TCollectionLoadController::Request(
-    const TActorId& sender, ui64 cookie, const TEvCollectionRequest& message)
+TCacheMetadataFetches::~TCacheMetadataFetches() {
+    for (auto& [_, job] : Jobs_) {
+        job.RawBuffers.Reset(Cache_.Accounting());
+    }
+}
+
+void TCacheMetadataFetches::Request(
+    const TActorId& sender,
+    ui64 cookie,
+    const TEvCollectionRequest& message)
 {
     Y_ENSURE(message.Request);
     auto& request = *message.Request;
@@ -72,7 +82,8 @@ void TCollectionLoadController::Request(
         || !descriptor.Lead.BlobSize()
         || descriptor.Bytes < descriptor.Lead.BlobSize()
         || descriptor.Bytes > Max<ui32>()
-        || descriptor.Group == NPageCollection::TLargeGlobId::InvalidGroup) {
+        || descriptor.Group == NPageCollection::TLargeGlobId::InvalidGroup
+        || request.Id.DataGroup == NPageCollection::TLargeGlobId::InvalidGroup) {
         Reply(waiter, NKikimrProto::ERROR, {}, "Invalid collection metadata descriptor");
         return;
     }
@@ -80,9 +91,9 @@ void TCollectionLoadController::Request(
     auto& load = it->second;
     if (inserted) {
         load.Id = NextLoadId_++;
-        load.Descriptor = request.Descriptor;
+        load.CollectionId = request.Id;
         load.Priority = message.Priority;
-    } else if (!(load.Descriptor == request.Descriptor)) {
+    } else if (!(load.CollectionId == request.Id)) {
         Reply(waiter, NKikimrProto::ERROR, {}, "Conflicting collection metadata descriptor");
         return;
     }
@@ -90,7 +101,7 @@ void TCollectionLoadController::Request(
     Queue(load);
 }
 
-void TCollectionLoadController::Update(const TCollectionRequest& request) {
+void TCacheMetadataFetches::Update(const TCacheMetadataRequest& request) {
     if (const auto* id = RetainedRequests_.FindPtr(&request)) {
         if (auto* load = Retained_.FindPtr(*id)) {
             Queue(*load);
@@ -109,12 +120,10 @@ void TCollectionLoadController::Update(const TCollectionRequest& request) {
     }
 }
 
-void TCollectionLoadController::CancelRequests(
-    const TActorId& owner, const TLogoBlobID& collectionId)
-{
+void TCacheMetadataFetches::CancelRequests(const TActorId& owner, const TLogoBlobID& collectionId) {
     const auto cancel = [&](auto& loads) {
         for (auto& [_, load] : loads) {
-            if (collectionId && load.Descriptor.Lead != collectionId) {
+            if (collectionId && load.CollectionId.Label() != collectionId) {
                 continue;
             }
             bool matched = false;
@@ -135,23 +144,23 @@ void TCollectionLoadController::CancelRequests(
     cancel(Retained_);
 }
 
-void TCollectionLoadController::Ready(const TLogoBlobID& id) {
+void TCacheMetadataFetches::Ready(const TLogoBlobID& id) {
     Queue(id);
 }
 
-void TCollectionLoadController::Queue(TLoad& load) {
+void TCacheMetadataFetches::Queue(TLoad& load) {
     if (!std::exchange(load.Queued, true)) {
-        Runnable_.push_back({ load.Descriptor.Lead, load.Id });
+        Runnable_.push_back({ load.CollectionId.Label(), load.Id });
     }
 }
 
-void TCollectionLoadController::Queue(const TLogoBlobID& id) {
+void TCacheMetadataFetches::Queue(const TLogoBlobID& id) {
     if (auto* load = Loads_.FindPtr(id)) {
         Queue(*load);
     }
 }
 
-void TCollectionLoadController::WakeWorkWaits() {
+void TCacheMetadataFetches::WakeWorkWaits() {
     auto waiting = std::exchange(WorkWaits_, {});
     for (bool known : { true, false }) {
         for (const auto& id : waiting) {
@@ -163,14 +172,14 @@ void TCollectionLoadController::WakeWorkWaits() {
     }
 }
 
-void TCollectionLoadController::WakeParserWaits() {
+void TCacheMetadataFetches::WakeParserWaits() {
     auto waiting = std::exchange(ParserWaits_, {});
     for (const auto& id : waiting) {
         Queue(id);
     }
 }
 
-void TCollectionLoadController::Pump() {
+void TCacheMetadataFetches::Pump() {
     auto waiting = std::exchange(ResourceWaits_, {});
     for (const auto& id : waiting) {
         Queue(id);
@@ -189,7 +198,7 @@ void TCollectionLoadController::Pump() {
     }
 }
 
-bool TCollectionLoadController::CheckWaiters(TLoad& load) {
+bool TCacheMetadataFetches::CheckWaiters(TLoad& load) {
     EraseIf(load.Waiters, [&](TWaiter& waiter) {
         if (!waiter.Request->IsActive()) {
             Forget(load, waiter);
@@ -216,7 +225,7 @@ bool TCollectionLoadController::CheckWaiters(TLoad& load) {
     return true;
 }
 
-bool TCollectionLoadController::RejectOversizedWaiters(TLoad& load) {
+bool TCacheMetadataFetches::RejectOversizedWaiters(TLoad& load) {
     const ui64 capacity = Cache_.TargetHandleCount() - 2;
     for (auto& waiter : load.Waiters) {
         const auto& workingSet = waiter.Request->WorkingSet;
@@ -232,7 +241,7 @@ bool TCollectionLoadController::RejectOversizedWaiters(TLoad& load) {
     return CheckWaiters(load);
 }
 
-void TCollectionLoadController::Advance(TLoad& load) {
+void TCacheMetadataFetches::Advance(TLoad& load) {
     if (load.Retained) {
         if (CheckWaiters(load)) {
             Deliver(load);
@@ -247,9 +256,9 @@ void TCollectionLoadController::Advance(TLoad& load) {
         return;
     }
     if (!load.Canonical) {
-        switch (Cache_.FindCollection(load.Descriptor.Lead, load.Canonical)) {
+        switch (Cache_.FindCollection(load.CollectionId.Label(), load.Canonical)) {
             case ECacheCollectionLookupStatus::Pending:
-                ResourceWaits_.insert(load.Descriptor.Lead);
+                ResourceWaits_.insert(load.CollectionId.Label());
                 return;
             case ECacheCollectionLookupStatus::Miss:
                 break;
@@ -260,7 +269,7 @@ void TCollectionLoadController::Advance(TLoad& load) {
     if (load.Canonical) {
         const auto& collection = *load.Canonical->PageCollection();
         const auto* packet = dynamic_cast<const NPageCollection::TPageCollection*>(&collection);
-        if (!packet || !(packet->LargeGlobId == load.Descriptor)) {
+        if (!packet || !(packet->GetId() == load.CollectionId)) {
             Fail(
                 load, NKikimrProto::ERROR,
                 "Canonical collection metadata descriptor does not match");
@@ -289,7 +298,7 @@ void TCollectionLoadController::Advance(TLoad& load) {
     TCollectionCacheItem inserted;
     TCacheCollectionRef canonical;
     const TCollectionLocation location{
-        .Id = load.Descriptor.Lead,
+        .Id = load.CollectionId.Label(),
         .BackingSize =
             job.Candidate->PageCollection()->BackingSize(),
     };
@@ -297,7 +306,6 @@ void TCollectionLoadController::Advance(TLoad& load) {
         case ECacheResultStatus::Inserted: {
             // The holder was allocated before inserting the short-lived publisher
             Y_ENSURE(Cache_.MakeReady(inserted, std::move(job.Candidate), load.Canonical));
-            job.RawBuffers.Reset();
             const auto worker = std::exchange(load.Worker, {});
             ReleaseJob(worker);
             Queue(load);
@@ -315,15 +323,18 @@ void TCollectionLoadController::Advance(TLoad& load) {
             if (!RejectOversizedWaiters(load)) {
                 return;
             }
-            ResourceWaits_.insert(load.Descriptor.Lead);
+            ResourceWaits_.insert(load.CollectionId.Label());
             return;
         case ECacheResultStatus::Miss:
             Y_UNREACHABLE();
     }
 }
 
-void TCollectionLoadController::Reply(TWaiter& waiter, NKikimrProto::EReplyStatus status,
-    TCacheCollectionRef ref, const TString& error)
+void TCacheMetadataFetches::Reply(
+    TWaiter& waiter,
+    NKikimrProto::EReplyStatus status,
+    TCacheCollectionRef ref,
+    const TString& error)
 {
     if (waiter.Request->TryComplete()) {
         Send(
@@ -332,7 +343,7 @@ void TCollectionLoadController::Reply(TWaiter& waiter, NKikimrProto::EReplyStatu
     }
 }
 
-void TCollectionLoadController::Deliver(TLoad& load) {
+void TCacheMetadataFetches::Deliver(TLoad& load) {
     TVector<TWaiter> unresolved;
     for (size_t index = 0; index < load.Waiters.size(); ++index) {
         auto& waiter = load.Waiters[index];
@@ -367,9 +378,9 @@ void TCollectionLoadController::Deliver(TLoad& load) {
     }
 }
 
-void TCollectionLoadController::Retain(TLoad& load) {
+void TCacheMetadataFetches::Retain(TLoad& load) {
     Y_DEBUG_ABORT_UNLESS(load.Canonical && !load.Worker);
-    const auto key = load.Descriptor.Lead;
+    const auto key = load.CollectionId.Label();
     const ui64 id = load.Id;
     auto [it, inserted] = Retained_.emplace(id, std::move(load));
     Y_DEBUG_ABORT_UNLESS(inserted);
@@ -384,7 +395,7 @@ void TCollectionLoadController::Retain(TLoad& load) {
     Loads_.erase(key);
 }
 
-void TCollectionLoadController::Forget(const TLoad& load, const TWaiter& waiter) {
+void TCacheMetadataFetches::Forget(const TLoad& load, const TWaiter& waiter) {
     if (load.Retained) {
         auto it = RetainedRequests_.find(waiter.Request.Get());
         if (it != RetainedRequests_.end() && it->second == load.Id) {
@@ -393,8 +404,10 @@ void TCollectionLoadController::Forget(const TLoad& load, const TWaiter& waiter)
     }
 }
 
-void TCollectionLoadController::Fail(
-    TLoad& load, NKikimrProto::EReplyStatus status, const TString& error)
+void TCacheMetadataFetches::Fail(
+    TLoad& load,
+    NKikimrProto::EReplyStatus status,
+    const TString& error)
 {
     for (auto& waiter : load.Waiters) {
         Reply(waiter, status, {}, error);
@@ -402,8 +415,8 @@ void TCollectionLoadController::Fail(
     Erase(load);
 }
 
-void TCollectionLoadController::Erase(TLoad& load) {
-    const auto id = load.Descriptor.Lead;
+void TCacheMetadataFetches::Erase(TLoad& load) {
+    const auto id = load.CollectionId.Label();
     StopJob(load);
     if (load.Retained) {
         for (const auto& waiter : load.Waiters) {
@@ -420,8 +433,8 @@ void TCollectionLoadController::Erase(TLoad& load) {
     Loads_.erase(it);
 }
 
-bool TCollectionLoadController::StartJob(TLoad& load) {
-    const ui64 bytes = load.Descriptor.Bytes;
+bool TCacheMetadataFetches::StartJob(TLoad& load) {
+    const ui64 bytes = load.CollectionId.LargeGlobId.Bytes;
     const bool known = load.Kind != ECollectionLoadKind::Unknown;
     const bool fitsBytes = bytes <= Limits_.Bytes && ChargedBytes_ <= Limits_.Bytes - bytes;
     const bool fitsUnknown =
@@ -429,16 +442,14 @@ bool TCollectionLoadController::StartJob(TLoad& load) {
     if (Jobs_.size() >= Limits_.Count
         || (!known && (Jobs_.size() >= Limits_.Count - 1 || !fitsUnknown || !fitsBytes))
         || (known && !fitsBytes && KnownJobs_)) {
-        WorkWaits_.insert(load.Descriptor.Lead);
+        WorkWaits_.insert(load.CollectionId.Label());
         return false;
     }
     // Unresolved tails cannot consume the known/root slot or its single oversized-job allowance
     const auto worker = NActors::TActivationContext::Register(
-        CreateCollectionLoadActor(
-            Owner_, load.Id, load.Descriptor, Cache_.TrackMetadataBuffers(), load.Priority),
-        Owner_);
+        CreateCacheMetadataLoadActor(Owner_, load.Id, load.CollectionId, load.Priority), Owner_);
     Jobs_.emplace(worker,
-        TJob{ .LoadId = load.Id, .Key = load.Descriptor.Lead, .Bytes = bytes, .Known = known });
+        TJob{ .LoadId = load.Id, .Key = load.CollectionId.Label(), .Bytes = bytes, .Known = known });
     load.Worker = worker;
     ChargedBytes_ += bytes;
     if (known) {
@@ -446,32 +457,30 @@ bool TCollectionLoadController::StartJob(TLoad& load) {
     } else {
         UnknownBytes_ += bytes;
     }
-    WorkWaits_.erase(load.Descriptor.Lead);
+    WorkWaits_.erase(load.CollectionId.Label());
     return true;
 }
 
-void TCollectionLoadController::GrantParser(TLoad& load, TJob& job) {
+void TCacheMetadataFetches::GrantParser(TLoad& load, TJob& job) {
     if (!job.Raw || job.Parsing || load.Kind == ECollectionLoadKind::Unknown) {
         return;
     }
     if (Parsers_) {
-        ParserWaits_.insert(load.Descriptor.Lead);
+        ParserWaits_.insert(load.CollectionId.Label());
         return;
     }
     job.Parsing = true;
     ++Parsers_;
-    ParserWaits_.erase(load.Descriptor.Lead);
+    ParserWaits_.erase(load.CollectionId.Label());
     Send(Owner_, load.Worker, new TEvCollectionParse(load.Kind));
 }
 
-TCollectionLoadController::TJob* TCollectionLoadController::Job(
-    const TActorId& worker, ui64 loadId)
-{
+TCacheMetadataFetches::TJob* TCacheMetadataFetches::Job(const TActorId& worker, ui64 loadId) {
     auto* job = Jobs_.FindPtr(worker);
     return job && job->LoadId == loadId ? job : nullptr;
 }
 
-TCollectionLoadController::TLoad* TCollectionLoadController::Current(
+TCacheMetadataFetches::TLoad* TCacheMetadataFetches::Current(
     const TActorId& worker, const TJob& job)
 {
     auto* load = Loads_.FindPtr(job.Key);
@@ -479,9 +488,7 @@ TCollectionLoadController::TLoad* TCollectionLoadController::Current(
                                                                                     : nullptr;
 }
 
-void TCollectionLoadController::RawReady(
-    const TActorId& sender, const TEvCollectionRawReady& result)
-{
+void TCacheMetadataFetches::RawReady(const TActorId& sender, const TEvCollectionRawReady& result) {
     auto* job = Job(sender, result.LoadId);
     if (!job || job->Terminal) {
         return;
@@ -493,7 +500,7 @@ void TCollectionLoadController::RawReady(
     }
 }
 
-void TCollectionLoadController::Data(const TActorId& sender, TEvCollectionData& result) {
+void TCacheMetadataFetches::Data(const TActorId& sender, TEvCollectionData& result) {
     auto* job = Job(sender, result.LoadId);
     if (!job || job->Terminal) {
         return;
@@ -512,13 +519,13 @@ void TCollectionLoadController::Data(const TActorId& sender, TEvCollectionData& 
         job->RawBuffers = std::move(result.RawBuffers);
         Queue(*load);
     } else {
-        result.RawBuffers.Reset();
+        result.RawBuffers.Reset(Cache_.Accounting());
         result.PageCollection.Reset();
         ReleaseJob(sender);
     }
 }
 
-void TCollectionLoadController::FinishParsing(TJob& job) {
+void TCacheMetadataFetches::FinishParsing(TJob& job) {
     if (std::exchange(job.Parsing, false)) {
         Y_DEBUG_ABORT_UNLESS(Parsers_ == 1);
         --Parsers_;
@@ -526,7 +533,7 @@ void TCollectionLoadController::FinishParsing(TJob& job) {
     }
 }
 
-void TCollectionLoadController::ReleaseJob(const TActorId& worker) {
+void TCacheMetadataFetches::ReleaseJob(const TActorId& worker) {
     auto it = Jobs_.find(worker);
     Y_DEBUG_ABORT_UNLESS(it != Jobs_.end() && it->second.Terminal);
     auto& job = it->second;
@@ -537,11 +544,12 @@ void TCollectionLoadController::ReleaseJob(const TActorId& worker) {
     } else {
         UnknownBytes_ -= job.Bytes;
     }
+    job.RawBuffers.Reset(Cache_.Accounting());
     Jobs_.erase(it);
     WakeWorkWaits();
 }
 
-void TCollectionLoadController::StopJob(TLoad& load) {
+void TCacheMetadataFetches::StopJob(TLoad& load) {
     const auto worker = std::exchange(load.Worker, {});
     if (!worker) {
         return;
@@ -555,7 +563,7 @@ void TCollectionLoadController::StopJob(TLoad& load) {
     }
 }
 
-void TCollectionLoadController::Stop() {
+void TCacheMetadataFetches::Stop() {
     while (!Loads_.empty()) {
         Fail(Loads_.begin()->second, NKikimrProto::RACE, "Shared cache stopped");
     }

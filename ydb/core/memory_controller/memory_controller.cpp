@@ -3,6 +3,7 @@
 #include "consumer_collection.h"
 #include "memtable_collection.h"
 
+#include <ydb/core/base/appdata_fwd.h>
 #include <ydb/core/base/counters.h>
 #include <ydb/core/base/localdb.h>
 #include <ydb/core/base/memory_controller_iface.h>
@@ -568,6 +569,22 @@ private:
             {"msgKind", msg->Kind},
             {"sender", ev->Sender});
         Send(ev->Sender, new TEvConsumerRegistered(std::move(consumer)));
+        if (msg->Kind == EMemoryConsumerKind::SharedCache
+            && !msg->DemandOnly
+            && (!HasAppData(ctx.ActorSystem()) || AppData(ctx)->UseLockFreePageCache())) {
+            bool hasMemTotalHardLimit = false;
+            const auto memoryInfo = ProcessMemoryInfoProvider->Get();
+            const ui64 hardLimitBytes = GetHardLimitBytes(Config, memoryInfo, hasMemTotalHardLimit);
+            const auto state =
+                BuildConsumerState(msg->Kind, Collections.at(msg->Kind), hardLimitBytes);
+            const ui64 capacityLimit = state.MaxBytes
+                ? state.MaxBytes
+                : GetCacheCapacityCeiling(hardLimitBytes, memoryInfo);
+            // Bootstrap admission from the positive ceiling; retention starts at the minimum, which may be zero.
+            const auto retention = state.CollectionReport->PlanLimits(state.MinBytes);
+            const auto admission = state.CollectionReport->PlanLimits(capacityLimit);
+            SendLimitShares(retention.Shares, capacityLimit, &admission.Shares, ev->Sender);
+        }
     }
 
     void Handle(TEvConsumerUnregister::TPtr &ev, const TActorContext& ctx) {
@@ -783,11 +800,15 @@ private:
     void SendLimitShares(
         const TVector<TConsumerShare>& shares,
         ui64 maxLimitBytes,
-        const TVector<TConsumerShare>* currentShares) const
+        const TVector<TConsumerShare>* currentShares,
+        TActorId registrant = {}) const
     {
         Y_DEBUG_ABORT_UNLESS(!currentShares || shares.size() == currentShares->size());
         for (size_t index = 0; index < shares.size(); ++index) {
             const auto& share = shares[index];
+            if (registrant && share.Registrant != registrant) {
+                continue;
+            }
             Y_DEBUG_ABORT_UNLESS(
                 !currentShares || share.Registrant == (*currentShares)[index].Registrant);
             const ui64 currentLimitBytes = currentShares ? (*currentShares)[index].Bytes : 0;

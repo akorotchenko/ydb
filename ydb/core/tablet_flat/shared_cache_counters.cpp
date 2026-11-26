@@ -42,7 +42,10 @@ TCacheCounters::TCacheCounters(const TIntrusivePtr<::NMonitoring::TDynamicCounte
     , FailedRequests(counters->GetCounter("FailedRequests", true))
 {}
 
-TSharedPageCacheCounters::TSharedPageCacheCounters(const TIntrusivePtr<::NMonitoring::TDynamicCounters>& counters)
+namespace NLegacy {
+
+TSharedPageCacheCounters::TSharedPageCacheCounters(
+        const TIntrusivePtr<::NMonitoring::TDynamicCounters>& counters)
     : TPageCacheCounters(counters)
     , S3FIFOEvictOps(counters->GetCounter("S3FIFOEvictOps", true))
     // page collection counters:
@@ -58,6 +61,8 @@ TSharedPageCacheCounters::TSharedPageCacheCounters(const TIntrusivePtr<::NMonito
     , PendingRequests(counters->GetCounter("PendingRequests"))
     , SucceedRequests(counters->GetCounter("SucceedRequests", true))
     , FailedRequests(counters->GetCounter("FailedRequests", true))
-{}
+    {}
+
+} // namespace NLegacy
 
 } // namespace NKikimr::NSharedCache

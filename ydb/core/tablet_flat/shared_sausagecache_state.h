@@ -6,7 +6,7 @@
 
 #include <util/generic/set.h>
 
-namespace NKikimr::NSharedCache {
+namespace NKikimr::NSharedCache::NLegacy {
 
 struct TCollection;
 
@@ -127,4 +127,4 @@ struct TCollection {
     }
 };
 
-} // namespace NKikimr::NSharedCache
+} // namespace NKikimr::NSharedCache::NLegacy

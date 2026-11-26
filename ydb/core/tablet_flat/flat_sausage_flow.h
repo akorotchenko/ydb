@@ -8,7 +8,7 @@
 namespace NKikimr {
 namespace NPageCollection {
 
-    template<typename TPageCollectionClass>
+    template <typename TPageCollectionClass, typename TSlice = TArrayRef<const TPageLocation>>
     class TPagesToBlobsConverter {
     public:
         struct TReadPortion {
@@ -46,7 +46,7 @@ namespace NPageCollection {
             ui32 From, To;
         };
 
-        TPagesToBlobsConverter(const TPageCollectionClass &pageCollection, TArrayRef<const TPageLocation> pages)
+        TPagesToBlobsConverter(const TPageCollectionClass& pageCollection, TSlice pages)
             : PageCollection(pageCollection)
             , Slice(pages)
         {}
@@ -98,7 +98,7 @@ namespace NPageCollection {
         }
 
         const TPageCollectionClass &PageCollection;
-        const TArrayRef<const TPageLocation> Slice;
+        const TSlice Slice;
 
         ui32 Head = 0;      /* Slot Offset of the first entry   */
         ui32 Tail = 0;      /* Next page slot to process        */

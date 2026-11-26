@@ -28,6 +28,10 @@ using TTestCacheCollectionRef = TCacheCollectionRefImpl<TTestTraits>;
 using TTestPageFetch = TPageFetchImpl<TTestTraits>;
 using TTestCachePageRequest = TCachePageRequestImpl<TTestTraits>;
 
+static TSpaceHazard& CurrentThreadHazard() {
+    return TCacheThreadTestAccess::CurrentHazard(TTestCache::Get());
+}
+
 static_assert(sizeof(TTestCacheItemRef) == sizeof(TCacheItem));
 static_assert(sizeof(TTestCachePageRef) == 8);
 static_assert(sizeof(TTestCachePageConstRef) == 8);
@@ -657,7 +661,7 @@ public:
     }
 
     static ui64 SpareItem(const TTestCache& cache, ui32 index) noexcept {
-        return cache.Space_->Hazards_[index]->SpareItem.load(std::memory_order_relaxed);
+        return cache.Space_->Hazards_[index].SpareItem.load(std::memory_order_relaxed);
     }
 
     static TSpaceState CurrentSpaceState(const TCacheSpace& space) noexcept {
@@ -1055,8 +1059,8 @@ public:
         TPageCacheItem page,
         EPageFetchCompletion completion) noexcept override
     {
-            OperationDepth_ = spaceOp && TlsCacheHazards
-                ? SpaceHazardActiveCount(TlsCacheHazards[0].State.load(std::memory_order_relaxed))
+        OperationDepth_ = spaceOp && HasCacheThreadIndex()
+            ? SpaceHazardActiveCount(CurrentThreadHazard().State.load(std::memory_order_relaxed))
             : 0;
         Ready_ = completion == EPageFetchCompletion::Ready
             && spaceOp
@@ -1188,14 +1192,16 @@ bool DispatchFetch(TTestPageFetch& fetch) {
     return fetch.Dispatch(cacheOp);
 }
 
-    bool MakeFetchReady(TTestPageFetch& fetch, NActors::TSharedData&& data,
-        TCachePendingBuffers pendingBuffers = {})
+bool MakeFetchReady(
+    TTestPageFetch& fetch,
+    NActors::TSharedData&& data,
+    TCachePendingBuffers* pendingBuffers = nullptr)
 {
     if (!fetch) {
         return false;
     }
     auto cacheOp = TTestCache::Get().BeginOperation();
-        return fetch.MakeReady(cacheOp, std::move(data), std::move(pendingBuffers));
+    return fetch.MakeReady(cacheOp, std::move(data), pendingBuffers);
 }
 
 bool FailFetch(TTestPageFetch& fetch) {
@@ -1688,7 +1694,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
                 ui8 reservedAddressBits = 0,
                 ui64 hardLimit = 0)
         {
-            Y_ABORT_UNLESS(!TlsCacheHazards);
+            Y_ABORT_UNLESS(!HasCacheThreadIndex());
             UNIT_ASSERT(TryCalculateCacheFootprint(addressBits, 4096, 0, hazards, Capacity));
             if (reservedAddressBits == 0) {
                 reservedAddressBits = addressBits;
@@ -1701,13 +1707,15 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
             Space = space.Get();
             Cache = TTestCache::Create(std::move(space), hardLimit ? hardLimit : Capacity.Limit);
             UNIT_ASSERT(Cache);
-            TlsCacheHazards = { &TCacheThreadTestAccess::Hazard(*Cache, hazards - 1), 1 };
+            TCacheThreadTestAccess::SetTestCache(*Cache, hazards - 1);
         }
 
         ~TFixture() {
-            Y_DEBUG_ABORT_UNLESS(!TlsCacheHazards
-                || !SpaceHazardIsActive(TlsCacheHazards[0].State.load(std::memory_order_relaxed)));
-            TlsCacheHazards = {};
+            Y_DEBUG_ABORT_UNLESS(
+                !HasCacheThreadIndex()
+                || !SpaceHazardIsActive(
+                    CurrentThreadHazard().State.load(std::memory_order_relaxed)));
+            TCacheThreadTestAccess::ClearTestCache();
         }
 
         THolder<TCacheThreadSubSystem> Threads;
@@ -1725,7 +1733,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
             TCacheTestAccess::CurrentSpaceState(*fixture.Space).Generation();
         std::optional<TTestCache::TOpBatch> batch;
         batch.emplace(cache.BeginOpBatch());
-        UNIT_ASSERT_VALUES_EQUAL(SpaceHazardActiveCount(TlsCacheHazards[0].State.load()), 1);
+        UNIT_ASSERT_VALUES_EQUAL(SpaceHazardActiveCount(CurrentThreadHazard().State.load()), 1);
         for (ui32 step = 1; step <= 2; ++step) {
             const ui32 nextGeneration = firstGeneration + step;
             UNIT_ASSERT(TCacheTestAccess::AdvanceSpaceGeneration(cache));
@@ -1734,7 +1742,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
                 batch->ProcessPage([&](auto& cacheOp) {
                     UNIT_ASSERT_VALUES_EQUAL(cacheOp.EntryGeneration(), nextGeneration - 1);
                     UNIT_ASSERT_VALUES_EQUAL(
-                        SpaceHazardActiveCount(TlsCacheHazards[0].State.load()), 1);
+                        SpaceHazardActiveCount(CurrentThreadHazard().State.load()), 1);
                 });
             }
             UNIT_ASSERT(!TCacheTestAccess::TryDrainBefore(cache, nextGeneration));
@@ -1746,7 +1754,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         });
         UNIT_ASSERT_VALUES_EQUAL(generation, firstGeneration + 2);
         batch.reset();
-        UNIT_ASSERT(!SpaceHazardIsActive(TlsCacheHazards[0].State.load()));
+        UNIT_ASSERT(!SpaceHazardIsActive(CurrentThreadHazard().State.load()));
     }
 
     Y_UNIT_TEST(OpBatchReturnsOwnedPagesAndReleasesOnExceptions) {
@@ -1769,9 +1777,9 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
             });
             batch.Restart();
             UNIT_ASSERT(held && held.CacheItem() == page);
-            UNIT_ASSERT_VALUES_EQUAL(SpaceHazardActiveCount(TlsCacheHazards[0].State.load()), 1);
+            UNIT_ASSERT_VALUES_EQUAL(SpaceHazardActiveCount(CurrentThreadHazard().State.load()), 1);
         }
-        UNIT_ASSERT(!SpaceHazardIsActive(TlsCacheHazards[0].State.load()));
+        UNIT_ASSERT(!SpaceHazardIsActive(CurrentThreadHazard().State.load()));
         UNIT_ASSERT(held.data() && held.size());
         UNIT_ASSERT_EXCEPTION(
             [&] {
@@ -1781,7 +1789,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
                 });
             }(),
             yexception);
-        UNIT_ASSERT(!SpaceHazardIsActive(TlsCacheHazards[0].State.load()));
+        UNIT_ASSERT(!SpaceHazardIsActive(CurrentThreadHazard().State.load()));
     }
 
     Y_UNIT_TEST(OperationCollectionAdmissionReturnsCanonicalReadyOwner) {
@@ -1798,9 +1806,9 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
             UNIT_ASSERT(
                 cacheOp.AdmitCollection(ready->PageCollection(), ready) == ECacheResultStatus::Hit);
             UNIT_ASSERT(ready.Get() == canonical);
-            UNIT_ASSERT_VALUES_EQUAL(SpaceHazardActiveCount(TlsCacheHazards[0].State.load()), 1);
+            UNIT_ASSERT_VALUES_EQUAL(SpaceHazardActiveCount(CurrentThreadHazard().State.load()), 1);
         }
-        UNIT_ASSERT(!SpaceHazardIsActive(TlsCacheHazards[0].State.load()));
+        UNIT_ASSERT(!SpaceHazardIsActive(CurrentThreadHazard().State.load()));
         UNIT_ASSERT(ready->Id() == id);
         UNIT_ASSERT(cache.DetachCollection(ready.CacheItem()));
         {
@@ -1827,14 +1835,14 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         TTestCacheCollectionRef ready;
         bool oneOperation = false;
         TGateThread worker(gate, [&] {
-            Y_ABORT_UNLESS(!TlsCacheHazards);
-            TlsCacheHazards = { &TCacheThreadTestAccess::Hazard(cache, 0), 1 };
+            Y_ABORT_UNLESS(!HasCacheThreadIndex());
+            TCacheThreadTestAccess::SetTestCache(cache, 0);
             Y_DEFER {
-                TlsCacheHazards = {};
+                TCacheThreadTestAccess::ClearTestCache();
             };
             auto cacheOp = cache.BeginOperation();
             UNIT_ASSERT(cacheOp.AdmitCollection(source, ready) == ECacheResultStatus::Hit);
-            oneOperation = SpaceHazardActiveCount(TlsCacheHazards[0].State.load()) == 1;
+            oneOperation = SpaceHazardActiveCount(CurrentThreadHazard().State.load()) == 1;
         });
         gate.Slots[0].Wait();
         TTestCacheCollectionRef published;
@@ -1877,7 +1885,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
             == ECacheResultStatus::NoResource);
         UNIT_ASSERT(ready.Get() == previous && ready.CacheItem() == previousItem);
         UNIT_ASSERT(source.Get() == descriptor);
-        UNIT_ASSERT(!SpaceHazardIsActive(TlsCacheHazards[0].State.load()));
+        UNIT_ASSERT(!SpaceHazardIsActive(CurrentThreadHazard().State.load()));
 
         TTestCacheCollectionRef missing;
         UNIT_ASSERT(cache.Find(source->Label(), missing) == ECacheResultStatus::Miss);
@@ -1923,9 +1931,9 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         TFixture fixture;
         auto& cache = *fixture.Cache;
         {
-            auto hazards = std::exchange(TlsCacheHazards, TArrayRef<TSpaceHazard>{});
+            const ui32 index = std::exchange(TlsCacheThreadIndex, InvalidCacheThreadIndex);
             Y_DEFER {
-                TlsCacheHazards = hazards;
+                TlsCacheThreadIndex = index;
             };
             UNIT_ASSERT(cache.FindOrInsertBatch({}, {}));
             UNIT_ASSERT(cache.FindOrInsertKeepPreloadBatch({}, {}));
@@ -1934,7 +1942,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         auto cacheOp = cache.BeginOperation();
         UNIT_ASSERT(cacheOp.FindOrInsertBatch({}, {}));
         UNIT_ASSERT(cacheOp.FindOrInsertWrittenBatch({}, {}));
-        UNIT_ASSERT_VALUES_EQUAL(SpaceHazardActiveCount(TlsCacheHazards[0].State.load()), 1);
+        UNIT_ASSERT_VALUES_EQUAL(SpaceHazardActiveCount(CurrentThreadHazard().State.load()), 1);
     }
 
     Y_UNIT_TEST(AdmissionAndCompletionShareTheCallerOperation) {
@@ -1949,12 +1957,12 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
             auto cacheOp = cache.BeginOperation();
             UNIT_ASSERT(cacheOp.FindOrInsertBatch(collection, { &request, 1 }, false));
             UNIT_ASSERT(request.Status() == ECacheResultStatus::Inserted);
-            UNIT_ASSERT_VALUES_EQUAL(SpaceHazardActiveCount(TlsCacheHazards[0].State.load()), 1);
+            UNIT_ASSERT_VALUES_EQUAL(SpaceHazardActiveCount(CurrentThreadHazard().State.load()), 1);
             const auto item = request.Fetch().CacheItem();
             UNIT_ASSERT(request.Fetch().MakeReady(cacheOp, MakePageData(item.Index())));
             UNIT_ASSERT_VALUES_EQUAL(waiter->OperationDepth(), 1);
         }
-        UNIT_ASSERT(!SpaceHazardIsActive(TlsCacheHazards[0].State.load()));
+        UNIT_ASSERT(!SpaceHazardIsActive(CurrentThreadHazard().State.load()));
         UNIT_ASSERT(waiter->Ready() && page);
         UNIT_ASSERT_VALUES_EQUAL(page.size(), 4096);
     }
@@ -1981,9 +1989,9 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
             for (ui32 index : { 0u, 2u }) {
                 UNIT_ASSERT(requests[index].Fetch().Dispatch(cacheOp));
             }
-            UNIT_ASSERT_VALUES_EQUAL(SpaceHazardActiveCount(TlsCacheHazards[0].State.load()), 1);
+            UNIT_ASSERT_VALUES_EQUAL(SpaceHazardActiveCount(CurrentThreadHazard().State.load()), 1);
         }
-        UNIT_ASSERT(!SpaceHazardIsActive(TlsCacheHazards[0].State.load()));
+        UNIT_ASSERT(!SpaceHazardIsActive(CurrentThreadHazard().State.load()));
 
         {
             auto cacheOp = cache.BeginOperation();
@@ -1993,10 +2001,10 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
                 UNIT_ASSERT(fetch.MakeReady(cacheOp, MakePageData(page.Index())));
                 UNIT_ASSERT(!fetch);
                 UNIT_ASSERT_VALUES_EQUAL(
-                    SpaceHazardActiveCount(TlsCacheHazards[0].State.load()), 1);
+                    SpaceHazardActiveCount(CurrentThreadHazard().State.load()), 1);
             }
         }
-        UNIT_ASSERT(!SpaceHazardIsActive(TlsCacheHazards[0].State.load()));
+        UNIT_ASSERT(!SpaceHazardIsActive(CurrentThreadHazard().State.load()));
         for (ui32 index = 0; index < pages.size(); ++index) {
             UNIT_ASSERT(waiters[index]->Ready());
             UNIT_ASSERT_VALUES_EQUAL(waiters[index]->OperationDepth(), 1);
@@ -2036,7 +2044,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         }
         requests.clear();
         UNIT_ASSERT_VALUES_EQUAL(completed.load(), 3);
-        UNIT_ASSERT(!SpaceHazardIsActive(TlsCacheHazards[0].State.load()));
+        UNIT_ASSERT(!SpaceHazardIsActive(CurrentThreadHazard().State.load()));
     }
 
     Y_UNIT_TEST(HotPageRefReleaseSkipsHazardAndPreservesNotifications) {
@@ -2078,7 +2086,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
                             if (point == ECacheHookPoint::BeforeHotPageRefRelease
                                 && item == ctx.Item) {
                                 Y_ABORT_UNLESS(!SpaceHazardIsActive(
-                                    TlsCacheHazards[0].State.load(std::memory_order_relaxed)));
+                                    CurrentThreadHazard().State.load(std::memory_order_relaxed)));
                                 ++ctx.Attempts;
                             } else if (point == ECacheHookPoint::ResourcesAvailable) {
                                 ++ctx.Notifications;
@@ -2145,8 +2153,8 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
                     || item != ctx.Page.CacheItem()) {
                     return;
                 }
-                Y_ABORT_UNLESS(
-                    !SpaceHazardIsActive(TlsCacheHazards[0].State.load(std::memory_order_relaxed)));
+                Y_ABORT_UNLESS(!SpaceHazardIsActive(
+                    CurrentThreadHazard().State.load(std::memory_order_relaxed)));
                 if (++ctx.Attempts == 1) {
                     Y_ABORT_UNLESS(TCacheTestAccess::AcquirePage(ctx.Cache, ctx.Page, ctx.Other));
                 }
@@ -2310,8 +2318,8 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
                     || std::exchange(ctx.Entered, true)) {
                     return;
                 }
-                Y_ABORT_UNLESS(
-                    !SpaceHazardIsActive(TlsCacheHazards[0].State.load(std::memory_order_relaxed)));
+                Y_ABORT_UNLESS(!SpaceHazardIsActive(
+                    CurrentThreadHazard().State.load(std::memory_order_relaxed)));
                 switch (ctx.Race) {
                     case EHotReleaseRace::Demote:
                         Y_ABORT_UNLESS(
@@ -2352,7 +2360,8 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
             }
         }
         UNIT_ASSERT_VALUES_EQUAL(cache.RetiredBytes(), 0);
-        UNIT_ASSERT(!SpaceHazardIsActive(TlsCacheHazards[0].State.load(std::memory_order_relaxed)));
+        UNIT_ASSERT(
+            !SpaceHazardIsActive(CurrentThreadHazard().State.load(std::memory_order_relaxed)));
     }
 
     Y_UNIT_TEST(HotPageRefReleaseFallsBackAfterDemotion) {
@@ -2406,10 +2415,12 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
                 [](void* context, ECacheHookPoint point, TCacheItem) noexcept {
                     if (point == ECacheHookPoint::BeforePageRefClone) {
                         Y_ABORT_UNLESS(!SpaceHazardIsActive(
-                            TlsCacheHazards[0].State.load(std::memory_order_relaxed)));
+                            CurrentThreadHazard().State.load(
+                                std::memory_order_relaxed)));
                         ++*static_cast<ui32*>(context);
                     }
-                } };
+                },
+            };
             TCacheHookGuard guard(cache, hooks);
             const auto before = TCacheTestAccess::HandleState(cache, page.Index());
             auto clone = held.Acquire();
@@ -2448,7 +2459,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
                 auto& context = *static_cast<TContext*>(ptr);
                 if (point == ECacheHookPoint::BeforePageRefClone) {
                     Y_ABORT_UNLESS(!SpaceHazardIsActive(
-                                      TlsCacheHazards[0].State.load(std::memory_order_relaxed)));
+                        CurrentThreadHazard().State.load(std::memory_order_relaxed)));
                     if (++context.Attempts == 1) {
                         context.Other = context.Held.Acquire();
                     }
@@ -2519,7 +2530,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
                     auto& context = *static_cast<TContext*>(ptr);
                     if (point == ECacheHookPoint::BeforeCollectionRefClone && context.Cloning) {
                         Y_ABORT_UNLESS(!SpaceHazardIsActive(
-                            TlsCacheHazards[0].State.load(std::memory_order_relaxed)));
+                            CurrentThreadHazard().State.load(std::memory_order_relaxed)));
                         ++context.Attempts;
                     }
                 },
@@ -2560,19 +2571,22 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
             ui32 Notifications = 0;
         } context{ held, {} };
 
-        TTestTraits hooks{ &context,
+        TTestTraits hooks{
+            &context,
             [](void* ptr, ECacheHookPoint point, TCacheItem) noexcept {
                 auto& context = *static_cast<TContext*>(ptr);
-                if (point == ECacheHookPoint::BeforeCollectionRefClone && context.Cloning) {
+                if (point == ECacheHookPoint::BeforeCollectionRefClone
+                                  && context.Cloning) {
                     Y_ABORT_UNLESS(!SpaceHazardIsActive(
-                        TlsCacheHazards[0].State.load(std::memory_order_relaxed)));
+                        CurrentThreadHazard().State.load(std::memory_order_relaxed)));
                     if (++context.Attempts == 1) {
                         context.Other = context.Held.Acquire();
                     }
                 } else if (point == ECacheHookPoint::ResourcesAvailable) {
                     ++context.Notifications;
                 }
-            } };
+            },
+        };
         TCacheHookGuard guard(cache, hooks);
         context.Cloning = true;
         auto clone = held.Acquire();
@@ -2624,24 +2638,27 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
             bool Shrunk = false;
         } context{ cache, target };
 
-        TTestTraits hooks{ &context,
+        TTestTraits hooks{
+            &context,
             [](void* ptr, ECacheHookPoint point, TCacheItem) noexcept {
                 auto& ctx = *static_cast<TContext*>(ptr);
                 if (point != ECacheHookPoint::ResourcesAvailable
-                    || std::exchange(ctx.Entered, true)) {
+                                  || std::exchange(ctx.Entered, true)) {
                     return;
                 }
-                Y_ABORT_UNLESS(
-                    !SpaceHazardIsActive(TlsCacheHazards[0].State.load(std::memory_order_relaxed)));
+                Y_ABORT_UNLESS(!SpaceHazardIsActive(
+                    CurrentThreadHazard().State.load(std::memory_order_relaxed)));
                 Y_ABORT_UNLESS(ctx.Cache.UpdateCurrentLimit(ctx.Target.Limit));
                 Y_ABORT_UNLESS(ctx.Cache.UpdateHardLimit(ctx.Target.Limit));
-                for (ui32 step = 0; step < 50000 && ctx.Cache.NeedsCapacityMaintenance(); ++step) {
+                for (ui32 step = 0;
+                                   step < 50000 && ctx.Cache.NeedsCapacityMaintenance(); ++step) {
                     ctx.Cache.RunMaintenance();
                 }
                 Y_ABORT_UNLESS(!ctx.Cache.NeedsCapacityMaintenance());
                 auto op = ctx.Cache.BeginOperation();
                 ctx.Shrunk = op.SpaceOperation().View().HandlesBytes == 64_KB;
-            } };
+            },
+        };
         TCacheHookGuard guard(cache, hooks);
         cache.ArmResourceWait();
         UNIT_ASSERT(TCacheTestAccess::RegisterShrinkWait(cache, page.CacheItem()));
@@ -2929,19 +2946,19 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         TCacheHookGuard guard(cache, gate.Hooks);
         bool erased = false;
         TGateThread eraser(gate, [&] {
-            Y_ABORT_UNLESS(!TlsCacheHazards);
-            TlsCacheHazards = { &TCacheThreadTestAccess::Hazard(cache, 0), 1 };
+            Y_ABORT_UNLESS(!HasCacheThreadIndex());
+            TCacheThreadTestAccess::SetTestCache(cache, 0);
             Y_DEFER {
-                TlsCacheHazards = {};
+                TCacheThreadTestAccess::ClearTestCache();
             };
             erased = cache.EraseCollection(fixture.Item);
         });
         gate.Slots[0].Wait();
         TGateThread adder(gate, [&] {
-            Y_ABORT_UNLESS(!TlsCacheHazards);
-            TlsCacheHazards = { &TCacheThreadTestAccess::Hazard(cache, 1), 1 };
+            Y_ABORT_UNLESS(!HasCacheThreadIndex());
+            TCacheThreadTestAccess::SetTestCache(cache, 1);
             Y_DEFER {
-                TlsCacheHazards = {};
+                TCacheThreadTestAccess::ClearTestCache();
             };
             // The existing owner was acquired before erasure; this is an in-flight admission
             TCacheTestAccess::AddPageReference(cache, *collection);
@@ -3119,10 +3136,10 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         EResizeStep boundary = EResizeStep::Complete;
         TCacheItem firstSuffix;
         TGateThread pausedReader(gate, [&] {
-            Y_ABORT_UNLESS(!TlsCacheHazards);
-            TlsCacheHazards = { &TCacheThreadTestAccess::Hazard(cache, 0), 1 };
+            Y_ABORT_UNLESS(!HasCacheThreadIndex());
+            TCacheThreadTestAccess::SetTestCache(cache, 0);
             Y_DEFER {
-                TlsCacheHazards = {};
+                TCacheThreadTestAccess::ClearTestCache();
             };
             if (reader == EReusedPredecessorReader::Lookup) {
                 lookup = FindPage(cache, targetKey);
@@ -3240,10 +3257,10 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         auto cache = fixture.Cache;
         bool finished = false;
         TGateThread finisher(gate, [&] {
-            Y_ABORT_UNLESS(!TlsCacheHazards);
-            TlsCacheHazards = { &TCacheThreadTestAccess::Hazard(*cache, 0), 1 };
+            Y_ABORT_UNLESS(!HasCacheThreadIndex());
+            TCacheThreadTestAccess::SetTestCache(*cache, 0);
             Y_DEFER {
-                TlsCacheHazards = {};
+                TCacheThreadTestAccess::ClearTestCache();
             };
             finished =
                 ready ? MakeFetchReady(fetch, MakePageData(source.Index())) : FailFetch(fetch);
@@ -3254,10 +3271,10 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         TPageCacheItem successor;
         TTestCachePageRef successorHit;
         TGateThread inserter(gate, [&] {
-            Y_ABORT_UNLESS(!TlsCacheHazards);
-            TlsCacheHazards = { &TCacheThreadTestAccess::Hazard(*cache, 1), 1 };
+            Y_ABORT_UNLESS(!HasCacheThreadIndex());
+            TCacheThreadTestAccess::SetTestCache(*cache, 1);
             Y_DEFER {
-                TlsCacheHazards = {};
+                TCacheThreadTestAccess::ClearTestCache();
             };
             insertStatus = FindOrInsertPage(
                 *cache, collection, MakePageLocation(successorKey.Word(1)), EStickyState::None,
@@ -3546,24 +3563,20 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         TCacheHookGuard guard(*fixture.Cache, gate.Hooks);
         TPageCacheItem inserted;
         TGateThread insertion(gate, [&] {
-            Y_ABORT_UNLESS(!NSharedCache::TlsCacheHazards);
-            NSharedCache::TlsCacheHazards = {
-                &NSharedCache::TCacheThreadTestAccess::Hazard(*fixture.Cache, 0), 1
-            };
+            Y_ABORT_UNLESS(!NSharedCache::HasCacheThreadIndex());
+            NSharedCache::TCacheThreadTestAccess::SetTestCache(*fixture.Cache, 0);
             Y_DEFER {
-                NSharedCache::TlsCacheHazards = {};
+                NSharedCache::TCacheThreadTestAccess::ClearTestCache();
             };
             inserted = InsertReadyPage(*fixture.Cache, keys[1]);
         });
         gate.Slots[0].Wait();
         bool relocated = false;
         TGateThread relocation(gate, [&] {
-            Y_ABORT_UNLESS(!NSharedCache::TlsCacheHazards);
-            NSharedCache::TlsCacheHazards = {
-                &NSharedCache::TCacheThreadTestAccess::Hazard(*fixture.Cache, 1), 1
-            };
+            Y_ABORT_UNLESS(!NSharedCache::HasCacheThreadIndex());
+            NSharedCache::TCacheThreadTestAccess::SetTestCache(*fixture.Cache, 1);
             Y_DEFER {
-                NSharedCache::TlsCacheHazards = {};
+                NSharedCache::TCacheThreadTestAccess::ClearTestCache();
             };
             relocated = TCacheTestAccess::RelocatePage(*fixture.Cache, source);
         });
@@ -3608,12 +3621,10 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         TCacheHookGuard guard(*fixture.Cache, gate.Hooks);
         bool relocated = false;
         TGateThread relocation(gate, [&] {
-            Y_ABORT_UNLESS(!NSharedCache::TlsCacheHazards);
-            NSharedCache::TlsCacheHazards = {
-                &NSharedCache::TCacheThreadTestAccess::Hazard(*fixture.Cache, 0), 1
-            };
+            Y_ABORT_UNLESS(!NSharedCache::HasCacheThreadIndex());
+            NSharedCache::TCacheThreadTestAccess::SetTestCache(*fixture.Cache, 0);
             Y_DEFER {
-                NSharedCache::TlsCacheHazards = {};
+                NSharedCache::TCacheThreadTestAccess::ClearTestCache();
             };
             relocated = TCacheTestAccess::RelocatePage(*fixture.Cache, source);
         });
@@ -3621,12 +3632,10 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         bool acquired = false;
         TTestCachePageRef page;
         TGateThread reader(gate, [&] {
-            Y_ABORT_UNLESS(!NSharedCache::TlsCacheHazards);
-            NSharedCache::TlsCacheHazards = {
-                &NSharedCache::TCacheThreadTestAccess::Hazard(*fixture.Cache, 1), 1
-            };
+            Y_ABORT_UNLESS(!NSharedCache::HasCacheThreadIndex());
+            NSharedCache::TCacheThreadTestAccess::SetTestCache(*fixture.Cache, 1);
             Y_DEFER {
-                NSharedCache::TlsCacheHazards = {};
+                NSharedCache::TCacheThreadTestAccess::ClearTestCache();
             };
             acquired = querySticky ? sourceHold.Ref.IsSticky()
                                    : TCacheTestAccess::AcquirePage(*fixture.Cache, source, page);
@@ -3783,12 +3792,10 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         auto cache = fixture.Cache;
         bool reclaimed = false;
         TGateThread consumer(gate, [&] {
-            Y_ABORT_UNLESS(!NSharedCache::TlsCacheHazards);
-            NSharedCache::TlsCacheHazards = {
-                &NSharedCache::TCacheThreadTestAccess::Hazard(*cache, 0), 1
-            };
+            Y_ABORT_UNLESS(!NSharedCache::HasCacheThreadIndex());
+            NSharedCache::TCacheThreadTestAccess::SetTestCache(*cache, 0);
             Y_DEFER {
-                NSharedCache::TlsCacheHazards = {};
+                NSharedCache::TCacheThreadTestAccess::ClearTestCache();
             };
             reclaimed = TCacheTestAccess::WithSpace(*cache, [&](TSpaceOperation& op) {
                 return TCacheTestAccess::ReclaimKeepCold(*cache, op);
@@ -3797,12 +3804,10 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         gate.Slots[0].Wait();
         bool demoted = false;
         TGateThread demoter(gate, [&] {
-            Y_ABORT_UNLESS(!NSharedCache::TlsCacheHazards);
-            NSharedCache::TlsCacheHazards = {
-                &NSharedCache::TCacheThreadTestAccess::Hazard(*cache, 1), 1
-            };
+            Y_ABORT_UNLESS(!NSharedCache::HasCacheThreadIndex());
+            NSharedCache::TCacheThreadTestAccess::SetTestCache(*cache, 1);
             Y_DEFER {
-                NSharedCache::TlsCacheHazards = {};
+                NSharedCache::TCacheThreadTestAccess::ClearTestCache();
             };
             demoted = TCacheTestAccess::RetierColdToRegular(*cache, token);
         });
@@ -4328,7 +4333,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         UNIT_ASSERT(!payload.IsPrivate());
 
         fixture.Cache->ArmResourceWait();
-        TlsCacheHazards = {};
+        TCacheThreadTestAccess::ClearTestCache();
         held.Drop();
         fixture.Cache.Drop();
         UNIT_ASSERT_VALUES_EQUAL(notifications, 1);
@@ -4368,7 +4373,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
                 if (dispatched) {
                     UNIT_ASSERT(DispatchFetch(fetch));
                 }
-                TlsCacheHazards = {};
+                TCacheThreadTestAccess::ClearTestCache();
                 UNIT_ASSERT(!TTestCache::TryGet());
             }
             UNIT_ASSERT_VALUES_EQUAL(completed.load(), 0);
@@ -4400,7 +4405,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
                 *fixture.Cache, collection, MakePageLocation(11), EStickyState::None, secondWaiter,
                 hit, second)
             == ECacheResultStatus::Inserted);
-        TlsCacheHazards = {};
+        TCacheThreadTestAccess::ClearTestCache();
         first = std::move(second);
         UNIT_ASSERT(first);
         UNIT_ASSERT(!second);
@@ -4427,7 +4432,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
                     *fixture.Cache, MakeCollectionCacheItem(65, 66), MakePageLocation(12),
                     EStickyState::None, waiter, hit, fetch)
                 == ECacheResultStatus::Inserted);
-            TlsCacheHazards = {};
+            TCacheThreadTestAccess::ClearTestCache();
             fixture.Cache.Drop();
             UNIT_ASSERT_VALUES_EQUAL(waiter->RefCount(), 1);
             UNIT_ASSERT_VALUES_EQUAL(completed.load(), 0);
@@ -4472,9 +4477,10 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
             UNIT_ASSERT(!fetch);
             UNIT_ASSERT_VALUES_EQUAL(completed.load(), 0);
             UNIT_ASSERT_VALUES_EQUAL(waiter->RefCount(), 2);
-            TlsCacheHazards = {};
+            TCacheThreadTestAccess::ClearTestCache();
             structural.Drop();
             fixture.Cache.Drop();
+            retainedFetch.Drop();
             UNIT_ASSERT_VALUES_EQUAL(completed.load(), 0);
             UNIT_ASSERT_VALUES_EQUAL(waiter->RefCount(), 1);
             if (successful) {
@@ -5667,10 +5673,10 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
 
     void RefillWorkerSpare(TTestCache & cache, ui32 index) {
         std::thread worker([&] {
-            Y_ABORT_UNLESS(!TlsCacheHazards);
-            TlsCacheHazards = { &TCacheThreadTestAccess::Hazard(cache, index), 1 };
+            Y_ABORT_UNLESS(!HasCacheThreadIndex());
+            TCacheThreadTestAccess::SetTestCache(cache, index);
             Y_DEFER {
-                TlsCacheHazards = {};
+                TCacheThreadTestAccess::ClearTestCache();
             };
             auto cacheOp = cache.BeginOperation();
             cacheOp.RefillSpareItem();
@@ -5803,10 +5809,10 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
             };
             std::atomic<bool> start{ false };
             std::thread worker([&] {
-                Y_ABORT_UNLESS(!TlsCacheHazards);
-                TlsCacheHazards = { &TCacheThreadTestAccess::Hazard(*fixture.Cache, 0), 1 };
+                Y_ABORT_UNLESS(!HasCacheThreadIndex());
+                TCacheThreadTestAccess::SetTestCache(*fixture.Cache, 0);
                 Y_DEFER {
-                    TlsCacheHazards = {};
+                    TCacheThreadTestAccess::ClearTestCache();
                 };
                 while (!start.load(std::memory_order_acquire)) {
                     std::this_thread::yield();
@@ -6033,7 +6039,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
             CompleteBucketResize(*fixture.Cache, *fixture.Space);
         }
         observation.Cache = fixture.Cache.Get();
-        observation.Hazard = TlsCacheHazards.data();
+        observation.Hazard = &CurrentThreadHazard();
         TTestTraits hooks{
             &observation,
             [](void* context, ECacheHookPoint point, TCacheItem) noexcept {
@@ -6151,7 +6157,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
             UNIT_ASSERT_VALUES_EQUAL(
                 guard.SpaceOperation().EntryGeneration(),
                 TCacheTestAccess::CurrentSpaceState(*fixture.Space).Generation());
-            UNIT_ASSERT(!(TlsCacheHazards[0].State.load() & SpaceHazardDrainWaiter));
+            UNIT_ASSERT(!(CurrentThreadHazard().State.load() & SpaceHazardDrainWaiter));
         } else {
             {
                 auto guard = fixture.Cache->BeginOperation();
@@ -6823,7 +6829,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
                                       : TTestCacheItemRef{};
             auto data = TSharedData::Copy(TString(size, 'p'));
             auto pending = cache.TrackPendingBuffers();
-            pending.AccountBuffer(data);
+            pending.AccountBuffer(cache.Accounting(), data);
             UNIT_ASSERT_VALUES_EQUAL(cache.PendingBufferBytes(), bytes);
             UNIT_ASSERT_VALUES_EQUAL(cache.KeepLimit(), 4 * bytes);
             UNIT_ASSERT_VALUES_EQUAL(cache.InMemoryOwnedBytes(), 4 * bytes);
@@ -6835,9 +6841,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
                 const auto state = TCacheTestAccess::HandleState(cache, kept.Index());
                 UNIT_ASSERT(kept.Matches(state) && state.IsInMemoryCold());
             }
-            auto loaded = pending.Take(data);
-            UNIT_ASSERT(
-                MakeFetchReady(request.Fetch(), std::move(loaded.Data), std::move(loaded.Pending)));
+            UNIT_ASSERT(MakeFetchReady(request.Fetch(), std::move(data), &pending));
             if (delayed) {
                 UNIT_ASSERT(!waiter->Ready());
                 UNIT_ASSERT(TCacheTestAccess::HandleState(cache, page.Index()).IsPending());
@@ -6862,7 +6866,10 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         UNIT_ASSERT(cache.UpdateSoftLimitOverride(10 * bytes + cache.MetadataBytes()));
         auto external = TSharedData::Uninitialized(4096);
         auto charge = cache.TrackMetadataBuffers();
-        charge.AccountBuffer(external);
+        charge.AccountBuffer(cache.Accounting(), external);
+        Y_DEFER {
+            charge.Reset(cache.Accounting());
+        };
         UNIT_ASSERT_VALUES_EQUAL(cache.RetentionLimit(), 9 * bytes);
         TTestCachePageRequest request(MakePageLocation(0), MakeIntrusive<TPageFetchWaiter>());
         UNIT_ASSERT(cache.FindOrInsertBatch(collection, { &request, 1 }));
@@ -7565,12 +7572,10 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         bool succeeded = false;
         auto fetch = std::move(requests[0].Fetch());
         TGateThread completer(gate, [&] {
-            Y_ABORT_UNLESS(!NSharedCache::TlsCacheHazards);
-            NSharedCache::TlsCacheHazards = {
-                &NSharedCache::TCacheThreadTestAccess::Hazard(*fixture.Cache, 0), 1
-            };
+            Y_ABORT_UNLESS(!NSharedCache::HasCacheThreadIndex());
+            NSharedCache::TCacheThreadTestAccess::SetTestCache(*fixture.Cache, 0);
             Y_DEFER {
-                NSharedCache::TlsCacheHazards = {};
+                NSharedCache::TCacheThreadTestAccess::ClearTestCache();
             };
             succeeded = MakeFetchReady(fetch, MakePageData(page.Index()));
         });
@@ -7609,12 +7614,10 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         bool succeeded = false;
         auto fetch = std::move(requests[0].Fetch());
         TGateThread completer(gate, [&] {
-            Y_ABORT_UNLESS(!NSharedCache::TlsCacheHazards);
-            NSharedCache::TlsCacheHazards = {
-                &NSharedCache::TCacheThreadTestAccess::Hazard(*fixture.Cache, 0), 1
-            };
+            Y_ABORT_UNLESS(!NSharedCache::HasCacheThreadIndex());
+            NSharedCache::TCacheThreadTestAccess::SetTestCache(*fixture.Cache, 0);
             Y_DEFER {
-                NSharedCache::TlsCacheHazards = {};
+                NSharedCache::TCacheThreadTestAccess::ClearTestCache();
             };
             succeeded = MakeFetchReady(fetch, MakePageData(page.Index()));
         });
@@ -7991,12 +7994,10 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         TCacheHookGuard guard(*fixture.Cache, gate.Hooks);
         bool detached = false;
         TGateThread detacher(gate, [&] {
-            Y_ABORT_UNLESS(!NSharedCache::TlsCacheHazards);
-            NSharedCache::TlsCacheHazards = {
-                &NSharedCache::TCacheThreadTestAccess::Hazard(*fixture.Cache, 0), 1
-            };
+            Y_ABORT_UNLESS(!NSharedCache::HasCacheThreadIndex());
+            NSharedCache::TCacheThreadTestAccess::SetTestCache(*fixture.Cache, 0);
             Y_DEFER {
-                NSharedCache::TlsCacheHazards = {};
+                NSharedCache::TCacheThreadTestAccess::ClearTestCache();
             };
             detached =
                 TCacheTestAccess::DetachCollection(*fixture.Cache, fixture.Registry, collection);
@@ -8404,10 +8405,10 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
             gate.Slots[0].Arm(ECacheHookPoint::BeforeReferencedColdTicketReset, page.CacheItem());
             TCacheHookGuard guard(cache, gate.Hooks);
             TGateThread evictor(gate, [&] {
-                Y_ABORT_UNLESS(!TlsCacheHazards);
-                TlsCacheHazards = { &TCacheThreadTestAccess::Hazard(cache, 0), 1 };
+                Y_ABORT_UNLESS(!HasCacheThreadIndex());
+                TCacheThreadTestAccess::SetTestCache(cache, 0);
                 Y_DEFER {
-                    TlsCacheHazards = {};
+                    TCacheThreadTestAccess::ClearTestCache();
                 };
                 cache.ReclaimCold();
             });
@@ -8443,10 +8444,10 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         gate.Slots[0].Arm(ECacheHookPoint::BeforeReferencedColdTicketReset, page.CacheItem());
         TCacheHookGuard guard(cache, gate.Hooks);
         TGateThread evictor(gate, [&] {
-            Y_ABORT_UNLESS(!TlsCacheHazards);
-            TlsCacheHazards = { &TCacheThreadTestAccess::Hazard(cache, 0), 1 };
+            Y_ABORT_UNLESS(!HasCacheThreadIndex());
+            TCacheThreadTestAccess::SetTestCache(cache, 0);
             Y_DEFER {
-                TlsCacheHazards = {};
+                TCacheThreadTestAccess::ClearTestCache();
             };
             cache.ReclaimCold();
         });
@@ -8730,10 +8731,10 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
                 TTestCachePageRef first;
                 auto cache = fixture.Cache;
                 TGateThread observer(gate, [&] {
-                    Y_ABORT_UNLESS(!TlsCacheHazards);
-                    TlsCacheHazards = { &TCacheThreadTestAccess::Hazard(*cache, 0), 1 };
+                    Y_ABORT_UNLESS(!HasCacheThreadIndex());
+                    TCacheThreadTestAccess::SetTestCache(*cache, 0);
                     Y_DEFER {
-                        TlsCacheHazards = {};
+                        TCacheThreadTestAccess::ClearTestCache();
                     };
                     if (releasing) {
                         owned.Drop();
@@ -9054,12 +9055,10 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         auto cache = fixture.Cache;
         ECacheResultStatus subscribeStatus = ECacheResultStatus::Miss;
         TGateThread subscriber(gate, [&] {
-            Y_ABORT_UNLESS(!NSharedCache::TlsCacheHazards);
-            NSharedCache::TlsCacheHazards = {
-                &NSharedCache::TCacheThreadTestAccess::Hazard(*cache, 0), 1
-            };
+            Y_ABORT_UNLESS(!NSharedCache::HasCacheThreadIndex());
+            NSharedCache::TCacheThreadTestAccess::SetTestCache(*cache, 0);
             Y_DEFER {
-                NSharedCache::TlsCacheHazards = {};
+                NSharedCache::TCacheThreadTestAccess::ClearTestCache();
             };
             TTestCachePageRef subscriberHit;
             TTestPageFetch subscriberFetch;
@@ -9260,7 +9259,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
                 if (point == ECacheHookPoint::AfterStickyPageListDetached
                     && item == self.Collection.CacheItem()) {
                     auto& slot =
-                        self.Gate.Slots[TlsCacheHazards.data() == self.WaitingFinisher ? 1 : 0];
+                        self.Gate.Slots[&CurrentThreadHazard() == self.WaitingFinisher ? 1 : 0];
                     slot.TryInvoke(point, item);
                 }
                 if (point == ECacheHookPoint::AfterTombstoneOwnerClaim
@@ -9284,20 +9283,20 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         auto cache = fixture.Cache;
         bool failed = false;
         const auto failFetch = [&] {
-            Y_ABORT_UNLESS(!TlsCacheHazards);
-            TlsCacheHazards = { &TCacheThreadTestAccess::Hazard(*cache, externalDrain ? 1 : 0), 1 };
+            Y_ABORT_UNLESS(!HasCacheThreadIndex());
+            TCacheThreadTestAccess::SetTestCache(*cache, externalDrain ? 1 : 0);
             Y_DEFER {
-                TlsCacheHazards = {};
+                TCacheThreadTestAccess::ClearTestCache();
             };
             failed = FailFetch(fetch);
         };
         bool modeChanged = false;
         if (externalDrain) {
             TGateThread drainer(gate, [&] {
-                Y_ABORT_UNLESS(!TlsCacheHazards);
-                TlsCacheHazards = { &TCacheThreadTestAccess::Hazard(*cache, 0), 1 };
+                Y_ABORT_UNLESS(!HasCacheThreadIndex());
+                TCacheThreadTestAccess::SetTestCache(*cache, 0);
                 Y_DEFER {
-                    TlsCacheHazards = {};
+                    TCacheThreadTestAccess::ClearTestCache();
                 };
                 modeChanged = cache->SetCollectionPagesCacheMode(collection, ECacheMode::Regular);
             });
@@ -9358,12 +9357,10 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
 
         for (ui32 thread = 0; thread < ThreadCount; ++thread) {
             threads.emplace_back([&, thread] {
-                Y_ABORT_UNLESS(!NSharedCache::TlsCacheHazards);
-                NSharedCache::TlsCacheHazards = {
-                    &NSharedCache::TCacheThreadTestAccess::Hazard(*fixture.Cache, thread), 1
-                };
+                Y_ABORT_UNLESS(!NSharedCache::HasCacheThreadIndex());
+                NSharedCache::TCacheThreadTestAccess::SetTestCache(*fixture.Cache, thread);
                 Y_DEFER {
-                    NSharedCache::TlsCacheHazards = {};
+                    NSharedCache::TCacheThreadTestAccess::ClearTestCache();
                 };
                 while (!start.load(std::memory_order_acquire)) {
                     std::this_thread::yield();
@@ -9672,10 +9669,10 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         bool completed = false;
         TTestCacheCollectionRef attached;
         TGateThread worker(gate, [&] {
-            Y_ABORT_UNLESS(!TlsCacheHazards);
-            TlsCacheHazards = { &TCacheThreadTestAccess::Hazard(*fixture.Cache, 0), 1 };
+            Y_ABORT_UNLESS(!HasCacheThreadIndex());
+            TCacheThreadTestAccess::SetTestCache(*fixture.Cache, 0);
             Y_DEFER {
-                TlsCacheHazards = {};
+                TCacheThreadTestAccess::ClearTestCache();
             };
             completed = attaching
                 ? fixture.Cache->FindCollection(id, attached) == ECacheCollectionLookupStatus::Hit
@@ -10033,12 +10030,10 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
             TTestCacheCollectionRef attached;
             ECacheResultStatus status = ECacheResultStatus::Miss;
             TGateThread attacher(gate, [&] {
-                Y_ABORT_UNLESS(!NSharedCache::TlsCacheHazards);
-                NSharedCache::TlsCacheHazards = {
-                    &NSharedCache::TCacheThreadTestAccess::Hazard(*cache, 0), 1
-                };
+                Y_ABORT_UNLESS(!NSharedCache::HasCacheThreadIndex());
+                NSharedCache::TCacheThreadTestAccess::SetTestCache(*cache, 0);
                 Y_DEFER {
-                    NSharedCache::TlsCacheHazards = {};
+                    NSharedCache::TCacheThreadTestAccess::ClearTestCache();
                 };
                 TCollectionCacheItem duplicate;
                 status = TCacheTestAccess::FindOrInsert(
@@ -10174,12 +10169,10 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
             TCacheHookGuard guard(*fixture.Cache, gate.Hooks);
             bool ready = false;
             TGateThread publisher(gate, [&] {
-                Y_ABORT_UNLESS(!NSharedCache::TlsCacheHazards);
-                NSharedCache::TlsCacheHazards = {
-                    &NSharedCache::TCacheThreadTestAccess::Hazard(*fixture.Cache, 0), 1
-                };
+                Y_ABORT_UNLESS(!NSharedCache::HasCacheThreadIndex());
+                NSharedCache::TCacheThreadTestAccess::SetTestCache(*fixture.Cache, 0);
                 Y_DEFER {
-                    NSharedCache::TlsCacheHazards = {};
+                    NSharedCache::TCacheThreadTestAccess::ClearTestCache();
                 };
                 ready = MakeFetchReady(fetch, MakePageData(page.Index()));
             });
@@ -10287,12 +10280,10 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
             auto cache = fixture.Cache;
             bool erased = false;
             TGateThread releaser(gate, [&] {
-                Y_ABORT_UNLESS(!NSharedCache::TlsCacheHazards);
-                NSharedCache::TlsCacheHazards = {
-                    &NSharedCache::TCacheThreadTestAccess::Hazard(*cache, 0), 1
-                };
+                Y_ABORT_UNLESS(!NSharedCache::HasCacheThreadIndex());
+                NSharedCache::TCacheThreadTestAccess::SetTestCache(*cache, 0);
                 Y_DEFER {
-                    NSharedCache::TlsCacheHazards = {};
+                    NSharedCache::TCacheThreadTestAccess::ClearTestCache();
                 };
                 erased =
                     TCacheTestAccess::EraseCold(*cache, MakeColdItem(*cache, pages[0].Index()));
@@ -10470,12 +10461,10 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         std::array<std::thread, 2> workers;
         for (ui32 index = 0; index < workers.size(); ++index) {
             workers[index] = std::thread([&, index] {
-                Y_ABORT_UNLESS(!NSharedCache::TlsCacheHazards);
-                NSharedCache::TlsCacheHazards = {
-                    &NSharedCache::TCacheThreadTestAccess::Hazard(*fixture.Cache, index), 1
-                };
+                Y_ABORT_UNLESS(!NSharedCache::HasCacheThreadIndex());
+                NSharedCache::TCacheThreadTestAccess::SetTestCache(*fixture.Cache, index);
                 Y_DEFER {
-                    NSharedCache::TlsCacheHazards = {};
+                    NSharedCache::TCacheThreadTestAccess::ClearTestCache();
                 };
                 while (!start.load(std::memory_order_acquire)) {
                     std::this_thread::yield();
@@ -10527,12 +10516,10 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         TPageCacheItem duplicate;
         TTestCachePageRef hit;
         std::thread worker([&] {
-            Y_ABORT_UNLESS(!NSharedCache::TlsCacheHazards);
-            NSharedCache::TlsCacheHazards = {
-                &NSharedCache::TCacheThreadTestAccess::Hazard(*fixture.Cache, 0), 1
-            };
+            Y_ABORT_UNLESS(!NSharedCache::HasCacheThreadIndex());
+            NSharedCache::TCacheThreadTestAccess::SetTestCache(*fixture.Cache, 0);
             Y_DEFER {
-                NSharedCache::TlsCacheHazards = {};
+                NSharedCache::TCacheThreadTestAccess::ClearTestCache();
             };
             status = FindOrInsertPage(
                 *fixture.Cache, collection, MakePageLocation(key.Word(1)), EStickyState::None,
@@ -10568,12 +10555,10 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         TPageCacheItem inserted;
         TTestCachePageRef hit;
         TGateThread writer(gate, [&] {
-            Y_ABORT_UNLESS(!NSharedCache::TlsCacheHazards);
-            NSharedCache::TlsCacheHazards = {
-                &NSharedCache::TCacheThreadTestAccess::Hazard(*cache, 0), 1
-            };
+            Y_ABORT_UNLESS(!NSharedCache::HasCacheThreadIndex());
+            NSharedCache::TCacheThreadTestAccess::SetTestCache(*cache, 0);
             Y_DEFER {
-                NSharedCache::TlsCacheHazards = {};
+                NSharedCache::TCacheThreadTestAccess::ClearTestCache();
             };
             status = FindOrInsertPage(
                 *cache, PageCollection(key), MakePageLocation(key.Word(1)), EStickyState::None,
@@ -11086,12 +11071,10 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
             std::atomic<bool> done = false;
             std::atomic<bool> policyValid = true;
             std::thread worker([&] {
-                Y_ABORT_UNLESS(!NSharedCache::TlsCacheHazards);
-                NSharedCache::TlsCacheHazards = {
-                    &NSharedCache::TCacheThreadTestAccess::Hazard(*fixture.Cache, 0), 1
-                };
+                Y_ABORT_UNLESS(!NSharedCache::HasCacheThreadIndex());
+                NSharedCache::TCacheThreadTestAccess::SetTestCache(*fixture.Cache, 0);
                 Y_DEFER {
-                    NSharedCache::TlsCacheHazards = {};
+                    NSharedCache::TCacheThreadTestAccess::ClearTestCache();
                 };
                 TCacheTestAccess::WithSpace(*fixture.Cache, [&](TSpaceOperation& spaceOp) {
                     if (spaceOp.EntryGeneration() != publishedGeneration) {
@@ -11881,12 +11864,10 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         TCacheHookGuard guard(*fixture.Cache, gate.Hooks);
         auto cache = fixture.Cache;
         TGateThread publisher(gate, [&] {
-            Y_ABORT_UNLESS(!NSharedCache::TlsCacheHazards);
-            NSharedCache::TlsCacheHazards = {
-                &NSharedCache::TCacheThreadTestAccess::Hazard(*cache, 0), 1
-            };
+            Y_ABORT_UNLESS(!NSharedCache::HasCacheThreadIndex());
+            NSharedCache::TCacheThreadTestAccess::SetTestCache(*cache, 0);
             Y_DEFER {
-                NSharedCache::TlsCacheHazards = {};
+                NSharedCache::TCacheThreadTestAccess::ClearTestCache();
             };
             UNIT_ASSERT(TCacheTestAccess::EvictFromHot(*cache, page));
         });
@@ -12497,12 +12478,10 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         auto cache = fixture.Cache;
         bool relocated = false;
         TGateThread relocator(gate, [&] {
-            Y_ABORT_UNLESS(!NSharedCache::TlsCacheHazards);
-            NSharedCache::TlsCacheHazards = {
-                &NSharedCache::TCacheThreadTestAccess::Hazard(*cache, 0), 1
-            };
+            Y_ABORT_UNLESS(!NSharedCache::HasCacheThreadIndex());
+            NSharedCache::TCacheThreadTestAccess::SetTestCache(*cache, 0);
             Y_DEFER {
-                NSharedCache::TlsCacheHazards = {};
+                NSharedCache::TCacheThreadTestAccess::ClearTestCache();
             };
             relocated = cache->RunMaintenance();
         });
@@ -12556,12 +12535,10 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         gate.Slots[0].Arm(ECacheHookPoint::AfterReplacedPublished, coldSource.CacheItem());
         bool coldRelocated = false;
         TGateThread coldRelocator(gate, [&] {
-            Y_ABORT_UNLESS(!NSharedCache::TlsCacheHazards);
-            NSharedCache::TlsCacheHazards = {
-                &NSharedCache::TCacheThreadTestAccess::Hazard(*cache, 0), 1
-            };
+            Y_ABORT_UNLESS(!NSharedCache::HasCacheThreadIndex());
+            NSharedCache::TCacheThreadTestAccess::SetTestCache(*cache, 0);
             Y_DEFER {
-                NSharedCache::TlsCacheHazards = {};
+                NSharedCache::TCacheThreadTestAccess::ClearTestCache();
             };
             coldRelocated = cache->RunMaintenance();
         });
@@ -13828,12 +13805,10 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
             auto cache = fixture.Cache;
             bool ready = false;
             TGateThread writer(gate, [&] {
-                Y_ABORT_UNLESS(!NSharedCache::TlsCacheHazards);
-                NSharedCache::TlsCacheHazards = {
-                    &NSharedCache::TCacheThreadTestAccess::Hazard(*cache, 0), 1
-                };
+                Y_ABORT_UNLESS(!NSharedCache::HasCacheThreadIndex());
+                NSharedCache::TCacheThreadTestAccess::SetTestCache(*cache, 0);
                 Y_DEFER {
-                    NSharedCache::TlsCacheHazards = {};
+                    NSharedCache::TCacheThreadTestAccess::ClearTestCache();
                 };
                 ready = MakeFetchReady(requests.front().Fetch(), MakePageData(page.Index()));
             });
@@ -14209,12 +14184,10 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         TCacheHookGuard hookGuard(*fixture.Cache, gate.Hooks);
         auto cache = fixture.Cache;
         TGateThread releaser(gate, [&] {
-            Y_ABORT_UNLESS(!NSharedCache::TlsCacheHazards);
-            NSharedCache::TlsCacheHazards = {
-                &NSharedCache::TCacheThreadTestAccess::Hazard(*cache, 0), 1
-            };
+            Y_ABORT_UNLESS(!NSharedCache::HasCacheThreadIndex());
+            NSharedCache::TCacheThreadTestAccess::SetTestCache(*cache, 0);
             Y_DEFER {
-                NSharedCache::TlsCacheHazards = {};
+                NSharedCache::TCacheThreadTestAccess::ClearTestCache();
             };
             held.Drop();
         });
@@ -14386,12 +14359,10 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         TCacheHookGuard hookGuard(*fixture.Cache, gate.Hooks);
         auto cache = fixture.Cache;
         TGateThread releaser(gate, [&] {
-            Y_ABORT_UNLESS(!NSharedCache::TlsCacheHazards);
-            NSharedCache::TlsCacheHazards = {
-                &NSharedCache::TCacheThreadTestAccess::Hazard(*cache, 0), 1
-            };
+            Y_ABORT_UNLESS(!NSharedCache::HasCacheThreadIndex());
+            NSharedCache::TCacheThreadTestAccess::SetTestCache(*cache, 0);
             Y_DEFER {
-                NSharedCache::TlsCacheHazards = {};
+                NSharedCache::TCacheThreadTestAccess::ClearTestCache();
             };
             held.Drop();
         });
@@ -15001,10 +14972,10 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         }
         TTestCachePageRef found;
         TGateThread lookup(observation.Gate, [&] {
-            Y_ABORT_UNLESS(!TlsCacheHazards);
-            TlsCacheHazards = { &TCacheThreadTestAccess::Hazard(*fixture.Cache, 0), 1 };
+            Y_ABORT_UNLESS(!HasCacheThreadIndex());
+            TCacheThreadTestAccess::SetTestCache(*fixture.Cache, 0);
             Y_DEFER {
-                TlsCacheHazards = {};
+                TCacheThreadTestAccess::ClearTestCache();
             };
             Y_ABORT_UNLESS(fixture.Cache->Find(collection, 0, found) == ECacheResultStatus::Hit);
         });
@@ -15123,12 +15094,10 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
 
         bool ready = false;
         TGateThread readyThread(gate, [&] {
-            Y_ABORT_UNLESS(!NSharedCache::TlsCacheHazards);
-            NSharedCache::TlsCacheHazards = {
-                &NSharedCache::TCacheThreadTestAccess::Hazard(*fixture.Cache, 0), 1
-            };
+            Y_ABORT_UNLESS(!NSharedCache::HasCacheThreadIndex());
+            NSharedCache::TCacheThreadTestAccess::SetTestCache(*fixture.Cache, 0);
             Y_DEFER {
-                NSharedCache::TlsCacheHazards = {};
+                NSharedCache::TCacheThreadTestAccess::ClearTestCache();
             };
             ready = TCacheTestAccess::MakeReadyPage(
                 *fixture.Cache, cacheItem, MakePageData(cacheItem.Index()));
@@ -15235,12 +15204,10 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         auto cache = fixture.Cache;
         bool firstActivation = true;
         TGateThread firstActivator(gate, [&] {
-            Y_ABORT_UNLESS(!NSharedCache::TlsCacheHazards);
-            NSharedCache::TlsCacheHazards = {
-                &NSharedCache::TCacheThreadTestAccess::Hazard(*cache, 0), 1
-            };
+            Y_ABORT_UNLESS(!NSharedCache::HasCacheThreadIndex());
+            NSharedCache::TCacheThreadTestAccess::SetTestCache(*cache, 0);
             Y_DEFER {
-                NSharedCache::TlsCacheHazards = {};
+                NSharedCache::TCacheThreadTestAccess::ClearTestCache();
             };
             firstActivation = TCacheTestAccess::ActivateBucketSplitOrMerge(*cache);
         });
@@ -15324,12 +15291,10 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         auto cache = fixture.Cache;
         bool removed = true;
         TGateThread remover(gate, [&] {
-            Y_ABORT_UNLESS(!NSharedCache::TlsCacheHazards);
-            NSharedCache::TlsCacheHazards = {
-                &NSharedCache::TCacheThreadTestAccess::Hazard(*cache, 0), 1
-            };
+            Y_ABORT_UNLESS(!NSharedCache::HasCacheThreadIndex());
+            NSharedCache::TCacheThreadTestAccess::SetTestCache(*cache, 0);
             Y_DEFER {
-                NSharedCache::TlsCacheHazards = {};
+                NSharedCache::TCacheThreadTestAccess::ClearTestCache();
             };
             removed = TCacheTestAccess::RemoveBucketSplit(*cache);
         });
@@ -15413,12 +15378,10 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         auto cache = fixture.Cache;
         bool removed = false;
         TGateThread remover(gate, [&] {
-            Y_ABORT_UNLESS(!NSharedCache::TlsCacheHazards);
-            NSharedCache::TlsCacheHazards = {
-                &NSharedCache::TCacheThreadTestAccess::Hazard(*cache, 0), 1
-            };
+            Y_ABORT_UNLESS(!NSharedCache::HasCacheThreadIndex());
+            NSharedCache::TCacheThreadTestAccess::SetTestCache(*cache, 0);
             Y_DEFER {
-                NSharedCache::TlsCacheHazards = {};
+                NSharedCache::TCacheThreadTestAccess::ClearTestCache();
             };
             removed = TCacheTestAccess::RemoveBucketSplit(*cache);
         });
@@ -15478,10 +15441,10 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         TCacheHookGuard hookGuard(*fixture.Cache, gate.Hooks);
         bool moreWork = false;
         TGateThread resizer(gate, [&] {
-            Y_ABORT_UNLESS(!TlsCacheHazards);
-            TlsCacheHazards = { &TCacheThreadTestAccess::Hazard(*fixture.Cache, 0), 1 };
+            Y_ABORT_UNLESS(!HasCacheThreadIndex());
+            TCacheThreadTestAccess::SetTestCache(*fixture.Cache, 0);
             Y_DEFER {
-                TlsCacheHazards = {};
+                TCacheThreadTestAccess::ClearTestCache();
             };
             moreWork = TCacheTestAccess::AdvanceBucketResize(*fixture.Cache);
         });
@@ -15722,10 +15685,10 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         TCacheHookGuard hookGuard(*fixture.Cache, hooks);
         bool ready = false;
         TGateThread completer(observation.Gate, [&] {
-            Y_ABORT_UNLESS(!TlsCacheHazards);
-            TlsCacheHazards = { &TCacheThreadTestAccess::Hazard(*fixture.Cache, 0), 1 };
+            Y_ABORT_UNLESS(!HasCacheThreadIndex());
+            TCacheThreadTestAccess::SetTestCache(*fixture.Cache, 0);
             Y_DEFER {
-                TlsCacheHazards = {};
+                TCacheThreadTestAccess::ClearTestCache();
             };
             ready = MakeFetchReady(fetch, MakePageData(page.Index()));
         });
@@ -15832,10 +15795,10 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         TCacheHookGuard hookGuard(*fixture.Cache, hooks);
         bool promoted = false;
         TGateThread promoter(observation.Gate, [&] {
-            Y_ABORT_UNLESS(!TlsCacheHazards);
-            TlsCacheHazards = { &TCacheThreadTestAccess::Hazard(*fixture.Cache, 0), 1 };
+            Y_ABORT_UNLESS(!HasCacheThreadIndex());
+            TCacheThreadTestAccess::SetTestCache(*fixture.Cache, 0);
             Y_DEFER {
-                TlsCacheHazards = {};
+                TCacheThreadTestAccess::ClearTestCache();
             };
             promoted = TCacheTestAccess::MakePageSticky(*fixture.Cache, page);
         });
@@ -16186,24 +16149,20 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         auto cache = fixture.Cache;
         bool removed = false;
         TGateThread remover(gate, [&] {
-            Y_ABORT_UNLESS(!NSharedCache::TlsCacheHazards);
-            NSharedCache::TlsCacheHazards = {
-                &NSharedCache::TCacheThreadTestAccess::Hazard(*cache, 0), 1
-            };
+            Y_ABORT_UNLESS(!NSharedCache::HasCacheThreadIndex());
+            NSharedCache::TCacheThreadTestAccess::SetTestCache(*cache, 0);
             Y_DEFER {
-                NSharedCache::TlsCacheHazards = {};
+                NSharedCache::TCacheThreadTestAccess::ClearTestCache();
             };
             removed = TCacheTestAccess::RemoveBucketSplit(*cache);
         });
         gate.Slots[0].Wait();
         bool erased = false;
         TGateThread eraser(gate, [&] {
-            Y_ABORT_UNLESS(!NSharedCache::TlsCacheHazards);
-            NSharedCache::TlsCacheHazards = {
-                &NSharedCache::TCacheThreadTestAccess::Hazard(*cache, 1), 1
-            };
+            Y_ABORT_UNLESS(!NSharedCache::HasCacheThreadIndex());
+            NSharedCache::TCacheThreadTestAccess::SetTestCache(*cache, 1);
             Y_DEFER {
-                NSharedCache::TlsCacheHazards = {};
+                NSharedCache::TCacheThreadTestAccess::ClearTestCache();
             };
             erased = TCacheTestAccess::EraseCold(*cache, MakeColdItem(*cache, successor.Index()));
         });
@@ -16291,12 +16250,10 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
 
         bool firstActivation = true;
         TGateThread firstActivator(gate, [&] {
-            Y_ABORT_UNLESS(!NSharedCache::TlsCacheHazards);
-            NSharedCache::TlsCacheHazards = {
-                &NSharedCache::TCacheThreadTestAccess::Hazard(*cache, 0), 1
-            };
+            Y_ABORT_UNLESS(!NSharedCache::HasCacheThreadIndex());
+            NSharedCache::TCacheThreadTestAccess::SetTestCache(*cache, 0);
             Y_DEFER {
-                NSharedCache::TlsCacheHazards = {};
+                NSharedCache::TCacheThreadTestAccess::ClearTestCache();
             };
             firstActivation = TCacheTestAccess::AdvanceBucketResize(*cache);
         });
@@ -16316,12 +16273,10 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
 
         bool activated = false;
         TGateThread activator(gate, [&] {
-            Y_ABORT_UNLESS(!NSharedCache::TlsCacheHazards);
-            NSharedCache::TlsCacheHazards = {
-                &NSharedCache::TCacheThreadTestAccess::Hazard(*cache, 0), 1
-            };
+            Y_ABORT_UNLESS(!NSharedCache::HasCacheThreadIndex());
+            NSharedCache::TCacheThreadTestAccess::SetTestCache(*cache, 0);
             Y_DEFER {
-                NSharedCache::TlsCacheHazards = {};
+                NSharedCache::TCacheThreadTestAccess::ClearTestCache();
             };
             activated = TCacheTestAccess::AdvanceBucketResize(*cache);
         });
@@ -16354,12 +16309,10 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         gate.Slots[0].Arm(ECacheHookPoint::AfterBucketResizeCursorPublished);
         bool published = false;
         TGateThread publisher(gate, [&] {
-            Y_ABORT_UNLESS(!NSharedCache::TlsCacheHazards);
-            NSharedCache::TlsCacheHazards = {
-                &NSharedCache::TCacheThreadTestAccess::Hazard(*cache, 0), 1
-            };
+            Y_ABORT_UNLESS(!NSharedCache::HasCacheThreadIndex());
+            NSharedCache::TCacheThreadTestAccess::SetTestCache(*cache, 0);
             Y_DEFER {
-                NSharedCache::TlsCacheHazards = {};
+                NSharedCache::TCacheThreadTestAccess::ClearTestCache();
             };
             published = TCacheTestAccess::AdvanceBucketResize(*cache);
         });
@@ -16378,12 +16331,10 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         gate.Slots[0].Arm(ECacheHookPoint::AfterBucketSplitRemoved);
         bool removed = false;
         TGateThread remover(gate, [&] {
-            Y_ABORT_UNLESS(!NSharedCache::TlsCacheHazards);
-            NSharedCache::TlsCacheHazards = {
-                &NSharedCache::TCacheThreadTestAccess::Hazard(*cache, 0), 1
-            };
+            Y_ABORT_UNLESS(!NSharedCache::HasCacheThreadIndex());
+            NSharedCache::TCacheThreadTestAccess::SetTestCache(*cache, 0);
             Y_DEFER {
-                NSharedCache::TlsCacheHazards = {};
+                NSharedCache::TCacheThreadTestAccess::ClearTestCache();
             };
             removed = TCacheTestAccess::AdvanceBucketResize(*cache);
         });
@@ -16450,12 +16401,10 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
 
         bool closed = false;
         TGateThread closer(gate, [&] {
-            Y_ABORT_UNLESS(!NSharedCache::TlsCacheHazards);
-            NSharedCache::TlsCacheHazards = {
-                &NSharedCache::TCacheThreadTestAccess::Hazard(*cache, 0), 1
-            };
+            Y_ABORT_UNLESS(!NSharedCache::HasCacheThreadIndex());
+            NSharedCache::TCacheThreadTestAccess::SetTestCache(*cache, 0);
             Y_DEFER {
-                NSharedCache::TlsCacheHazards = {};
+                NSharedCache::TCacheThreadTestAccess::ClearTestCache();
             };
             closed = TCacheTestAccess::AdvanceBucketResize(*cache);
         });
@@ -16483,12 +16432,10 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         gate.Slots[0].Arm(ECacheHookPoint::AfterBucketSplitRemoved);
         bool removed = false;
         TGateThread remover(gate, [&] {
-            Y_ABORT_UNLESS(!NSharedCache::TlsCacheHazards);
-            NSharedCache::TlsCacheHazards = {
-                &NSharedCache::TCacheThreadTestAccess::Hazard(*cache, 0), 1
-            };
+            Y_ABORT_UNLESS(!NSharedCache::HasCacheThreadIndex());
+            NSharedCache::TCacheThreadTestAccess::SetTestCache(*cache, 0);
             Y_DEFER {
-                NSharedCache::TlsCacheHazards = {};
+                NSharedCache::TCacheThreadTestAccess::ClearTestCache();
             };
             removed = TCacheTestAccess::AdvanceBucketResize(*cache);
         });
@@ -16559,12 +16506,10 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
 
         for (ui32 reader = 0; reader < ReaderCount; ++reader) {
             threads[reader] = std::thread([&, reader] {
-                Y_ABORT_UNLESS(!NSharedCache::TlsCacheHazards);
-                NSharedCache::TlsCacheHazards = {
-                    &NSharedCache::TCacheThreadTestAccess::Hazard(*cache, reader), 1
-                };
+                Y_ABORT_UNLESS(!NSharedCache::HasCacheThreadIndex());
+                NSharedCache::TCacheThreadTestAccess::SetTestCache(*cache, reader);
                 Y_DEFER {
-                    NSharedCache::TlsCacheHazards = {};
+                    NSharedCache::TCacheThreadTestAccess::ClearTestCache();
                 };
                 ui64 random = 0x9E3779B97F4A7C15ULL + reader;
                 ready.fetch_add(1, std::memory_order_release);
@@ -16600,12 +16545,10 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
 
         for (ui32 writer = 0; writer < WriterCount; ++writer) {
             threads[ReaderCount + writer] = std::thread([&, writer] {
-                Y_ABORT_UNLESS(!NSharedCache::TlsCacheHazards);
-                NSharedCache::TlsCacheHazards = {
-                    &NSharedCache::TCacheThreadTestAccess::Hazard(*cache, ReaderCount + writer), 1
-                };
+                Y_ABORT_UNLESS(!NSharedCache::HasCacheThreadIndex());
+                NSharedCache::TCacheThreadTestAccess::SetTestCache(*cache, ReaderCount + writer);
                 Y_DEFER {
-                    NSharedCache::TlsCacheHazards = {};
+                    NSharedCache::TCacheThreadTestAccess::ClearTestCache();
                 };
                 ui64 random = 0xD1B54A32D192ED03ULL + writer;
                 ready.fetch_add(1, std::memory_order_release);
@@ -17042,10 +16985,10 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
                 TCacheHookGuard hookGuard(cache, gate.Hooks);
                 bool promoted = true;
                 TGateThread promoter(gate, [&] {
-                    Y_ABORT_UNLESS(!TlsCacheHazards);
-                    TlsCacheHazards = { &TCacheThreadTestAccess::Hazard(cache, 0), 1 };
+                    Y_ABORT_UNLESS(!HasCacheThreadIndex());
+                    TCacheThreadTestAccess::SetTestCache(cache, 0);
                     Y_DEFER {
-                        TlsCacheHazards = {};
+                        TCacheThreadTestAccess::ClearTestCache();
                     };
                     promoted = TCacheTestAccess::MakePageSticky(cache, page);
                 });
@@ -17123,12 +17066,10 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         std::array<std::thread, 2> workers;
         for (ui32 index = 0; index < workers.size(); ++index) {
             workers[index] = std::thread([&, index] {
-                Y_ABORT_UNLESS(!NSharedCache::TlsCacheHazards);
-                NSharedCache::TlsCacheHazards = {
-                    &NSharedCache::TCacheThreadTestAccess::Hazard(*fixture.Cache, index), 1
-                };
+                Y_ABORT_UNLESS(!NSharedCache::HasCacheThreadIndex());
+                NSharedCache::TCacheThreadTestAccess::SetTestCache(*fixture.Cache, index);
                 Y_DEFER {
-                    NSharedCache::TlsCacheHazards = {};
+                    NSharedCache::TCacheThreadTestAccess::ClearTestCache();
                 };
                 while (!start.load(std::memory_order_acquire)) {
                     std::this_thread::yield();
@@ -17169,12 +17110,10 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         std::array<std::thread, 2> workers;
         for (ui32 index = 0; index < workers.size(); ++index) {
             workers[index] = std::thread([&, index] {
-                Y_ABORT_UNLESS(!NSharedCache::TlsCacheHazards);
-                NSharedCache::TlsCacheHazards = {
-                    &NSharedCache::TCacheThreadTestAccess::Hazard(*fixture.Cache, index), 1
-                };
+                Y_ABORT_UNLESS(!NSharedCache::HasCacheThreadIndex());
+                NSharedCache::TCacheThreadTestAccess::SetTestCache(*fixture.Cache, index);
                 Y_DEFER {
-                    NSharedCache::TlsCacheHazards = {};
+                    NSharedCache::TCacheThreadTestAccess::ClearTestCache();
                 };
                 while (!start.load(std::memory_order_acquire)) {
                     std::this_thread::yield();
@@ -17219,12 +17158,10 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         TCacheHookGuard guard(*fixture.Cache, gate.Hooks);
         bool ready = false;
         TGateThread completer(gate, [&] {
-            Y_ABORT_UNLESS(!NSharedCache::TlsCacheHazards);
-            NSharedCache::TlsCacheHazards = {
-                &NSharedCache::TCacheThreadTestAccess::Hazard(*fixture.Cache, 0), 1
-            };
+            Y_ABORT_UNLESS(!NSharedCache::HasCacheThreadIndex());
+            NSharedCache::TCacheThreadTestAccess::SetTestCache(*fixture.Cache, 0);
             Y_DEFER {
-                NSharedCache::TlsCacheHazards = {};
+                NSharedCache::TCacheThreadTestAccess::ClearTestCache();
             };
             ready =
                 TCacheTestAccess::MakeReadyPage(*fixture.Cache, page, MakePageData(page.Index()));
@@ -17270,12 +17207,10 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         auto cache = fixture.Cache;
         bool completed = false;
         TGateThread completer(gate, [&] {
-            Y_ABORT_UNLESS(!NSharedCache::TlsCacheHazards);
-            NSharedCache::TlsCacheHazards = {
-                &NSharedCache::TCacheThreadTestAccess::Hazard(*cache, 0), 1
-            };
+            Y_ABORT_UNLESS(!NSharedCache::HasCacheThreadIndex());
+            NSharedCache::TCacheThreadTestAccess::SetTestCache(*cache, 0);
             Y_DEFER {
-                NSharedCache::TlsCacheHazards = {};
+                NSharedCache::TCacheThreadTestAccess::ClearTestCache();
             };
             completed = TCacheTestAccess::MakeReadyPage(
                 *cache, completing, MakePageData(completing.Index()));
@@ -17345,12 +17280,10 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         auto cache = fixture.Cache;
         bool ready = false;
         TGateThread completer(gate, [&] {
-            Y_ABORT_UNLESS(!NSharedCache::TlsCacheHazards);
-            NSharedCache::TlsCacheHazards = {
-                &NSharedCache::TCacheThreadTestAccess::Hazard(*cache, 0), 1
-            };
+            Y_ABORT_UNLESS(!NSharedCache::HasCacheThreadIndex());
+            NSharedCache::TCacheThreadTestAccess::SetTestCache(*cache, 0);
             Y_DEFER {
-                NSharedCache::TlsCacheHazards = {};
+                NSharedCache::TCacheThreadTestAccess::ClearTestCache();
             };
             TCacheTestAccess::MakePendingPageSticky(*cache, pending);
             ready = TCacheTestAccess::MakeReadyPage(*cache, pending, MakePageData(pending.Index()));
@@ -17406,12 +17339,10 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         auto cache = fixture.Cache;
         bool ready = false;
         TGateThread completer(gate, [&] {
-            Y_ABORT_UNLESS(!NSharedCache::TlsCacheHazards);
-            NSharedCache::TlsCacheHazards = {
-                &NSharedCache::TCacheThreadTestAccess::Hazard(*cache, 0), 1
-            };
+            Y_ABORT_UNLESS(!NSharedCache::HasCacheThreadIndex());
+            NSharedCache::TCacheThreadTestAccess::SetTestCache(*cache, 0);
             Y_DEFER {
-                NSharedCache::TlsCacheHazards = {};
+                NSharedCache::TCacheThreadTestAccess::ClearTestCache();
             };
             TCacheTestAccess::MakePendingPageSticky(*cache, pending);
             ready = TCacheTestAccess::MakeReadyPage(*cache, pending, MakePageData(pending.Index()));
@@ -17480,12 +17411,10 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         auto cache = fixture.Cache;
         bool promoted = false;
         TGateThread promoter(gate, [&] {
-            Y_ABORT_UNLESS(!NSharedCache::TlsCacheHazards);
-            NSharedCache::TlsCacheHazards = {
-                &NSharedCache::TCacheThreadTestAccess::Hazard(*cache, 0), 1
-            };
+            Y_ABORT_UNLESS(!NSharedCache::HasCacheThreadIndex());
+            NSharedCache::TCacheThreadTestAccess::SetTestCache(*cache, 0);
             Y_DEFER {
-                NSharedCache::TlsCacheHazards = {};
+                NSharedCache::TCacheThreadTestAccess::ClearTestCache();
             };
             promoted = TCacheTestAccess::MakePageSticky(*cache, promoting);
         });
@@ -17559,12 +17488,10 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         auto cache = fixture.Cache;
         bool cut = false;
         TGateThread cutter(gate, [&] {
-            Y_ABORT_UNLESS(!NSharedCache::TlsCacheHazards);
-            NSharedCache::TlsCacheHazards = {
-                &NSharedCache::TCacheThreadTestAccess::Hazard(*cache, 0), 1
-            };
+            Y_ABORT_UNLESS(!NSharedCache::HasCacheThreadIndex());
+            NSharedCache::TCacheThreadTestAccess::SetTestCache(*cache, 0);
             Y_DEFER {
-                NSharedCache::TlsCacheHazards = {};
+                NSharedCache::TCacheThreadTestAccess::ClearTestCache();
             };
             cut = TCacheTestAccess::UnstickyCutPages(
                 *cache, existing, fixture.Capacity.HandleCount());
@@ -17653,12 +17580,10 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         auto cache = fixture.Cache;
         bool cut = false;
         TGateThread cutter(gate, [&] {
-            Y_ABORT_UNLESS(!NSharedCache::TlsCacheHazards);
-            NSharedCache::TlsCacheHazards = {
-                &NSharedCache::TCacheThreadTestAccess::Hazard(*cache, 0), 1
-            };
+            Y_ABORT_UNLESS(!NSharedCache::HasCacheThreadIndex());
+            NSharedCache::TCacheThreadTestAccess::SetTestCache(*cache, 0);
             Y_DEFER {
-                NSharedCache::TlsCacheHazards = {};
+                NSharedCache::TCacheThreadTestAccess::ClearTestCache();
             };
             cut = TCacheTestAccess::UnstickyCutPages(*cache, cutPage, cutPage.Index());
         });
@@ -17715,12 +17640,10 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
             auto cache = fixture.Cache;
             bool evicted = false;
             TGateThread evictor(gate, [&] {
-                Y_ABORT_UNLESS(!NSharedCache::TlsCacheHazards);
-                NSharedCache::TlsCacheHazards = {
-                    &NSharedCache::TCacheThreadTestAccess::Hazard(*cache, 0), 1
-                };
+                Y_ABORT_UNLESS(!NSharedCache::HasCacheThreadIndex());
+                NSharedCache::TCacheThreadTestAccess::SetTestCache(*cache, 0);
                 Y_DEFER {
-                    NSharedCache::TlsCacheHazards = {};
+                    NSharedCache::TCacheThreadTestAccess::ClearTestCache();
                 };
                 evicted = TCacheTestAccess::EvictFromHot(*cache, page);
             });
@@ -17782,12 +17705,10 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
             auto cache = fixture.Cache;
             bool evicted = false;
             TGateThread evictor(gate, [&] {
-                Y_ABORT_UNLESS(!NSharedCache::TlsCacheHazards);
-                NSharedCache::TlsCacheHazards = {
-                    &NSharedCache::TCacheThreadTestAccess::Hazard(*cache, 0), 1
-                };
+                Y_ABORT_UNLESS(!NSharedCache::HasCacheThreadIndex());
+                NSharedCache::TCacheThreadTestAccess::SetTestCache(*cache, 0);
                 Y_DEFER {
-                    NSharedCache::TlsCacheHazards = {};
+                    NSharedCache::TCacheThreadTestAccess::ClearTestCache();
                 };
                 evicted = TCacheTestAccess::EvictFromHot(*cache, page);
             });
@@ -17898,7 +17819,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         auto hold = std::move(found.Ref);
         fixture.Cache.Reset();
         hold.Drop();
-        TlsCacheHazards = {};
+        TCacheThreadTestAccess::ClearTestCache();
         applicationOwner.Reset();
     }
     Y_UNIT_TEST(UnboundDropAbandonsItemForFinalSweep) {
@@ -17908,12 +17829,11 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         auto found = FindPage(*fixture.Cache, key);
         UNIT_ASSERT(found.Status == ECacheResultStatus::Hit);
 
-        TlsCacheHazards = {};
+        TCacheThreadTestAccess::ClearTestCache();
         found.Ref.Drop();
 
-        TlsCacheHazards = { &TCacheThreadTestAccess::Hazard(
-                                *fixture.Cache, TCacheTestAccess::HazardCount(*fixture.Cache) - 1),
-            1 };
+        TCacheThreadTestAccess::SetTestCache(
+            *fixture.Cache, TCacheTestAccess::HazardCount(*fixture.Cache) - 1);
         const THandleState abandoned = TCacheTestAccess::HandleState(*fixture.Cache, page.Index());
         UNIT_ASSERT_VALUES_EQUAL(abandoned.Refs(), 1);
     }
@@ -17985,12 +17905,10 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         TPageCacheItem inserted;
         TTestCachePageRef hit;
         TGateThread writer(gate, [&] {
-            Y_ABORT_UNLESS(!NSharedCache::TlsCacheHazards);
-            NSharedCache::TlsCacheHazards = {
-                &NSharedCache::TCacheThreadTestAccess::Hazard(*cache, 0), 1
-            };
+            Y_ABORT_UNLESS(!NSharedCache::HasCacheThreadIndex());
+            NSharedCache::TCacheThreadTestAccess::SetTestCache(*cache, 0);
             Y_DEFER {
-                NSharedCache::TlsCacheHazards = {};
+                NSharedCache::TCacheThreadTestAccess::ClearTestCache();
             };
             status = FindOrInsertPage(
                 *cache, PageCollection(keys[1]), MakePageLocation(keys[1].Word(1)),
@@ -18052,12 +17970,10 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         TPageCacheItem inserted;
         TTestCachePageRef hit;
         TGateThread writer(gate, [&] {
-            Y_ABORT_UNLESS(!NSharedCache::TlsCacheHazards);
-            NSharedCache::TlsCacheHazards = {
-                &NSharedCache::TCacheThreadTestAccess::Hazard(*cache, 0), 1
-            };
+            Y_ABORT_UNLESS(!NSharedCache::HasCacheThreadIndex());
+            NSharedCache::TCacheThreadTestAccess::SetTestCache(*cache, 0);
             Y_DEFER {
-                NSharedCache::TlsCacheHazards = {};
+                NSharedCache::TCacheThreadTestAccess::ClearTestCache();
             };
             status = FindOrInsertPage(
                 *cache, PageCollection(keys[1]), MakePageLocation(keys[1].Word(1)),
@@ -18115,12 +18031,10 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         auto cache = fixture.Cache;
         std::atomic<bool> reclaimed = false;
         TGateThread owner(gate, [&] {
-            Y_ABORT_UNLESS(!NSharedCache::TlsCacheHazards);
-            NSharedCache::TlsCacheHazards = {
-                &NSharedCache::TCacheThreadTestAccess::Hazard(*cache, 0), 1
-            };
+            Y_ABORT_UNLESS(!NSharedCache::HasCacheThreadIndex());
+            NSharedCache::TCacheThreadTestAccess::SetTestCache(*cache, 0);
             Y_DEFER {
-                NSharedCache::TlsCacheHazards = {};
+                NSharedCache::TCacheThreadTestAccess::ClearTestCache();
             };
             reclaimed.store(cache->ReclaimCold(), std::memory_order_release);
         });
@@ -18131,12 +18045,10 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         TPageCacheItem inserted;
         TTestCachePageRef hit;
         TGateThread writer(gate, [&] {
-            Y_ABORT_UNLESS(!NSharedCache::TlsCacheHazards);
-            NSharedCache::TlsCacheHazards = {
-                &NSharedCache::TCacheThreadTestAccess::Hazard(*cache, 1), 1
-            };
+            Y_ABORT_UNLESS(!NSharedCache::HasCacheThreadIndex());
+            NSharedCache::TCacheThreadTestAccess::SetTestCache(*cache, 1);
             Y_DEFER {
-                NSharedCache::TlsCacheHazards = {};
+                NSharedCache::TCacheThreadTestAccess::ClearTestCache();
             };
             status = FindOrInsertPage(
                 *cache, PageCollection(keys[1]), MakePageLocation(keys[1].Word(1)),
@@ -18194,12 +18106,10 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         auto cache = fixture.Cache;
         std::atomic<bool> reclaimed = false;
         TGateThread owner(gate, [&] {
-            Y_ABORT_UNLESS(!NSharedCache::TlsCacheHazards);
-            NSharedCache::TlsCacheHazards = {
-                &NSharedCache::TCacheThreadTestAccess::Hazard(*cache, 0), 1
-            };
+            Y_ABORT_UNLESS(!NSharedCache::HasCacheThreadIndex());
+            NSharedCache::TCacheThreadTestAccess::SetTestCache(*cache, 0);
             Y_DEFER {
-                NSharedCache::TlsCacheHazards = {};
+                NSharedCache::TCacheThreadTestAccess::ClearTestCache();
             };
             reclaimed.store(cache->ReclaimCold(), std::memory_order_release);
         });
@@ -18207,12 +18117,10 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
 
         gate.Slots[1].Arm(ECacheHookPoint::AfterTombstoneHelperClaim, target.CacheItem());
         TGateThread helper(gate, [&] {
-            Y_ABORT_UNLESS(!NSharedCache::TlsCacheHazards);
-            NSharedCache::TlsCacheHazards = {
-                &NSharedCache::TCacheThreadTestAccess::Hazard(*cache, 1), 1
-            };
+            Y_ABORT_UNLESS(!NSharedCache::HasCacheThreadIndex());
+            NSharedCache::TCacheThreadTestAccess::SetTestCache(*cache, 1);
             Y_DEFER {
-                NSharedCache::TlsCacheHazards = {};
+                NSharedCache::TCacheThreadTestAccess::ClearTestCache();
             };
             auto hold = TCacheTestAccess::AcquireTombstoneHelper(*cache, target.CacheItem());
             hold.Drop();
@@ -18257,12 +18165,10 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         auto cache = fixture.Cache;
         std::atomic<bool> reclaimed = false;
         TGateThread owner(gate, [&] {
-            Y_ABORT_UNLESS(!NSharedCache::TlsCacheHazards);
-            NSharedCache::TlsCacheHazards = {
-                &NSharedCache::TCacheThreadTestAccess::Hazard(*cache, 0), 1
-            };
+            Y_ABORT_UNLESS(!NSharedCache::HasCacheThreadIndex());
+            NSharedCache::TCacheThreadTestAccess::SetTestCache(*cache, 0);
             Y_DEFER {
-                NSharedCache::TlsCacheHazards = {};
+                NSharedCache::TCacheThreadTestAccess::ClearTestCache();
             };
             reclaimed.store(cache->ReclaimCold(), std::memory_order_release);
         });
@@ -18754,7 +18660,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
             batch.Restart();
             UNIT_ASSERT(TCacheTestAccess::TryDrainBefore(cache, nextGeneration));
         }
-        UNIT_ASSERT(!SpaceHazardIsActive(TlsCacheHazards[0].State.load()));
+        UNIT_ASSERT(!SpaceHazardIsActive(CurrentThreadHazard().State.load()));
         UNIT_ASSERT(view.CacheItem() == item);
         UNIT_ASSERT_VALUES_EQUAL(view.data(), data);
         UNIT_ASSERT_VALUES_EQUAL(TCacheTestAccess::HandleState(cache, item.Index()).Refs(), refs);
@@ -18848,11 +18754,10 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         UNIT_ASSERT(space);
         auto cache = TCache::Create(std::move(space), capacity.Limit);
         UNIT_ASSERT(cache);
-        Y_ABORT_UNLESS(!NSharedCache::TlsCacheHazards);
-        NSharedCache::TlsCacheHazards = { &NSharedCache::TCacheThreadTestAccess::Hazard(*cache),
-            1 };
+        Y_ABORT_UNLESS(!NSharedCache::HasCacheThreadIndex());
+        NSharedCache::TlsCacheThreadIndex = 0;
         Y_DEFER {
-            NSharedCache::TlsCacheHazards = {};
+            NSharedCache::TlsCacheThreadIndex = NSharedCache::InvalidCacheThreadIndex;
         };
 
         const TCollectionCacheItem collection = MakeCollectionCacheItem(61, 62);
@@ -18873,10 +18778,10 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         UNIT_ASSERT_VALUES_EQUAL(shared.GetType(), NTable::NPage::EPage::DataPage);
         TCachePageRef pinned = std::move(shared);
         {
-            auto hazards = std::exchange(
-                NSharedCache::TlsCacheHazards, TArrayRef<NSharedCache::TSpaceHazard>{});
+            const ui32 index = std::exchange(
+                NSharedCache::TlsCacheThreadIndex, NSharedCache::InvalidCacheThreadIndex);
             Y_DEFER {
-                NSharedCache::TlsCacheHazards = hazards;
+                NSharedCache::TlsCacheThreadIndex = index;
             };
             UNIT_ASSERT_VALUES_EQUAL(pinned.data()[0], static_cast<char>(inserted.Index()));
             UNIT_ASSERT_VALUES_EQUAL(pinned.size(), 4096);
@@ -18911,12 +18816,10 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
                 while (!start.load(std::memory_order_acquire)) {
                     std::this_thread::yield();
                 }
-                Y_ABORT_UNLESS(!NSharedCache::TlsCacheHazards);
-                NSharedCache::TlsCacheHazards = {
-                    &NSharedCache::TCacheThreadTestAccess::Hazard(*fixture.Cache, thread), 1
-                };
+                Y_ABORT_UNLESS(!NSharedCache::HasCacheThreadIndex());
+                NSharedCache::TCacheThreadTestAccess::SetTestCache(*fixture.Cache, thread);
                 Y_DEFER {
-                    NSharedCache::TlsCacheHazards = {};
+                    NSharedCache::TCacheThreadTestAccess::ClearTestCache();
                 };
                 const auto candidate = AllocatePage(*fixture.Cache, key, 4096);
                 Y_ABORT_UNLESS(candidate);

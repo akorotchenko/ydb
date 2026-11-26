@@ -1537,6 +1537,7 @@ private:
         ui64 prechargedCount = 0;
         ui64 prechargedRowsSize = 0; // Without referenced blobs (external, outer)
 
+        auto readScope = txc.DB.GetPagesEnv()->BeginOpBatch();
         while (iter->Next(NTable::ENext::Data) == NTable::EReady::Data) {
             TDbTupleRef rowKey = iter->GetKey();
             TDbTupleRef rowValues = iter->GetValues();

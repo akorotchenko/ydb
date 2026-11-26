@@ -12,6 +12,7 @@
 #include <ydb/core/tablet_flat/flat_database.h>
 #include <ydb/core/tablet_flat/flat_dbase_scheme.h>
 #include <ydb/core/tablet_flat/protos/flat_executor.pb.h>
+#include <ydb/core/tablet_flat/flat_iterator.h>
 #include <ydb/core/tablet_flat/flat_part_scheme.h>
 #include <ydb/core/tablet_flat/flat_part_writer.h>
 #include <ydb/core/tablet_flat/flat_row_state.h>
@@ -173,6 +174,9 @@ struct TRestored {
     TTabletLogHistory History;
     TDumpStats Dump;
     bool Ok = false;
+    ui64 InitialCacheHandles = 0;
+    ui64 FinalCacheHandles = 0;
+    ui64 FinalCacheBytes = 0;
 
     TVector<TString> Lines(ui32 table, const TString& name) const {
         const TString file = ToString(table) + "_" + name + (Options.Csv ? ".csv" : ".tsv");
@@ -180,8 +184,12 @@ struct TRestored {
     }
 };
 
-void Restore(const TString& dir, TRestored& out, TMaybe<ui32> expectedDataGroup,
-        TMaybe<TErasureType> erasure = {}) {
+void Restore(
+    const TString& dir,
+    TRestored& out,
+    TMaybe<ui32> expectedDataGroup = {},
+    TMaybe<TErasureType> erasure = {},
+    ui64 cacheBytes = 128_MB) {
     TBlobStore store(erasure, out.Issues);
     UNIT_ASSERT(store.AddDirectory(dir));
     store.FlushIssues();
@@ -191,7 +199,8 @@ void Restore(const TString& dir, TRestored& out, TMaybe<ui32> expectedDataGroup,
         return;
     }
 
-    TTabletBoot boot(store, Tablet, out.Issues);
+    TTabletBoot boot(store, Tablet, out.Issues, cacheBytes);
+    out.InitialCacheHandles = NSharedCache::TCache::Get().PhysicalHandleCount();
     if (!boot.Run(out.History)) {
         return;
     }
@@ -207,6 +216,10 @@ void Restore(const TString& dir, TRestored& out, TMaybe<ui32> expectedDataGroup,
 
     out.Options.Output = out.Output.Name();
     out.Ok = DumpTablet(boot.Database(), boot.Pages(), out.Options, out.Issues, out.Dump);
+    out.FinalCacheHandles = NSharedCache::TCache::Get().PhysicalHandleCount();
+    out.FinalCacheBytes = NSharedCache::TCache::Get().CurrentLimit();
+    UNIT_ASSERT_VALUES_EQUAL(NSharedCache::TCache::Get().SoftLimit(), 0u);
+    UNIT_ASSERT_VALUES_EQUAL(NSharedCache::TCache::Get().PayloadUsage(), 0u);
 }
 
 // A database to take scheme deltas and redo bodies from, standing in for the tablet that wrote the log.
@@ -221,24 +234,29 @@ struct TSourceDb {
         }
 
         const TSharedData* TryGetPage(const NTable::TPart*, const TPageLocation&, TGroupId) override {
-            return nullptr;
+            return {};
         }
 
         const TSharedData* TryGetIndexPage(const NTable::TPart*, const TPageLocation&, TGroupId) override {
-            return nullptr;
+            return {};
         }
     };
 
     TNoPages Env;
     NTable::TDatabase Db;
 
-    TString MakeScheme(ui32 gen, ui32 step) {
+    TString MakeScheme(ui32 gen, ui32 step, ui32 valueColumns = 1) {
         Db.Begin(NTable::TTxStamp(gen, step), Env);
         Db.Alter()
             .AddTable("data", TableId)
             .AddColumn(TableId, "key", 1, NScheme::NTypeIds::Uint64, false, false)
             .AddColumn(TableId, "value", 2, NScheme::NTypeIds::String, false, false)
             .AddColumnToKey(TableId, 1);
+        for (ui32 index = 1; index < valueColumns; ++index) {
+            Db.Alter().AddColumn(
+                TableId, TStringBuilder() << "value" << index, index + 2, NScheme::NTypeIds::String,
+                false, false);
+        }
         auto prod = Db.Commit(NTable::TTxStamp(gen, step), true);
         return prod.Change->Scheme;
     }
@@ -414,6 +432,16 @@ Y_UNIT_TEST_SUITE(TPDiskToolBlobStore) {
         UNIT_ASSERT(store.Get(largeGlobId, out));
         UNIT_ASSERT_VALUES_EQUAL(out, body);
 
+        NActors::TSharedData sharedOut;
+        UNIT_ASSERT(store.Get(largeGlobId, sharedOut));
+        UNIT_ASSERT_VALUES_EQUAL(TStringBuf(sharedOut.data(), sharedOut.size()), body);
+
+        const NPageCollection::TLargeGlobId singleGlobId(0, lead);
+        NActors::TSharedData singleOut;
+        UNIT_ASSERT(store.Get(singleGlobId, singleOut));
+        UNIT_ASSERT_VALUES_EQUAL(
+            TStringBuf(singleOut.data(), singleOut.size()), body.substr(0, 100));
+
         // The last blob of the run is missing, so the body cannot be handed out at all.
         TExport partial;
         partial.PutPart(lead, 1, body.substr(0, 100));
@@ -423,6 +451,21 @@ Y_UNIT_TEST_SUITE(TPDiskToolBlobStore) {
         TBlobStore incomplete({}, issues);
         UNIT_ASSERT(incomplete.AddDirectory(partial.Path()));
         UNIT_ASSERT(!incomplete.Get(largeGlobId, out));
+        UNIT_ASSERT_VALUES_EQUAL(out, body);
+        const char* sharedBuffer = sharedOut.data();
+        UNIT_ASSERT(!incomplete.Get(largeGlobId, sharedOut));
+        UNIT_ASSERT(sharedOut.data() == sharedBuffer);
+        UNIT_ASSERT_VALUES_EQUAL(TStringBuf(sharedOut.data(), sharedOut.size()), body);
+
+        auto malformed = largeGlobId;
+        malformed.Bytes = lead.BlobSize() - 1;
+        for (const auto& id : { NPageCollection::TLargeGlobId{}, malformed }) {
+            UNIT_ASSERT(!store.Get(id, out));
+            UNIT_ASSERT_VALUES_EQUAL(out, body);
+            UNIT_ASSERT(!store.Get(id, sharedOut));
+            UNIT_ASSERT(sharedOut.data() == sharedBuffer);
+            UNIT_ASSERT_VALUES_EQUAL(TStringBuf(sharedOut.data(), sharedOut.size()), body);
+        }
     }
 }
 
@@ -672,7 +715,8 @@ Y_UNIT_TEST_SUITE(TPDiskToolRestoreTablet) {
     };
 
     TWrittenPart WritePart(TIntrusiveConstPtr<NTable::TRowScheme> rowScheme,
-            const TVector<std::pair<ui64, TString>>& rows, bool separateDataGroup)
+        const TVector<std::pair<ui64, TString>>& rows, bool separateDataGroup,
+        bool external = false, bool versions = false)
     {
         NTabletFlatExecutor::NWriter::TConf conf;
         conf.Groups[0].Channel = 1;
@@ -692,17 +736,34 @@ Y_UNIT_TEST_SUITE(TPDiskToolRestoreTablet) {
         NTabletFlatExecutor::NWriter::TBundle bundle(base, conf);
 
         NTable::NPage::TConf pageConf{true, 4096};
+        if (external) {
+            pageConf.LargeEdge = 1;
+        }
         const auto tags = rowScheme->Tags();
         NTable::TPartWriter writer(new NTable::TPartScheme(rowScheme->Cols), tags, bundle, pageConf,
             NTable::TEpoch::Zero());
 
-        for (const auto& [key, value] : rows) {
+        for (size_t index = 0; index < rows.size();) {
+            const ui64 key = rows[index].first;
             const TCell keyCell(reinterpret_cast<const char*>(&key), sizeof(key));
-            NTable::TRowState row(tags.size());
-            row.Touch(NTable::ERowOp::Upsert);
-            row.Set(1, NTable::ECellOp::Set, TCell(value.data(), value.size()));
             writer.BeginKey({&keyCell, 1});
-            writer.AddKeyVersion(row, TRowVersion::Min());
+            do {
+                const auto& value = rows[index].second;
+                NTable::TRowState row(tags.size());
+                row.Touch(NTable::ERowOp::Upsert);
+                TVector<TString> values;
+                values.reserve(tags.size() - 1);
+                for (size_t column = 1; column < tags.size(); ++column) {
+                    values.push_back(
+                        column == 1 ? value : TStringBuilder() << value << ":" << column);
+                    row.Set(
+                        column, NTable::ECellOp::Set,
+                        TCell(values.back().data(), values.back().size()));
+                }
+                writer.AddKeyVersion(
+                    row, versions ? TRowVersion(1, rows.size() - index) : TRowVersion::Min());
+                ++index;
+            } while (versions && index < rows.size() && rows[index].first == key);
             writer.EndKey();
         }
         const auto written = writer.Finish();
@@ -797,6 +858,18 @@ Y_UNIT_TEST_SUITE(TPDiskToolRestoreTablet) {
             }
         }
         PutPartSnapshot(dir, scheme, part);
+
+        // Warm the shared core from a complete input with exactly the same blob identities.
+        // The incomplete inspection below must still read its own source and reject the part.
+        TExport complete;
+        for (const auto& glob : part.Blobs) {
+            complete.PutGlob(glob.GId, glob.Data);
+        }
+        PutPartSnapshot(complete, scheme, part);
+        TRestored warm;
+        Restore(complete.Path(), warm);
+        UNIT_ASSERT_C(warm.Ok, Complaints(warm.Issues));
+        UNIT_ASSERT_VALUES_EQUAL(warm.Dump.Rows, rows.size());
 
         TRestored restored;
         Restore(dir.Path(), restored, Nothing());

@@ -124,7 +124,10 @@ namespace NBoot {
                 Back->Redo = new NRedo::TQueue(std::move(Back->Edges));
             }
 
-            for (auto &se: std::exchange(Back->Switches, { })) {
+            auto switches = std::exchange(Back->Switches, {});
+            auto workingSet = Logic->PageCache.MakeMetadataWorkingSet();
+
+            for (auto& se : switches) {
                 auto &wrap = Back->DatabaseImpl->Get(se.Table, false);
 
                 if (!wrap) {
@@ -158,7 +161,7 @@ namespace NBoot {
                             if (const ui32 tier = tierManaged ? schema.CompactionPolicy->GetTierForLevel(bundle.Level) : 0) {
                                 Logic->Result().PartTiers.emplace(bundle.PageCollections.front().Label(), tier);
                             }
-                            Pending += Spawn<TBundleLoadStep>(se.Table, bundle);
+                            Pending += Spawn<TBundleLoadStep>(se.Table, bundle, workingSet);
                         }
                     }
                 };

@@ -53,7 +53,11 @@ struct TCacheCounters final : public TAtomicRefCount<TCacheCounters>, public TPa
     explicit TCacheCounters(const TIntrusivePtr<::NMonitoring::TDynamicCounters>& counters);
 };
 
-struct TSharedPageCacheCounters final : public TAtomicRefCount<TSharedPageCacheCounters>, public TPageCacheCounters {
+namespace NLegacy {
+
+struct TSharedPageCacheCounters final : public TAtomicRefCount<TSharedPageCacheCounters>,
+                                        public TPageCacheCounters
+{
     using TReplacementPolicy = NKikimrSharedCache::TReplacementPolicy;
 
     const TCounterPtr S3FIFOEvictOps;
@@ -77,7 +81,10 @@ struct TSharedPageCacheCounters final : public TAtomicRefCount<TSharedPageCacheC
     const TCounterPtr SucceedRequests;
     const TCounterPtr FailedRequests;
 
-    explicit TSharedPageCacheCounters(const TIntrusivePtr<::NMonitoring::TDynamicCounters>& counters);
+    explicit TSharedPageCacheCounters(
+            const TIntrusivePtr<::NMonitoring::TDynamicCounters>& counters);
 };
+
+} // namespace NLegacy
 
 } // namespace NKikimr::NSharedCache

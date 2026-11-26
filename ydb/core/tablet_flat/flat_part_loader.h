@@ -2,15 +2,18 @@
 #include "defs.h"
 #include "flat_part_store.h"
 #include "flat_part_walker.h"
-#include "flat_sausagecache.h"
-#include "shared_cache_events.h"
+#include "flat_sausagecache_lf.h"
+#include "shared_cache_events_lf.h"
+#include "shared_cache_collection_load.h"
+#include "cache/cache.h"
+#include "flat_transaction_pages.h"
 #include "util_fmt_abort.h"
 #include <ydb/core/tablet_flat/protos/flat_table_part.pb.h>
 #include <ydb/core/util/pb.h>
 #include <util/generic/hash.h>
 #include <util/generic/hash_set.h>
 #include <util/stream/mem.h>
-#include <ydb/library/actors/core/actorid.h>
+#include <optional>
 
 namespace NKikimr {
 namespace NTable {
@@ -89,6 +92,7 @@ namespace NTable {
         TIntrusiveConstPtr<NPageCollection::IPageCollection> PageCollection;
         TVector<TPageLocation> Pages;
         TVector<TIntrusiveConstPtr<NPageCollection::IPageCollection>> MetadataCollections;
+        TVector<bool> Sticky;
 
         explicit operator bool() const {
             return !MetadataCollections.empty() || !Pages.empty();
@@ -97,15 +101,17 @@ namespace NTable {
 
     struct IPartLoaderEnv : public IPages {
         // Returns true only when this call starts the metadata phase
-        // The root callback publishes the frozen selection for all available slots
-        // Invoke it after each arriving collection once slot 0 is available; do not retain it
+        // The callback prepares the root and publishes the frozen selection for available slots
+        // After root preparation, it publishes only the newly attached slot
+        // The callback is borrowed for the call
         virtual bool BeginMetadata(TArrayRef<TPageCollectionComponents> components, const TMetadataLoadContext& context,
-            TFunctionRef<bool()> prepareRoot) = 0;
+            TFunctionRef<bool(ui32 attachedSlot)> prepareRoot) = 0;
         virtual EMetadataLoadResult SaveMetadata(
             TArrayRef<TPageCollectionComponents> components, ui32 slot, TSharedData data) = 0;
         virtual EMetadataLoadResult AcceptMetadata(ui32 slot,
             const NTabletFlatExecutor::TPageCacheMetadataResult& result, NActors::IEventBase& event,
-            const TMetadataLoadContext& context, TFunctionRef<bool()> prepareRoot) = 0;
+            const TMetadataLoadContext& context,
+            TFunctionRef<bool(ui32 attachedSlot)> prepareRoot) = 0;
         virtual bool MetadataReady() const noexcept = 0;
         virtual void CancelMetadata() noexcept = 0;
 
@@ -124,12 +130,24 @@ namespace NTable {
         virtual const TIntrusiveConstPtr<NPageCollection::IPageCollection>& GetCollection(ui32 slot) const = 0;
         virtual void PrepareCollection(ui32 slot, TPageCollectionComponents& components, bool outer) = 0;
         virtual void Initialize(TPartSlots slots) = 0;
+
+        virtual TIntrusiveConstPtr<NPage::TExtBlobs> GetBlobs(
+            const TSharedData& data,
+            const TLogoBlobID& label) {
+            return MakeIntrusiveConst<NPage::TExtBlobs>(data, label);
+        }
         virtual TPartStore* CreatePart(TPart::TParams params, TPart::TStat stat) = 0;
         virtual void ProvidePart(const TPart* part) = 0;
         virtual const TSharedData* TryGetSlotPage(ui32 slot, const TPageLocation& location) = 0;
         virtual TIntrusiveConstPtr<NPage::TExtBlobs> TryGetBlobs(
             ui32 slot,
-            const TPageLocation& location) = 0;
+            const TPageLocation& location) {
+            if (const auto* data = TryGetSlotPage(slot, location)) {
+                return GetBlobs(
+                    *data, NPage::TExtBlobs::CollectionLabel(GetCollection(slot)->Label()));
+            }
+            return nullptr;
+        }
         virtual void EnsureNoNeedPages() const = 0;
         virtual TLoaderFetch GetFetch() = 0;
         virtual void Save(NActors::IEventBase& event) = 0;
@@ -220,12 +238,9 @@ namespace NTable {
             Result,
         };
 
-        using TPageCollection = NTabletFlatExecutor::TPrivatePageCache::TPageCollection;
-
         using TFetch = TLoaderFetch;
         using IEnv = IPartLoaderEnv;
 
-        // Legacy cache environment retained as the default implementation
         struct TLoaderEnv : public TPartLoaderPages {
             enum class EMetadataState : ui8 {
                 Idle,
@@ -233,50 +248,46 @@ namespace NTable {
                 Cancelled,
             };
 
-            bool BeginMetadata(TArrayRef<TPageCollectionComponents> components, const TMetadataLoadContext& context,
-                TFunctionRef<bool()> prepareRoot) override;
-            EMetadataLoadResult SaveMetadata(
-                TArrayRef<TPageCollectionComponents> components, ui32 slot, TSharedData data) override;
+            ~TLoaderEnv() override;
 
-            EMetadataLoadResult AcceptMetadata(ui32, const NTabletFlatExecutor::TPageCacheMetadataResult&,
-                NActors::IEventBase&, const TMetadataLoadContext&, TFunctionRef<bool()>) override {
+            bool BeginMetadata(TArrayRef<TPageCollectionComponents> components, const TMetadataLoadContext& context,
+                TFunctionRef<bool(ui32 attachedSlot)> prepareRoot) override;
+            EMetadataLoadResult AcceptMetadata(
+                ui32 slot,
+                const NTabletFlatExecutor::TPageCacheMetadataResult& result,
+                NActors::IEventBase& event,
+                const TMetadataLoadContext& context,
+                TFunctionRef<bool(ui32 attachedSlot)> prepareRoot) override;
+
+            EMetadataLoadResult
+            SaveMetadata(TArrayRef<TPageCollectionComponents>, ui32, TSharedData) override {
+                // LF metadata replies carry collection owners through AcceptMetadata
                 return EMetadataLoadResult::Ignored;
             }
 
             bool MetadataReady() const noexcept override {
-                return MetadataState == EMetadataState::Loading && MetadataRemaining == 0;
+                return MetadataState == EMetadataState::Loading
+                    && MetadataRemaining == 0
+                    && LastCollectionKind != NSharedCache::ECollectionLoadKind::Unknown;
             }
 
-            void CancelMetadata() noexcept override {
-                MetadataState = EMetadataState::Cancelled;
-                GlobsPageRef.Drop();
+            void CancelMetadata() noexcept override;
+
+            explicit TLoaderEnv(TVector<TCacheCollectionRef> pageCollections)
+                : PageCollections(std::move(pageCollections)) {}
+
+            TLoaderEnv(TVector<TCacheCollectionRef> pageCollections, TPartSlots slots)
+                : TPartLoaderPages(slots)
+                , PageCollections(std::move(pageCollections))
+                , SavedPages(Slots.SlotsCount()) {
+                Y_ENSURE(PageCollections.size() >= Slots.SlotsCount());
             }
 
-            const NTabletFlatExecutor::IPageCacheProtocol& Protocol() const noexcept override {
-                return NTabletFlatExecutor::GetPrivatePageCacheProtocol();
-            }
-
-            TFetch ShareMetadata(
-                TConstArrayRef<TPageCollectionComponents> components,
-                bool hasOuter) override;
-            bool SaveSharedMetadata(TArrayRef<TPageCollectionComponents> components, NActors::IEventBase& event) override;
-
+            const NTabletFlatExecutor::IPageCacheProtocol& Protocol() const noexcept override;
             THolder<NActors::IEventBase> MakeRequest(
-                NTabletFlatExecutor::NBlockIO::EPriority priority, TFetch fetch, ui64 cookie) const override {
-                if (!fetch.MetadataCollections.empty()) {
-                    return Protocol().MakeSharedMetadataRequest(
-                        priority, std::move(fetch.MetadataCollections), cookie);
-                }
-                return Protocol().MakePageRequest(
-                    priority, std::move(fetch.PageCollection), std::move(fetch.Pages), cookie);
-            }
-
-            explicit TLoaderEnv(
-                TVector<TIntrusivePtr<TPageCollection>> pageCollections,
-                bool shareMetadata = false)
-                : PageCollections(std::move(pageCollections))
-                , ShareMetadataEnabled(shareMetadata)
-            {}
+                NTabletFlatExecutor::NBlockIO::EPriority priority,
+                TFetch fetch,
+                ui64 cookie) const override;
 
             ui32 GetCollectionCount() const noexcept override {
                 return Collections().size();
@@ -291,34 +302,36 @@ namespace NTable {
             }
 
             const TIntrusiveConstPtr<NPageCollection::IPageCollection>& GetCollection(ui32 slot) const override {
-                return Collections()[slot]->PageCollection;
+                return Collections()[slot]->PageCollection();
             }
 
+            void SetCollection(ui32 slot, TCacheCollectionRef collection);
             void PrepareCollection(ui32 slot, TPageCollectionComponents& components, bool outer) override;
             void Initialize(TPartSlots slots) override;
+            TIntrusiveConstPtr<NPage::TExtBlobs> GetBlobs(
+                const TSharedData& data,
+                const TLogoBlobID& label) override;
             TPartStore* CreatePart(TPart::TParams params, TPart::TStat stat) override;
             void Save(NActors::IEventBase& event) override;
+            void SetPseudo(TCacheCollectionRef pseudo);
 
-            TLoaderEnv(TVector<TIntrusivePtr<TPageCollection>> pageCollections, TPartSlots slots)
-                : TPartLoaderPages(slots)
-                , PageCollections(std::move(pageCollections))
-                , SavedPages(Slots.SlotsCount())
-            {
-                Y_ENSURE(PageCollections.size() >= Slots.SlotsCount());
-            }
-
-            void ProvidePart(const TPart* part) override
-            {
-                Y_ENSURE(!Part);
+            void ProvidePart(const TPart* part) override {
+                Y_ENSURE(!Part || Part == part);
                 Part = part;
             }
 
-            const TSharedData* TryGetPage(const TPart* part, const TPageLocation& location, TGroupId groupId) override
+            const TSharedData* TryGetPage(
+                const TPart* part,
+                const TPageLocation& location,
+                TGroupId groupId) override
             {
                 return TryGetSlotPage(DataSlot(part, groupId), location);
             }
 
-            const TSharedData* TryGetIndexPage(const TPart* part, const TPageLocation& location, TGroupId groupId) override
+            const TSharedData* TryGetIndexPage(
+                const TPart* part,
+                const TPageLocation& location,
+                TGroupId groupId) override
             {
                 return TryGetSlotPage(IndexSlot(part, groupId), location);
             }
@@ -326,95 +339,115 @@ namespace NTable {
             /**
              * Loads a page of the page collection, the outer page collection is not supported
              */
-            const TSharedData* TryGetSlotPage(ui32 slot, const TPageLocation& location) override
-            {
+            const TSharedData* TryGetSlotPage(ui32 slot, const TPageLocation& location) override {
                 Y_ENSURE(slot < Slots.SlotsCount(), "Unsupported page collection " << slot);
+                if (location.Type == EPage::Globs) {
+                    return TryGetGlobs(slot, location);
+                }
 
-                auto& savedPages = SavedPages[slot];
-                auto savedPage = savedPages.find(location.Offset);
+                auto readScope = BeginOpBatch();
+                return OpBatch_->ProcessPage([&](auto& cacheOp) {
+                    auto& savedPages = SavedPages[slot];
+                    auto savedPage = savedPages.find(location.Offset);
 
-                if (savedPage == savedPages.end()) {
-                    if (auto cachedPage = Collections()[slot]->FindPage(location.Offset); cachedPage) {
-                        if (auto sharedPageRef = cachedPage->SharedBody; sharedPageRef && sharedPageRef.Use()) {
-                            if (location.Type == EPage::Globs) {
-                                SaveGlobsPage(slot, location.Offset, std::move(sharedPageRef));
-                            } else {
-                                // Save page in case it's evicted on the next iteration
-                                AddSavedPage(slot, location.Offset, std::move(sharedPageRef));
-                            }
+                    if (savedPage == savedPages.end() || !savedPage->second) {
+                        if (auto page = Collections()[slot]->TryGetPage(
+                                cacheOp, location, ShouldKeepSticky(location.Type))) {
+                            // Retain the page while decoding, even if its cache entry is withdrawn.
+                            AddSavedPage(slot, location.Offset, std::move(page));
                             savedPage = savedPages.find(location.Offset);
                         }
                     }
-                }
 
-                if (savedPage != savedPages.end()) {
-                    return &savedPage->second;
-                } else {
-                    RecordMissingPage(slot, location);
-                    return nullptr;
-                }
+                    const TSharedData* result = nullptr;
+                    if (savedPage != savedPages.end() && savedPage->second) {
+                        result = &savedPage->second.GetData();
+                    } else {
+                        RecordMissingPage(slot, location);
+                    }
+                    return result;
+                });
             }
 
-            TIntrusiveConstPtr<NPage::TExtBlobs> TryGetBlobs(
-                ui32 slot,
-                const TPageLocation& location) override;
-            TFetch GetFetch() override;
+            TFetch GetFetch() override {
+                return BuildFetch([](TLoaderFetch& fetch) {
+                    for (const auto& page : fetch.Pages) {
+                        if (page.Type == EPage::Globs) {
+                            const auto globs = page;
+                            fetch.Pages.assign(1, globs);
+                            return;
+                        }
+                    }
+                    fetch.Sticky.reserve(fetch.Pages.size());
+                    for (const auto& page : fetch.Pages) {
+                        fetch.Sticky.push_back(ShouldKeepSticky(page.Type));
+                    }
+                });
+            }
+
+            void Save(NPageCollection::TPageData&& page);
 
             void Save(NSharedCache::TEvResult::TLoaded&& loaded)
             {
                 auto& needPages = NeedPages.at(FetchSlot);
                 auto it = needPages.find(TPageLocation(loaded.Offset));
                 Y_ENSURE(it != needPages.end(), "Got unknown page at " << loaded.Offset << " of page collection " << FetchSlot);
-                EPage pageType = it->Type;
-                needPages.erase(it);
-
-                if (pageType == EPage::Globs) {
-                    SaveGlobsPage(FetchSlot, loaded.Offset, std::move(loaded.Page));
+                if (it->Type == EPage::Globs) {
+                    Save(NPageCollection::TPageData{ *it, loaded.Page.GetData() });
                     return;
                 }
-                bool sticky = ShouldKeepSticky(pageType);
-                AddSavedPage(FetchSlot, loaded.Offset, loaded.Page);
-                if (sticky) {
-                    Collections()[FetchSlot]->AddStickyPage(loaded.Offset, loaded.Size, std::move(loaded.Page));
-                } else {
-                    Collections()[FetchSlot]->AddPage(loaded.Offset, loaded.Size, std::move(loaded.Page));
-                }
+                needPages.erase(it);
+
+                AddSavedPage(FetchSlot, loaded.Offset, std::move(loaded.Page));
             }
 
         private:
-            const TVector<TIntrusivePtr<TPageCollection>>& Collections() const noexcept {
-                return PageCollections.empty() ? RetainedCollections : PageCollections;
-            }
+            const TSharedData* TryGetGlobs(ui32 slot, const TPageLocation& location);
 
-            void AddSavedPage(ui32 slot, TPageOffset offset, NSharedCache::TSharedPageRef page)
-            {
-                SavedPages[slot][offset] = NSharedCache::TPinnedPageRef(page).GetData();
-                SavedPagesRefs.emplace_back(std::move(page));
-            }
-
-            void SaveGlobsPage(ui32 slot, TPageOffset offset, NSharedCache::TSharedPageRef page) {
-                SavedPages[slot][offset] = NSharedCache::TPinnedPageRef(page).GetData();
-                GlobsPageRef = std::move(page);
-            }
-
-            EMetadataState MetadataState = EMetadataState::Idle;
-            size_t MetadataRemaining = 0;
-            TVector<TIntrusivePtr<TPageCollection>> PageCollections;
-            TVector<TIntrusivePtr<TPageCollection>> RetainedCollections;
-            TVector<THashMap<TPageOffset, TSharedData>> SavedPages;
-            TVector<NSharedCache::TSharedPageRef> SavedPagesRefs;
-            const bool ShareMetadataEnabled = false;
-            size_t MetadataSlot = 0;
-
-            struct TMetadataLookup {
-                size_t Slot;
-                TIntrusiveConstPtr<NPageCollection::IPageCollection> Candidate;
+            struct TMetadataSlot {
+                NPageCollection::TPageCollectionId Id;
+                bool RawPresent = false;
+                TIntrusivePtr<NSharedCache::TCacheMetadataRequest> Request;
             };
 
-            TVector<TMetadataLookup> MetadataLookups;
-            TIntrusiveConstPtr<NPage::TExtBlobs> Blobs;
-            TIntrusiveConstPtr<NPage::TExtBlobs> BlobsRequest;
-            NSharedCache::TSharedPageRef GlobsPageRef;
+            bool TryReuseRawMetadata(ui32 slot, NSharedCache::ECollectionLoadKind kind);
+            void ValidateMetadataCollection(ui32 slot, NSharedCache::ECollectionLoadKind kind)
+                const;
+            void PrepareMetadataRoot(
+                ui32 attachedSlot,
+                const TMetadataLoadContext& context,
+                TFunctionRef<bool(ui32 attachedSlot)> prepareRoot);
+
+            const TVector<TCacheCollectionRef>& Collections() const noexcept;
+
+            bool DoBeginOpBatch() noexcept override {
+                if (OpBatch_) {
+                    return false;
+                }
+                OpBatch_.emplace(TCache::Get().BeginOpBatch());
+                return true;
+            }
+
+            void DoEndOpBatch() noexcept override {
+                OpBatch_.reset();
+            }
+
+            void AddSavedPage(ui32 slot, TPageOffset offset, TCachePageRef&& page) {
+                SavedPages[slot][offset] = std::move(page);
+            }
+
+            TVector<TCacheCollectionRef> PageCollections;
+            TCacheCollectionRef Pseudo;
+            EMetadataState MetadataState = EMetadataState::Idle;
+            ui32 MetadataRemaining = 0;
+            NSharedCache::ECollectionLoadKind LastCollectionKind =
+                NSharedCache::ECollectionLoadKind::Unknown;
+            TVector<TMetadataSlot> MetadataSlots;
+            TIntrusivePtr<NTabletFlatExecutor::IPageMetadataWorkingSet> MetadataWorkingSet;
+            NActors::TActorSystem* MetadataSystem = nullptr;
+            NActors::TActorId MetadataReplyTo;
+            std::optional<TCache::TOpBatch> OpBatch_;
+            TVector<THashMap<TPageOffset, TCachePageRef>> SavedPages;
         };
 
         struct TRunOptions {
@@ -431,7 +464,9 @@ namespace NTable {
             bool PreferBTreeIndex = false;
         };
 
-        TLoader(TPartComponents components, TVector<TIntrusivePtr<TPageCollection>> prebuiltPageCollections = {});
+        TLoader(
+            TPartComponents components,
+            TVector<TCacheCollectionRef> prebuiltPageCollections = {});
         TLoader(THolder<IEnv> environment, TPartComponents components);
         ~TLoader();
 
@@ -448,17 +483,14 @@ namespace NTable {
             LoaderEnv->CancelMetadata();
         }
 
+        void SetPageCollection(ui32 slot, TCacheCollectionRef collection);
         // Prepare the layout from slot 0 before other collection metadata arrives
         void PrepareRoot(bool preferBTreeIndex = false);
 
         bool HasOuterCollection() const {
-            Y_DEBUG_ABORT_UNLESS(Stage != EStage::Root);
+            Y_ENSURE(
+                RootPrepared, "Root metadata must be prepared before resolving collection roles");
             return SmallId != Max<TPageId>();
-        }
-
-        THolder<NActors::IEventBase> MakeRequest(
-            NTabletFlatExecutor::NBlockIO::EPriority priority, TFetch fetch, ui64 cookie = 0) const {
-            return LoaderEnv->MakeRequest(priority, std::move(fetch), cookie);
         }
 
         TFetch Run(TRunOptions options)
@@ -475,6 +507,7 @@ namespace NTable {
                             return metadata;
                         }
                         PrepareRoot(options.PreferBTreeIndex);
+                        Stage = EStage::Meta;
                         continue;
                     }
                     case EStage::Meta:
@@ -482,7 +515,7 @@ namespace NTable {
                                 Components.PageCollectionComponents, HasOuterCollection())) {
                             return metadata;
                         }
-                        StageParseMeta();
+                        StageParseMeta(options.PreferBTreeIndex);
                         break;
                     case EStage::PartView:
                         fetch = StageCreatePartView(options.PreloadIndex);
@@ -512,7 +545,15 @@ namespace NTable {
             return { };
         }
 
+        void Save(TVector<NSharedCache::TEvResult::TLoaded>&& pages);
         void Save(NActors::IEventBase& event);
+
+        THolder<NActors::IEventBase> MakeRequest(
+            NTabletFlatExecutor::NBlockIO::EPriority priority,
+            TFetch fetch,
+            ui64 cookie = 0) const {
+            return LoaderEnv->MakeRequest(priority, std::move(fetch), cookie);
+        }
 
         constexpr static bool NeedIn(EPage page) noexcept
         {
@@ -533,7 +574,7 @@ namespace NTable {
             Y_ENSURE(Stage == EStage::Result);
             Y_ENSURE(PartView, "Result may only be grabbed once");
             Y_ENSURE(PartView.Slices, "Missing slices in Result stage");
-            
+
             return std::move(PartView);
         }
 
@@ -569,7 +610,7 @@ namespace NTable {
 
         bool HasBasics() const noexcept
         {
-            return SchemeId != Max<TPageId>() && 
+            return SchemeId != Max<TPageId>() &&
                 (FlatGroupIndexes || BTreeGroupIndexes);
         }
 
@@ -581,8 +622,8 @@ namespace NTable {
             Y_ENSURE(Root.HasEpoch(), "TPart meta has no epoch info");
         }
 
-        bool PrepareMetadataRoot();
-        void StageParseMeta();
+        bool PrepareMetadataRoot(ui32 attachedSlot);
+        void StageParseMeta(bool preferBTreeIndex);
         TFetch StageCreatePartView(bool preloadIndex);
         TFetch StageSliceBounds();
         void StageDeltas();
@@ -595,6 +636,7 @@ namespace NTable {
         const TVector<TString> Deltas;
         const TEpoch Epoch;
         EStage Stage = EStage::Root;
+        bool RootPrepared = false;
         bool Rooted = false; /* Has full topology metablob */
         TPageId SchemeId = Max<TPageId>();
         TPageId GlobsId = Max<TPageId>();

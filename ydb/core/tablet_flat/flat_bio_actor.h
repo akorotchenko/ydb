@@ -13,7 +13,6 @@ namespace NBlockIO {
         using TEventHandlePtr = TAutoPtr<::NActors::IEventHandle>;
         using ELnLev = NUtil::ELnLev;
         using EStatus = NKikimrProto::EReplyStatus;
-        using TPagesToBlobsConverter = NPageCollection::TPagesToBlobsConverter<NPageCollection::IPageCollection>;
 
         struct TLoaded; /* hack for fwd decl of BS interface units */
 
@@ -38,6 +37,7 @@ namespace NBlockIO {
         TActorId Sender;
         EPriority Priority;
         TIntrusiveConstPtr<NPageCollection::IPageCollection> PageCollection;
+        TVector<NSharedCache::TPageFetch> PendingPages;
         TVector<TPageLocation> Pages;
         NWilson::TTraceId TraceId;
         ui64 RequestCookie;
@@ -53,7 +53,23 @@ namespace NBlockIO {
             { }
         };
 
+        struct TPageLocations {
+            const TBlockIO& Bio;
+
+            size_t size() const noexcept {
+                return Bio.BlockStates.size();
+            }
+
+            TPageLocation operator[](size_t index) const noexcept {
+                return Bio.PendingPages ? Bio.PendingPages[index].Location() : Bio.Pages[index];
+            }
+        };
+
+        using TPagesToBlobsConverter = NPageCollection::
+            TPagesToBlobsConverter<NPageCollection::IPageCollection, TPageLocations>;
+
         TVector<TLoadState> BlockStates;
+        NSharedCache::TCachePendingBuffers PendingBuffers;
         TAutoPtr<TPagesToBlobsConverter> PagesToBlobsConverter;
         ui64 Pending = 0;
         ui64 TotalOps = 0;

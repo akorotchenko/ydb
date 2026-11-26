@@ -30,12 +30,14 @@ private:
 };
 
 // Cancellation and role resolution may precede delivery of the request event
-class TCollectionRequest : public TThrRefBase {
+class TCacheMetadataRequest : public TThrRefBase {
 public:
-    explicit TCollectionRequest(const NPageCollection::TLargeGlobId& descriptor,
+    explicit TCacheMetadataRequest(
+            const NPageCollection::TPageCollectionId& id,
             ECollectionLoadKind kind = ECollectionLoadKind::Unknown,
             TIntrusivePtr<TCollectionLoadWorkingSet> workingSet = {})
-        : Descriptor(descriptor)
+        : Id(id)
+        , Descriptor(Id.LargeGlobId)
         , WorkingSet(std::move(workingSet))
         , Kind_(kind)
     {
@@ -60,11 +62,12 @@ public:
             && !Completed_.load(std::memory_order_acquire);
     }
 
-    const NPageCollection::TLargeGlobId Descriptor;
+    const NPageCollection::TPageCollectionId Id;
+    const NPageCollection::TLargeGlobId& Descriptor;
     const TIntrusivePtr<TCollectionLoadWorkingSet> WorkingSet;
 
 private:
-    friend class TCollectionLoadController;
+    friend class TCacheMetadataFetches;
 
     bool TryComplete() noexcept;
 
@@ -75,11 +78,12 @@ private:
 };
 
 struct TEvCollectionRequest : public TEventLocal<TEvCollectionRequest, EvCollectionRequest> {
-    TIntrusivePtr<TCollectionRequest> Request;
+    TIntrusivePtr<TCacheMetadataRequest> Request;
     const EPriority Priority;
 
     explicit TEvCollectionRequest(
-        TIntrusivePtr<TCollectionRequest> request, EPriority priority = EPriority::Fast) noexcept
+        TIntrusivePtr<TCacheMetadataRequest> request,
+        EPriority priority = EPriority::Fast) noexcept
         : Request(std::move(request))
         , Priority(priority)
     {}
@@ -89,10 +93,10 @@ struct TEvCollectionRequest : public TEventLocal<TEvCollectionRequest, EvCollect
 struct TEvCollectionRequestUpdate
     : public TEventLocal<TEvCollectionRequestUpdate, EvCollectionRequestUpdate>
 {
-    TIntrusivePtr<TCollectionRequest> Request;
+    TIntrusivePtr<TCacheMetadataRequest> Request;
     TIntrusivePtr<TCollectionLoadWorkingSet> WorkingSet;
 
-    explicit TEvCollectionRequestUpdate(TIntrusivePtr<TCollectionRequest> request) noexcept
+    explicit TEvCollectionRequestUpdate(TIntrusivePtr<TCacheMetadataRequest> request) noexcept
         : Request(std::move(request))
     {}
 
@@ -103,13 +107,15 @@ struct TEvCollectionRequestUpdate
 };
 
 struct TEvCollectionResult : public TEventLocal<TEvCollectionResult, EvCollectionResult> {
-    TIntrusivePtr<TCollectionRequest> Request;
+    TIntrusivePtr<TCacheMetadataRequest> Request;
     const NKikimrProto::EReplyStatus Status;
     TCacheCollectionRef Collection;
     const TString Error;
 
-    TEvCollectionResult(TIntrusivePtr<TCollectionRequest> request,
-        NKikimrProto::EReplyStatus status, TCacheCollectionRef collection = {},
+    TEvCollectionResult(
+            TIntrusivePtr<TCacheMetadataRequest> request,
+            NKikimrProto::EReplyStatus status,
+            TCacheCollectionRef collection = {},
             TString error = {}) noexcept
         : Request(std::move(request))
         , Status(status)
@@ -139,6 +145,7 @@ struct TEvCollectionParse : public TEventLocal<TEvCollectionParse, EvCollectionP
 
 struct TEvCollectionData : public TEventLocal<TEvCollectionData, EvCollectionData> {
     using EStatus = NKikimrProto::EReplyStatus;
+    ~TEvCollectionData() override;
 
     const EStatus Status;
     TIntrusiveConstPtr<NPageCollection::IPageCollection> PageCollection;
@@ -161,8 +168,10 @@ struct TEvCollectionData : public TEventLocal<TEvCollectionData, EvCollectionDat
 };
 
 // Worker identity is the attempt identity; outcomes carry the stable load identity
-NActors::IActor* CreateCollectionLoadActor(const TActorId& owner, ui64 loadId,
-    const NPageCollection::TLargeGlobId& descriptor, TCachePendingBuffers rawBuffers,
+NActors::IActor* CreateCacheMetadataLoadActor(
+    const TActorId& owner,
+    ui64 loadId,
+    const NPageCollection::TPageCollectionId& id,
     EPriority priority = EPriority::Fast);
 
 } // namespace NKikimr::NSharedCache
