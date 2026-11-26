@@ -156,7 +156,10 @@ struct TEvSaveCompactedPages : public TEventLocal<TEvSaveCompactedPages, EvSaveC
 
     // Prepare the collection before starting its page batch
     void AddWrittenBatch(
-        TCache::TOpBatch& batch, TArrayRef<NPageCollection::TPageData> pages, bool sticky);
+        TCache::TOpBatch& batch,
+        TArrayRef<NPageCollection::TPageData> pages,
+        bool sticky,
+        TCacheCollectionRef* pseudo = nullptr);
 
     void PrepareCollection(TCache& cache) {
         EnsureCollection(cache);
@@ -199,6 +202,8 @@ struct TEvRequest : public TEventLocal<TEvRequest, EvRequest> {
     TVector<TPageLocation> Pages;
     TVector<bool> Sticky; // Optional per-page admission hints supplied by the requester.
     bool ReadAhead = false;
+    bool LoadPseudo = false;
+    TIntrusivePtr<NTabletFlatExecutor::IPageMetadataWorkingSet> MetadataWorkingSet;
     TIntrusivePtr<NPageCollection::TPagesWaitPad> WaitPad;
     NWilson::TTraceId TraceId;
     const ui64 Cookie;
@@ -247,6 +252,7 @@ struct TEvResult : public TEventLocal<TEvResult, EvResult> {
     };
 
     bool ResourcePressure = false;
+    TCacheCollectionRef Pseudo;
     bool ResourcesReady = false;
     bool WorkingSetTooLarge = false;
 
@@ -260,7 +266,7 @@ struct TEvResult : public TEventLocal<TEvResult, EvResult> {
     const bool CoreRoute;
 };
 
-struct TRequestCompletionParams {
+struct TPageRequestCompletionParams {
     NActors::TActorSystem* ActorSystem = nullptr;
     TActorId ReplyTo;
     ui64 EventCookie = 0;
@@ -277,7 +283,7 @@ struct TRequestCompletionParams {
     ui64 CompletionId = 0;
 };
 
-class TRequestCompletion final : public TThrRefBase {
+class TPageRequestCompletion final : public TThrRefBase {
 public:
     enum class EReplyMode {
         AfterPages,
@@ -292,8 +298,8 @@ public:
         Postpone,
     };
 
-    explicit TRequestCompletion(TRequestCompletionParams&& params) noexcept;
-    ~TRequestCompletion() override;
+    explicit TPageRequestCompletion(TPageRequestCompletionParams&& params) noexcept;
+    ~TPageRequestCompletion() override;
 
     // Cache actor only; bind once before publishing any page waiter
     bool BindCollection(TCacheCollectionRef collection) noexcept;
@@ -338,7 +344,7 @@ public:
     }
 
 private:
-    friend struct TRequestCompletionTestAccess;
+    friend struct TPageRequestCompletionTestAccess;
 
     struct TAction {
         ui64 Reply = 0;
@@ -464,7 +470,8 @@ struct TEvInFlightReleased : public TEventLocal<TEvInFlightReleased, EvInFlightR
 class TRequestPageWaiter final : public TPageFetchWaiter {
 public:
     Y_FORCE_INLINE TRequestPageWaiter(
-        TIntrusivePtr<TRequestCompletion> completion, ui32 index) noexcept
+            TIntrusivePtr<TPageRequestCompletion> completion,
+            ui32 index) noexcept
         : Completion_(std::move(completion))
         , Index_(index)
     {
@@ -475,7 +482,7 @@ public:
         return Completion_->IsActive();
     }
 
-    const TRequestCompletion& GetCompletion() const noexcept {
+    const TPageRequestCompletion& GetCompletion() const noexcept {
         return *Completion_;
     }
 
@@ -485,7 +492,7 @@ public:
         EPageFetchCompletion completion) noexcept override;
 
 private:
-    TIntrusivePtr<TRequestCompletion> Completion_;
+    TIntrusivePtr<TPageRequestCompletion> Completion_;
     const ui32 Index_;
 };
 

@@ -25,6 +25,7 @@ THolder<NTable::IPartLoaderEnv> AddLFWrittenPages(
 {
     TVector<TCacheCollectionRef> prebuilt;
     prebuilt.reserve(collections.size());
+    TCacheCollectionRef pseudo;
     auto& cache = NSharedCache::TCache::Get();
     for (auto& collection : collections) {
         auto event = MakeHolder<NSharedCache::TEvSaveCompactedPages>(collection.PageCollection);
@@ -32,13 +33,17 @@ THolder<NTable::IPartLoaderEnv> AddLFWrittenPages(
         auto owner = event->Collection().Acquire();
         {
             auto batch = cache.BeginOpBatch();
-                event->AddWrittenBatch(batch, collection.StickyPages, true);
-                event->AddWrittenBatch(batch, collection.RegularPages, false);
+            event->AddWrittenBatch(batch, collection.StickyPages, true, &pseudo);
+            event->AddWrittenBatch(batch, collection.RegularPages, false, &pseudo);
         }
         send(std::move(event));
         prebuilt.push_back(std::move(owner));
     }
-        return MakeHolder<NTable::TLoader::TLoaderEnv>(std::move(prebuilt));
+    auto env = MakeHolder<NTable::TLoader::TLoaderEnv>(std::move(prebuilt));
+    if (pseudo) {
+        env->SetPseudo(std::move(pseudo));
+    }
+    return env;
 }
 
 // Shared by one mailbox, including its cold-loader actors
@@ -76,6 +81,10 @@ public:
                 MakeSharedPageCacheId(), ReplyTo_,
                 new NSharedCache::TEvCollectionRequestUpdate(WorkingSet)));
         }
+    }
+
+    ui64 CollectionCount() const noexcept override {
+        return WorkingSet->CollectionCount();
     }
 
     const TIntrusivePtr<NSharedCache::TCollectionLoadWorkingSet> WorkingSet =
@@ -564,6 +573,25 @@ THolder<NActors::IEventBase> TLoader::TLoaderEnv::MakeRequest(
 {
     auto request = MakeHolder<NSharedCache::TEvRequest>(
         priority, std::move(fetch.PageCollection), std::move(fetch.Pages), cookie);
+    request->LoadPseudo = request->Pages.size() == 1 && request->Pages.front().Type == EPage::Globs;
+    if (request->LoadPseudo) {
+        request->MetadataWorkingSet = MetadataWorkingSet;
+        if (!request->MetadataWorkingSet) {
+            request->MetadataWorkingSet =
+                MakeIntrusive<NTabletFlatExecutor::TLFMetadataWorkingSet>();
+        }
+        auto& workingSet = *CheckedCast<NTabletFlatExecutor::TLFMetadataWorkingSet*>(
+            request->MetadataWorkingSet.Get());
+        bool changed = false;
+        for (const auto& collection : Collections()) {
+            if (collection) {
+                changed |= workingSet.WorkingSet->AddCollection(collection->Id());
+            }
+        }
+        changed |= workingSet.WorkingSet->AddCollection(
+            NPage::TExtBlobs::CollectionLabel(request->PageCollection->Label()));
+        workingSet.NotifyChanged(changed);
+    }
     request->Sticky = std::move(fetch.Sticky);
     return request;
 }
@@ -702,7 +730,7 @@ bool TLoader::TLoaderEnv::BeginMetadata(
             Y_ENSURE(
                 MetadataSystem,
                 "Asynchronous collection metadata loading requires an actor system");
-            metadata.Request = MakeIntrusive<NSharedCache::TCollectionRequest>(
+            metadata.Request = MakeIntrusive<NSharedCache::TCacheMetadataRequest>(
                 metadata.Descriptor, kind, metadataWorkingSet.WorkingSet);
             ++MetadataRemaining;
         }
@@ -801,13 +829,43 @@ void TLoader::TLoaderEnv::Initialize(TPartSlots slots) {
     NeedPages.resize(Slots.SlotsCount());
 }
 
+void TLoader::TLoaderEnv::SetPseudo(TCacheCollectionRef pseudo) {
+    Y_ENSURE(pseudo && (!Pseudo || Pseudo.CacheItem() == pseudo.CacheItem()));
+    Pseudo = std::move(pseudo);
+}
+
+const TSharedData* TLoader::TLoaderEnv::TryGetGlobs(ui32 slot, const TPageLocation& location) {
+    const auto label = NPage::TExtBlobs::CollectionLabel(Collections()[slot]->Id());
+    if (!Pseudo && !Part) {
+        TCache::Get().Find(label, Pseudo);
+    }
+    const auto& pseudo = Part ? static_cast<const TCachePartStore*>(Part)->Pseudo : Pseudo;
+    if (pseudo) {
+        Y_ENSURE(pseudo->Id() == label);
+        return &CheckedCast<const NPage::TExtBlobs*>(pseudo->PageCollection().Get())->Raw;
+    }
+    RecordMissingPage(slot, location);
+    return nullptr;
+}
+
+TIntrusiveConstPtr<NPage::TExtBlobs> TLoader::TLoaderEnv::GetBlobs(
+    const TSharedData& data,
+    const TLogoBlobID& label)
+{
+    Y_ENSURE(Pseudo && Pseudo->Id() == label);
+    const auto* blobs = CheckedCast<const NPage::TExtBlobs*>(Pseudo->PageCollection().Get());
+    Y_ENSURE(blobs->Raw.data() == data.data());
+    return TIntrusiveConstPtr<NPage::TExtBlobs>(const_cast<NPage::TExtBlobs*>(blobs));
+}
+
 TPartStore* TLoader::TLoaderEnv::CreatePart(TPart::TParams params, TPart::TStat stat) {
     auto partStore =
         MakeHolder<TCachePartStore>(Collections().front()->Id(), std::move(params), stat);
     partStore->PageCollections = std::move(PageCollections);
     if (partStore->Blobs) {
         Y_ENSURE(partStore->Large, "Cannot use blobs without frames");
-        partStore->Pseudo = AdmitPartCollection(partStore->Blobs);
+        Y_ENSURE(Pseudo && Pseudo->PageCollection().Get() == partStore->Blobs.Get());
+        partStore->Pseudo = std::move(Pseudo);
     }
     if (MetadataWorkingSet) {
         MetadataWorkingSet->AddPart(*partStore);
@@ -818,6 +876,17 @@ TPartStore* TLoader::TLoaderEnv::CreatePart(TPart::TParams params, TPart::TStat 
 
 void TLoader::TLoaderEnv::Save(NActors::IEventBase& event) {
     auto& result = *CheckedCast<NSharedCache::TEvResult*>(&event);
+    if (result.Pseudo) {
+        auto& needPages = NeedPages.at(FetchSlot);
+        const auto globs =
+            std::find_if(needPages.begin(), needPages.end(), [](const TPageLocation& page) {
+                return page.Type == EPage::Globs;
+            });
+        Y_ENSURE(globs != needPages.end() && result.Pages.empty());
+        needPages.erase(globs);
+        SetPseudo(std::move(result.Pseudo));
+        return;
+    }
     for (auto& page : result.Pages) {
         Save(std::move(page));
     }
@@ -829,6 +898,17 @@ void TLoader::TLoaderEnv::Save(NPageCollection::TPageData&& page) {
     Y_ENSURE(it != needPages.end(), "Got unknown decoder page");
     auto& cache = TCache::Get();
     auto cacheOp = cache.BeginOperation();
+    if (page.Location.Type == EPage::Globs) {
+        auto blobs = MakeIntrusiveConst<NPage::TExtBlobs>(
+            std::move(page.Data),
+            NPage::TExtBlobs::CollectionLabel(Collections().at(FetchSlot)->Id()));
+        TCacheCollectionRef pseudo;
+        const auto status = cacheOp.AdmitCollection(std::move(blobs), pseudo);
+        Y_ENSURE(status != NSharedCache::ECacheResultStatus::NoResource);
+        SetPseudo(std::move(pseudo));
+        needPages.erase(it);
+        return;
+    }
     TCacheCollectionRef collection;
     const auto status =
         cacheOp.AdmitCollection(Collections().at(FetchSlot)->PageCollection(), collection);

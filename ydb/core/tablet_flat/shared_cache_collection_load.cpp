@@ -1,4 +1,5 @@
 #include "shared_cache_collection_load.h"
+#include "cache/cache.h"
 #include "flat_load_blob_queue.h"
 #include "flat_sausage_packet.h"
 
@@ -9,14 +10,20 @@
 namespace NKikimr::NSharedCache {
 namespace {
 
-    class TCollectionLoadActor final : public NActors::TActorBootstrapped<TCollectionLoadActor>,
-                                       private NTabletFlatExecutor::ILoadBlob {
-        using TThis = TCollectionLoadActor;
+    class TCacheMetadataLoadActor final
+        : public NActors::TActorBootstrapped<TCacheMetadataLoadActor>,
+          private NTabletFlatExecutor::ILoadBlob {
+    using TThis = TCacheMetadataLoadActor;
 
-    public:
-        TCollectionLoadActor(const TActorId& owner, ui64 loadId,
-            const NPageCollection::TLargeGlobId& descriptor, TCachePendingBuffers rawBuffers,
-            EPriority priority);
+public:
+        TCacheMetadataLoadActor(const TActorId& owner, ui64 loadId,
+            const NPageCollection::TLargeGlobId& descriptor, EPriority priority);
+
+    ~TCacheMetadataLoadActor() override {
+            if (RawBuffers_) {
+                RawBuffers_.Reset(GetCacheAccounting());
+        }
+    }
 
         void Bootstrap();
 
@@ -30,7 +37,7 @@ namespace {
         void Fail(NKikimrProto::EReplyStatus status, TString error);
         void Stop();
 
-    private:
+private:
         const TActorId Owner_;
         const ui64 LoadId_;
         const NPageCollection::TLargeGlobId Descriptor_;
@@ -40,15 +47,13 @@ namespace {
         TCachePendingBuffers RawBuffers_;
         ECollectionLoadKind Kind_ = ECollectionLoadKind::Unknown;
         bool ParseRequested_ = false;
-};
+    };
 
-    TCollectionLoadActor::TCollectionLoadActor(const TActorId& owner, ui64 loadId,
-        const NPageCollection::TLargeGlobId& descriptor, TCachePendingBuffers rawBuffers,
-        EPriority priority)
+    TCacheMetadataLoadActor::TCacheMetadataLoadActor(const TActorId& owner, ui64 loadId,
+        const NPageCollection::TLargeGlobId& descriptor, EPriority priority)
         : Owner_(owner)
         , LoadId_(loadId)
         , Descriptor_(descriptor)
-        , RawBuffers_(std::move(rawBuffers))
     {
         Queue_.Config.TabletID = descriptor.Lead.TabletID();
         Queue_.Config.Generation = descriptor.Lead.Generation();
@@ -67,7 +72,7 @@ namespace {
     }
     }
 
-    void TCollectionLoadActor::Bootstrap() {
+    void TCacheMetadataLoadActor::Bootstrap() {
         if (!Descriptor_
             || !Descriptor_.Lead
             || !Descriptor_.Lead.BlobSize()
@@ -76,7 +81,7 @@ namespace {
             || Descriptor_.Group == NPageCollection::TLargeGlobId::InvalidGroup) {
             Fail(NKikimrProto::ERROR, "Invalid collection metadata descriptor");
             return;
-    }
+        }
         Restore_ = MakeHolder<NPageCollection::TLargeGlobIdRestoreState>(Descriptor_);
         for (const auto& id : Restore_->GetBlobs()) {
             Queue_.Enqueue(id, Descriptor_.Group, this);
@@ -85,7 +90,7 @@ namespace {
         Queue_.SendRequests(SelfId());
     }
 
-    STFUNC(TCollectionLoadActor::StateWork) {
+    STFUNC(TCacheMetadataLoadActor::StateWork) {
         switch (ev->GetTypeRewrite()) {
             hFunc(TEvBlobStorage::TEvGetResult, Handle);
             hFunc(TEvCollectionParse, Handle);
@@ -96,14 +101,14 @@ namespace {
     }
     }
 
-    void TCollectionLoadActor::OnBlobLoaded(const TLogoBlobID& id, TString body, uintptr_t) {
+    void TCacheMetadataLoadActor::OnBlobLoaded(const TLogoBlobID& id, TString body, uintptr_t) {
         Restore_->Apply(id, std::move(body));
     }
 
-    void TCollectionLoadActor::Handle(TEvBlobStorage::TEvGetResult::TPtr& ev) {
+    void TCacheMetadataLoadActor::Handle(TEvBlobStorage::TEvGetResult::TPtr& ev) {
         if (!Restore_) {
             return;
-    }
+        }
         auto* msg = ev->Get();
         auto status = msg->Status;
         if (status == NKikimrProto::OK) {
@@ -111,7 +116,7 @@ namespace {
                 if (msg->Responses[index].Status != NKikimrProto::OK) {
                     status = msg->Responses[index].Status;
                     break;
-            }
+                }
         }
     }
         try {
@@ -125,7 +130,9 @@ namespace {
             return;
         }
             Raw_ = Restore_->ExtractSharedData();
-            RawBuffers_.AccountBuffer(Raw_, true);
+            auto& cache = TCache::Get();
+            RawBuffers_ = cache.TrackMetadataBuffers();
+            RawBuffers_.AccountBuffer(cache.Accounting(), Raw_);
             Restore_.Destroy();
             Queue_.Clear();
         } catch (const yexception&) {
@@ -136,7 +143,7 @@ namespace {
         TryParse();
     }
 
-    void TCollectionLoadActor::Handle(TEvCollectionParse::TPtr& ev) {
+    void TCacheMetadataLoadActor::Handle(TEvCollectionParse::TPtr& ev) {
         if (ev->Sender != Owner_) {
             return;
         }
@@ -151,7 +158,7 @@ namespace {
         TryParse();
     }
 
-    void TCollectionLoadActor::TryParse() {
+    void TCacheMetadataLoadActor::TryParse() {
         if (!ParseRequested_ || !Raw_) {
             return;
         }
@@ -180,20 +187,22 @@ namespace {
         PassAway();
     }
 
-    void TCollectionLoadActor::ClearBuffers() {
+    void TCacheMetadataLoadActor::ClearBuffers() {
         Queue_.Clear();
         Restore_.Destroy();
-        RawBuffers_.Reset();
+        if (RawBuffers_) {
+            RawBuffers_.Reset(GetCacheAccounting());
+    }
         Raw_ = {};
     }
 
-    void TCollectionLoadActor::Fail(NKikimrProto::EReplyStatus status, TString error) {
+    void TCacheMetadataLoadActor::Fail(NKikimrProto::EReplyStatus status, TString error) {
         ClearBuffers();
         Send(Owner_, new TEvCollectionData(status, {}, LoadId_, std::move(error)));
         PassAway();
     }
 
-    void TCollectionLoadActor::Stop() {
+    void TCacheMetadataLoadActor::Stop() {
         ClearBuffers();
         Send(Owner_,
             new TEvCollectionData(
@@ -203,11 +212,16 @@ namespace {
 
 } // anonymous namespace
 
-NActors::IActor* CreateCollectionLoadActor(const TActorId& owner, ui64 loadId,
-    const NPageCollection::TLargeGlobId& descriptor, TCachePendingBuffers rawBuffers,
-    EPriority priority)
+TEvCollectionData::~TEvCollectionData() {
+    if (RawBuffers) {
+        RawBuffers.Reset(GetCacheAccounting());
+    }
+}
+
+NActors::IActor* CreateCacheMetadataLoadActor(const TActorId& owner, ui64 loadId,
+    const NPageCollection::TLargeGlobId& descriptor, EPriority priority)
 {
-    return new TCollectionLoadActor(owner, loadId, descriptor, std::move(rawBuffers), priority);
+    return new TCacheMetadataLoadActor(owner, loadId, descriptor, priority);
 }
 
 } // namespace NKikimr::NSharedCache

@@ -3,6 +3,7 @@
 #include "consumer_collection.h"
 #include "memtable_collection.h"
 
+#include <ydb/core/base/appdata_fwd.h>
 #include <ydb/core/base/counters.h>
 #include <ydb/core/base/localdb.h>
 #include <ydb/core/base/memory_controller_iface.h>
@@ -568,6 +569,19 @@ private:
             {"msgKind", msg->Kind},
             {"sender", ev->Sender});
         Send(ev->Sender, new TEvConsumerRegistered(std::move(consumer)));
+        if (msg->Kind == EMemoryConsumerKind::SharedCache
+            && (!HasAppData(ctx.ActorSystem()) || AppData(ctx)->UseLockFreePageCache())) {
+            bool hasMemTotalHardLimit = false;
+            const auto memoryInfo = ProcessMemoryInfoProvider->Get();
+            const ui64 hardLimitBytes = GetHardLimitBytes(Config, memoryInfo, hasMemTotalHardLimit);
+            const auto state =
+                BuildConsumerState(msg->Kind, Collections.at(msg->Kind), hardLimitBytes);
+            const ui64 capacityLimit = state.MaxBytes
+                ? state.MaxBytes
+                : GetCacheCapacityCeiling(hardLimitBytes, memoryInfo);
+            // Bootstrap admission from the positive ceiling; retention starts at the minimum, which may be zero.
+            SendLimitShares(msg->Kind, state.MinBytes, capacityLimit, capacityLimit, ev->Sender);
+        }
     }
 
     void Handle(TEvConsumerUnregister::TPtr &ev, const TActorContext& ctx) {

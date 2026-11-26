@@ -11,6 +11,7 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <memory>
 #include <utility>
 
 namespace NKikimr::NSharedCache {
@@ -963,9 +964,9 @@ private:
     }
 
     Y_FORCE_INLINE TSpaceHazard& CurrentThreadHazard() const noexcept {
-        Y_DEBUG_ABORT_UNLESS(
-            HazardIndex_ < TlsCacheHazards.size() && TlsCacheHazards[HazardIndex_].Space == this);
-        return TlsCacheHazards[HazardIndex_];
+        const ui32 index = TlsCacheThreadIndex;
+        Y_DEBUG_ABORT_UNLESS(index < HazardCount_);
+        return Hazards_[index];
     }
 
     TCacheSpace() = default;
@@ -986,12 +987,10 @@ private:
     TSpaceViews SpaceViews_;
     THolder<TS5FifoRings> S5FifoRings_;
     THolder<TFreeRingState> FreeRingState_;
-    TVector<TSpaceHazard*> Hazards_;
+    std::unique_ptr<TSpaceHazard[]> Hazards_;
     TCacheNotify HazardDrainNotify_;
 
     ui32 HazardCount_ = 0;
-    ui32 HazardSlotCount_ = 1;
-    ui32 HazardIndex_ = 0;
     TCacheCapacityConfig Capacity_;
     TCacheCapacityConfig ReservedCapacity_;
 
@@ -1131,7 +1130,7 @@ inline bool TCacheSpace::FinalDrain(
     TColdRouter&& coldRouter) noexcept
 {
     if (transition.Phase_ != ETransitionPhase::FinalDrain
-        || transition.NextHazardIndex_ != HazardSlotCount_
+        || transition.NextHazardIndex_ != HazardCount_
         || transition.Generation_ != CurrentSpaceState().Generation()
         || !transition.OldView_) {
         return false;

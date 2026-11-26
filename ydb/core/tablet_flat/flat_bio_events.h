@@ -3,6 +3,7 @@
 #include "flat_bio_eggs.h"
 #include "flat_sausage_fetch.h"
 #include "flat_sausage_gut.h"
+#include "cache/cache_ref.h"
 #include <ydb/core/protos/base.pb.h>
 #include <ydb/core/base/events.h>
 #include <ydb/library/actors/core/event_local.h>
@@ -31,15 +32,34 @@ namespace NBlockIO {
         {
         }
 
+        TEvFetch(
+                EPriority priority,
+                TIntrusiveConstPtr<NPageCollection::IPageCollection> pageCollection,
+                TVector<NSharedCache::TPageFetch> pendingPages,
+            ui64 cookie)
+            : Priority(priority)
+            , PageCollection(std::move(pageCollection))
+            , Cookie(cookie)
+            , PendingPages(std::move(pendingPages))
+        {}
+
+        size_t PageCount() const noexcept {
+            return PendingPages.empty() ? Pages.size() : PendingPages.size();
+        }
+
         const EPriority Priority;
         TIntrusiveConstPtr<NPageCollection::IPageCollection> PageCollection;
         TVector<TPageLocation> Pages;
         NWilson::TTraceId TraceId;
         const ui64 Cookie;
+        bool AccountMetadata = false;
+        TVector<NSharedCache::TPageFetch> PendingPages;
     };
 
     struct TEvData: public TEventLocal<TEvData, ui32(EEv::Data)> {
         using EStatus = NKikimrProto::EReplyStatus;
+
+        ~TEvData() override;
 
         TEvData(EStatus status, TIntrusiveConstPtr<NPageCollection::IPageCollection> pageCollection, ui64 cookie)
             : Status(status)
@@ -60,7 +80,9 @@ namespace NBlockIO {
 
         const EStatus Status;
         TIntrusiveConstPtr<NPageCollection::IPageCollection> PageCollection;
+        TVector<NSharedCache::TPageFetch> PendingPages;
         TVector<NPageCollection::TLoadedPageData> Pages;
+        NSharedCache::TCachePendingBuffers PendingBuffers;
         const ui64 Cookie;
     };
 

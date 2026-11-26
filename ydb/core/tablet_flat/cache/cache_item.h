@@ -679,7 +679,7 @@ public:
 
 private:
     template <class>
-    friend class TCacheFetches;
+    friend class TCachePageFetches;
 
     template <class>
     friend class TCacheImpl;

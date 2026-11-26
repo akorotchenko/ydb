@@ -7,15 +7,14 @@
 #include <shared_cache_pages.h>
 #include <shared_sausagecache_state.h>
 
-namespace NKikimr::NSharedCache {
+namespace NKikimr::NSharedCache::NLegacy {
 namespace {
 
     class TPageCollectionStub final : public NPageCollection::IPageCollection {
     public:
         explicit TPageCollectionStub(TLogoBlobID id)
             : Id(std::move(id))
-        {
-        }
+        {}
 
         const TLogoBlobID& Label() const noexcept override {
             return Id;
@@ -153,7 +152,7 @@ namespace {
 
 } // namespace
 
-Y_UNIT_TEST_SUITE(TCacheBTreeWalkController) {
+Y_UNIT_TEST_SUITE(TLegacyCacheBTreeWalkController) {
     Y_UNIT_TEST(MissingInMemoryIndexUsesPendingQueue) {
         TWalkHostMock host;
         TCacheBTreeWalkController walks(host);
@@ -368,4 +367,4 @@ Y_UNIT_TEST_SUITE(TCacheBTreeWalkController) {
     }
 }
 
-} // namespace NKikimr::NSharedCache
+} // namespace NKikimr::NSharedCache::NLegacy
