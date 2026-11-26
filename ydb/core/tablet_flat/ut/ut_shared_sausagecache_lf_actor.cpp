@@ -3455,6 +3455,989 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
     Y_UNIT_TEST(ReviewR19FailurePreservesAnotherBlockedPageConsumer) {
         ReviewFailedRequestWithMemoryWait(true);
     }
+
+    Y_UNIT_TEST(Request_Basics) {
+        TSharedPageCacheMock sharedCache;
+
+        sharedCache.Request(sharedCache.Sender1, sharedCache.Collection1, { _P(1), _P(2), _P(3) });
+        sharedCache.CheckFetches(
+            { TFetch{ 30, sharedCache.Collection1, { _P(1), _P(2), _P(3) } } });
+
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->LoadInFlyPages->Val(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->CacheMissPages->Val(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PendingRequests->Val(), 1);
+
+        sharedCache.Provide(sharedCache.Collection1, { _P(1), _P(2), _P(3) });
+        sharedCache.CheckResults({ TFetch{ 1, sharedCache.Collection1, { _P(1), _P(2), _P(3) } } });
+
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->LoadInFlyPages->Val(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PendingRequests->Val(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->SucceedRequests->Val(), 1);
+    }
+
+    TSharedCacheConfig ReviewHandlePressureConfig() {
+        auto config = TSharedPageCacheMock::DefaultConfig();
+        config.SetMemoryLimit(64_KB);
+        return config;
+    }
+
+    TVector<TCachePageRef> HoldAllReviewPageHandles(TSharedPageCacheMock & sharedCache) {
+        sharedCache.Collection1 = new TPageCollectionMock(1, 10000);
+        sharedCache.Attach(sharedCache.Sender1, sharedCache.Collection1, ECacheMode::Regular, {},
+            true, false, false);
+        auto& core = TCache::Get();
+        TVector<TCachePageRef> held;
+        for (ui32 index = 0; index < core.TargetHandleCount(); ++index) {
+            auto page = NTable::NTest::AdmitPage(
+                core, sharedCache.Collection1, _P(index), TSharedData::Copy(TString(10, 'x')));
+            if (!page) {
+                break;
+            }
+            held.push_back(std::move(page));
+        }
+        UNIT_ASSERT_GT(held.size(), 2);
+        UNIT_ASSERT_LT(core.PayloadUsage() + PAGE_TOTAL_SIZE, core.CurrentLimit());
+        return held;
+    }
+
+    Y_UNIT_TEST(ReviewR40TransactionWorkingSetWithoutRetainedCollectionsIsRejected) {
+        TCacheWorkingSetStats workingSetStats;
+        TSharedPageCacheMock sharedCache(ReviewHandlePressureConfig(), true);
+        auto held = HoldAllReviewPageHandles(sharedCache);
+        auto& core = TCache::Get();
+        auto pad = MakeIntrusive<TPagesWaitPad>();
+        auto& locations = pad->WorkingSetPages[sharedCache.Collection1->Label()];
+        for (const auto& page : held) {
+            locations.push_back(page.GetLocation());
+            pad->WorkingSetBytes += page.size() + TSharedData::OverheadSize;
+        }
+        locations.push_back(_P(9000));
+        pad->WorkingSetBytes += PAGE_TOTAL_SIZE;
+        pad->HasPinnedPages.store(true, std::memory_order_release);
+        UNIT_ASSERT(pad->RetainedCollections.empty());
+        UNIT_ASSERT_LT(pad->WorkingSetBytes, core.CurrentLimit());
+        const TCacheHandleRequirement requirement{ sharedCache.Collection1->Label(), locations };
+        UNIT_ASSERT(core.WorkingSetExceedsCapacity({}, { &requirement, 1 }, workingSetStats));
+
+        sharedCache.Request(
+            sharedCache.Sender2, sharedCache.Collection1, { _P(9000) }, EPriority::Fast, 0, pad);
+        sharedCache.Runtime.WaitFor(
+            "transaction releases its oversized attempt",
+            [&] {
+                return AnyOf(sharedCache.Results, [](const auto& result) {
+                    return result->Get()->ResourcePressure;
+                });
+            },
+            TDuration::Seconds(5));
+        held.clear();
+        sharedCache.Runtime.WaitFor(
+            "oversized transaction receives a terminal resource result",
+            [&] {
+                return AnyOf(sharedCache.Results, [](const auto& result) {
+                    return result->Get()->WorkingSetTooLarge;
+                });
+            },
+            TDuration::Seconds(5));
+        ui32 terminalResults = 0;
+        for (const auto& result : sharedCache.Results) {
+            UNIT_ASSERT(result->Get()->WaitPad == pad);
+            UNIT_ASSERT(!result->Get()->ResourcesReady);
+            if (result->Get()->WorkingSetTooLarge) {
+                ++terminalResults;
+                UNIT_ASSERT_VALUES_EQUAL(result->Get()->Status, NKikimrProto::ERROR);
+                UNIT_ASSERT(!result->Get()->ResourcePressure);
+            }
+        }
+        UNIT_ASSERT_VALUES_EQUAL(terminalResults, 1);
+        sharedCache.Results.clear();
+        sharedCache.CheckFetches({});
+    }
+
+    Y_UNIT_TEST(OversizedWorkingSetWithoutPinnedPagesGetsATerminalResult) {
+        TSharedPageCacheMock sharedCache(ReviewHandlePressureConfig(), true);
+        auto held = HoldAllReviewPageHandles(sharedCache);
+        auto& core = TCache::Get();
+        auto pad = MakeIntrusive<TPagesWaitPad>();
+        auto& locations = pad->WorkingSetPages[sharedCache.Collection1->Label()];
+        for (const auto& page : held) {
+            locations.push_back(page.GetLocation());
+            pad->WorkingSetBytes += page.size() + TSharedData::OverheadSize;
+        }
+        locations.push_back(_P(9000));
+        pad->WorkingSetBytes += PAGE_TOTAL_SIZE;
+        UNIT_ASSERT(!pad->HasPinnedPages.load());
+        UNIT_ASSERT(pad->RetainedCollections.empty());
+        UNIT_ASSERT_LT(pad->WorkingSetBytes, core.CurrentLimit());
+        TCacheWorkingSetStats stats;
+        const TCacheHandleRequirement requirement{ sharedCache.Collection1->Label(), locations };
+        UNIT_ASSERT(core.WorkingSetExceedsCapacity({}, { &requirement, 1 }, stats));
+
+        sharedCache.Request(
+            sharedCache.Sender2, sharedCache.Collection1, { _P(9000) }, EPriority::Fast, 0, pad);
+        sharedCache.Runtime.WaitFor(
+            "oversized unpinned request receives a terminal result",
+            [&] {
+                return AnyOf(sharedCache.Results, [](const auto& result) {
+                    return result->Get()->WorkingSetTooLarge;
+                });
+            },
+            TDuration::Seconds(5));
+        sharedCache.Runtime.SimulateSleep(TDuration::MilliSeconds(1));
+        ui32 pressureResults = 0;
+        ui32 terminalResults = 0;
+        for (const auto& result : sharedCache.Results) {
+            UNIT_ASSERT(result->Get()->WaitPad == pad);
+            UNIT_ASSERT(!result->Get()->ResourcesReady);
+            pressureResults += result->Get()->ResourcePressure;
+            terminalResults += result->Get()->WorkingSetTooLarge;
+        }
+        UNIT_ASSERT_VALUES_EQUAL(pressureResults, 1);
+        UNIT_ASSERT_VALUES_EQUAL(terminalResults, 1);
+        UNIT_ASSERT(!pad->HasPinnedPages.load());
+        sharedCache.CheckFetches({});
+    }
+
+    Y_UNIT_TEST(FeasibleUnpinnedWorkingSetWaitsForForeignHandles) {
+        TSharedPageCacheMock sharedCache(ReviewHandlePressureConfig(), true);
+        auto held = HoldAllReviewPageHandles(sharedCache);
+        auto pad = MakeIntrusive<TPagesWaitPad>();
+        pad->WorkingSetPages[sharedCache.Collection1->Label()] = { _P(9000) };
+        pad->WorkingSetBytes = PAGE_TOTAL_SIZE;
+        sharedCache.Request(
+            sharedCache.Sender2, sharedCache.Collection1, { _P(9000) }, EPriority::Fast, 0, pad);
+        sharedCache.CheckFetches({});
+        UNIT_ASSERT(sharedCache.Results.empty());
+        UNIT_ASSERT(!pad->HasPinnedPages.load());
+        UNIT_ASSERT(!pad->PostponedForResources);
+
+        held.pop_back();
+        sharedCache.CheckFetches({ TFetch{ 10, sharedCache.Collection1, { _P(9000) } } });
+        sharedCache.Provide(sharedCache.Collection1, { _P(9000) });
+        sharedCache.Runtime.WaitFor(
+            "feasible unpinned request completes after a handle is released",
+            [&] {
+                return !sharedCache.Results.empty();
+            },
+            TDuration::Seconds(5));
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Results.size(), 1);
+        const auto& result = *sharedCache.Results.front()->Get();
+        UNIT_ASSERT_VALUES_EQUAL(result.Status, NKikimrProto::OK);
+        UNIT_ASSERT(
+            !result.ResourcePressure && !result.WorkingSetTooLarge && !result.ResourcesReady);
+        UNIT_ASSERT_VALUES_EQUAL(result.Pages.size(), 1);
+        UNIT_ASSERT(result.Pages.front().Offset == _P(9000).Offset);
+        sharedCache.Results.clear();
+    }
+
+    Y_UNIT_TEST(ReviewR40ForeignHandlePressureWithoutRetainedCollectionsCanClear) {
+        TSharedPageCacheMock sharedCache(ReviewHandlePressureConfig(), true);
+        auto held = HoldAllReviewPageHandles(sharedCache);
+        auto pad = MakeIntrusive<TPagesWaitPad>();
+        pad->WorkingSetPages[sharedCache.Collection1->Label()] = { _P(9000) };
+        pad->WorkingSetBytes = PAGE_TOTAL_SIZE;
+        pad->HasPinnedPages.store(true, std::memory_order_release);
+        sharedCache.Request(
+            sharedCache.Sender2, sharedCache.Collection1, { _P(9000) }, EPriority::Fast, 0, pad);
+        sharedCache.Runtime.WaitFor(
+            "foreign handles postpone a feasible transaction",
+            [&] {
+                return !sharedCache.Results.empty();
+            },
+            TDuration::Seconds(5));
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Results.size(), 1);
+        UNIT_ASSERT(sharedCache.Results.front()->Get()->ResourcePressure);
+        UNIT_ASSERT(!sharedCache.Results.front()->Get()->WorkingSetTooLarge);
+        sharedCache.Results.clear();
+        held.pop_back();
+        sharedCache.Runtime.WaitFor(
+            "one foreign handle release wakes the feasible transaction",
+            [&] {
+                return !sharedCache.Results.empty();
+            },
+            TDuration::Seconds(5));
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Results.size(), 1);
+        UNIT_ASSERT(sharedCache.Results.front()->Get()->ResourcesReady);
+        UNIT_ASSERT(!sharedCache.Results.front()->Get()->WorkingSetTooLarge);
+        sharedCache.Results.clear();
+        sharedCache.CheckFetches({});
+    }
+
+    Y_UNIT_TEST(ReviewR20IndependentStickyPressureCanClearWithSubsetAlive) {
+        TSharedPageCacheMock sharedCache(ReviewHandlePressureConfig(), true);
+        auto& core = TCache::Get();
+        auto pseudo = NTable::NTest::AdmitCollection(core, sharedCache.Collection2);
+        sharedCache.Collection1 = new TPageCollectionMock(1, 10000);
+        sharedCache.Attach(sharedCache.Sender1, sharedCache.Collection1, ECacheMode::Regular, {},
+            true, false, false);
+        TCacheCollectionRef main;
+        {
+            UNIT_ASSERT(
+                core.Find(sharedCache.Collection1->Label(), main) == ECacheResultStatus::Hit);
+        }
+        for (ui32 index = 0; index < core.TargetHandleCount() - 4; ++index) {
+            auto page = NTable::NTest::AdmitPage(core, sharedCache.Collection1, _P(index),
+                TSharedData::Copy(TString(10, 'x')), true);
+            UNIT_ASSERT(page && page.IsSticky());
+        }
+        UNIT_ASSERT_LT(core.PayloadUsage() + PAGE_TOTAL_SIZE, core.CurrentLimit());
+        auto pad = MakeIntrusive<TPagesWaitPad>();
+        pad->RetainedCollections = { main.CacheItem(), pseudo.CacheItem() };
+        pad->WorkingSetPages[main->Id()] = { _P(9000) };
+        pad->WorkingSetBytes = PAGE_TOTAL_SIZE;
+        UNIT_ASSERT(!pad->HasPinnedPages.load());
+        sharedCache.Request(
+            sharedCache.Sender2, sharedCache.Collection1, { _P(9000) }, EPriority::Fast, 0, pad);
+        sharedCache.Runtime.WaitFor(
+            "independent Sticky pressure",
+            [&] {
+                return sharedCache.Results.size() == 1;
+            },
+            TDuration::Seconds(5));
+        UNIT_ASSERT(sharedCache.Results.front()->Get()->ResourcePressure);
+        UNIT_ASSERT(!sharedCache.Results.front()->Get()->WorkingSetTooLarge);
+        sharedCache.Results.clear();
+        sharedCache.CheckFetches({});
+        UNIT_ASSERT(sharedCache.Results.empty());
+        main->DrainStickyPages();
+        sharedCache.Runtime.WaitFor(
+            "Sticky pressure clears without releasing retained collections",
+            [&] {
+                return sharedCache.Results.size() == 1;
+            },
+            TDuration::Seconds(5));
+        UNIT_ASSERT(main && pseudo);
+        UNIT_ASSERT(sharedCache.Results.front()->Get()->ResourcesReady);
+        UNIT_ASSERT(!sharedCache.Results.front()->Get()->WorkingSetTooLarge);
+        sharedCache.Results.clear();
+        sharedCache.CheckFetches({});
+    }
+
+    Y_UNIT_TEST(ReviewR20ForeignHandlesRemainRetryableOnFirstPage) {
+        TSharedPageCacheMock sharedCache(ReviewHandlePressureConfig(), true);
+        auto held = HoldAllReviewPageHandles(sharedCache);
+        TCacheCollectionRef main;
+        {
+            UNIT_ASSERT(TCache::Get().Find(sharedCache.Collection1->Label(), main)
+                == ECacheResultStatus::Hit);
+        }
+        auto pad = MakeIntrusive<TPagesWaitPad>();
+        pad->RetainedCollections = { main.CacheItem() };
+        pad->WorkingSetPages[main->Id()] = { _P(9000) };
+        pad->WorkingSetBytes = PAGE_TOTAL_SIZE;
+        sharedCache.Request(
+            sharedCache.Sender2, sharedCache.Collection1, { _P(9000) }, EPriority::Fast, 0, pad);
+        sharedCache.Runtime.WaitFor(
+            "first-page pressure releases the attempt",
+            [&] {
+                return sharedCache.Results.size() == 1;
+            },
+            TDuration::Seconds(5));
+        UNIT_ASSERT(sharedCache.Results.front()->Get()->ResourcePressure);
+        UNIT_ASSERT(!sharedCache.Results.front()->Get()->WorkingSetTooLarge);
+        UNIT_ASSERT(!pad->HasPinnedPages.load());
+        sharedCache.Results.clear();
+        sharedCache.CheckFetches({});
+        UNIT_ASSERT(sharedCache.Results.empty());
+        held.pop_back();
+        sharedCache.Runtime.WaitFor(
+            "foreign handle release wakes statistics",
+            [&] {
+                return sharedCache.Results.size() == 1;
+            },
+            TDuration::Seconds(5));
+        UNIT_ASSERT(sharedCache.Results.front()->Get()->ResourcesReady);
+        UNIT_ASSERT(!sharedCache.Results.front()->Get()->WorkingSetTooLarge);
+        sharedCache.Results.clear();
+        sharedCache.CheckFetches({});
+    }
+
+    Y_UNIT_TEST(ReviewR15ReadWaitsForHandleWithoutStorageFailure) {
+        TSharedPageCacheMock sharedCache(ReviewHandlePressureConfig(), true);
+        auto held = HoldAllReviewPageHandles(sharedCache);
+        const auto requestedBefore = sharedCache.Counters->RequestedPages->Val();
+        const auto coreRequestedBefore = TCache::Get().Stats().RequestedPages;
+        sharedCache.Request(sharedCache.Sender1, sharedCache.Collection1, { _P(9000) });
+        sharedCache.CheckFetches({});
+        UNIT_ASSERT(sharedCache.Results.empty());
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PendingRequests->Val(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->RequestedPages->Val(), requestedBefore);
+        UNIT_ASSERT_VALUES_EQUAL(TCache::Get().Stats().RequestedPages, coreRequestedBefore);
+
+        held.pop_back();
+        sharedCache.CheckFetches({ TFetch{ 10, sharedCache.Collection1, { _P(9000) } } });
+        sharedCache.Provide(sharedCache.Collection1, { _P(9000) });
+        auto loaded =
+            sharedCache.CheckResults({ TFetch{ 1, sharedCache.Collection1, { _P(9000) } } });
+        UNIT_ASSERT_VALUES_EQUAL(loaded.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->RequestedPages->Val(), requestedBefore + 1);
+        UNIT_ASSERT_VALUES_EQUAL(TCache::Get().Stats().RequestedPages, coreRequestedBefore + 1);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->FailedRequests->Val(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PendingRequests->Val(), 0);
+    }
+
+    Y_UNIT_TEST(ReviewR15ReadWaitsBeforeCollectionRegistration) {
+        TSharedPageCacheMock sharedCache(ReviewHandlePressureConfig(), true);
+        auto held = HoldAllReviewPageHandles(sharedCache);
+        sharedCache.Request(sharedCache.Sender2, sharedCache.Collection2, { _P(0) });
+        sharedCache.CheckFetches({});
+        UNIT_ASSERT(sharedCache.Results.empty());
+        held.pop_back();
+        sharedCache.CheckFetches({});
+        UNIT_ASSERT(sharedCache.Results.empty());
+        // The new collection and its page need two handles together.
+        held.pop_back();
+        sharedCache.CheckFetches({ TFetch{ 10, sharedCache.Collection2, { _P(0) } } });
+        sharedCache.Provide(sharedCache.Collection2, { _P(0) });
+        auto loaded = sharedCache.CheckResults({ TFetch{ 1, sharedCache.Collection2, { _P(0) } } });
+        UNIT_ASSERT_VALUES_EQUAL(loaded.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->FailedRequests->Val(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PendingRequests->Val(), 0);
+    }
+
+    void ReviewCancelUnregisteredHandleWait(bool unregister) {
+        TSharedPageCacheMock sharedCache(ReviewHandlePressureConfig(), true);
+        auto held = HoldAllReviewPageHandles(sharedCache);
+        sharedCache.Request(sharedCache.Sender2, sharedCache.Collection2, { _P(0) });
+        sharedCache.CheckFetches({});
+        UNIT_ASSERT(sharedCache.Results.empty());
+        if (unregister) {
+            sharedCache.Unregister(sharedCache.Sender2);
+        } else {
+            sharedCache.Detach(sharedCache.Sender2, sharedCache.Collection2);
+        }
+        sharedCache.CheckResults({ TFetch{ 1, sharedCache.Collection2, {} } }, NKikimrProto::RACE);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PendingRequests->Val(), 0);
+        held.pop_back();
+        held.pop_back();
+        sharedCache.CheckFetches({});
+        UNIT_ASSERT(sharedCache.Results.empty());
+        auto& core = TCache::Get();
+        TCacheCollectionRef collection;
+        UNIT_ASSERT(
+            core.Find(sharedCache.Collection2->Label(), collection) == ECacheResultStatus::Miss);
+    }
+
+    Y_UNIT_TEST(ReviewR15UnregisterCancelsUnregisteredHandleWait) {
+        ReviewCancelUnregisteredHandleWait(true);
+    }
+
+    Y_UNIT_TEST(ReviewR15DetachCancelsUnregisteredHandleWait) {
+        ReviewCancelUnregisteredHandleWait(false);
+    }
+
+    Y_UNIT_TEST(ReviewR15HandleReadinessIncludesReleasedTransactionPins) {
+        TSharedPageCacheMock sharedCache(ReviewHandlePressureConfig(), true);
+        auto held = HoldAllReviewPageHandles(sharedCache);
+        const auto pinnedLocation = held.back().GetLocation();
+        auto pad = MakeIntrusive<TPagesWaitPad>();
+        pad->PendingRequests = 1;
+        pad->WorkingSetBytes = 2 * PAGE_TOTAL_SIZE;
+        pad->WorkingSetPages[sharedCache.Collection1->Label()] = { pinnedLocation, _P(9000) };
+        pad->HasPinnedPages.store(true);
+        sharedCache.Request(
+            sharedCache.Sender1, sharedCache.Collection1, { _P(9000) }, EPriority::Fast, 0, pad);
+        sharedCache.Runtime.WaitFor(
+            "handle pressure releases transaction pins",
+            [&] {
+                return sharedCache.Results.size() == 1;
+            },
+            TDuration::Seconds(5));
+        UNIT_ASSERT(sharedCache.Results.front()->Get()->ResourcePressure);
+        UNIT_ASSERT(sharedCache.Results.front()->Get()->WaitPad == pad);
+        sharedCache.CheckResults({ TFetch{ 1, sharedCache.Collection1, {} } }, NKikimrProto::RACE);
+
+        held.pop_back(); // Unwind the attempt; foreign pins still leave only one handle.
+        sharedCache.CheckFetches({});
+        UNIT_ASSERT(sharedCache.Results.empty());
+        held.pop_back();
+        sharedCache.Runtime.WaitFor(
+            "two-page handle working set fits",
+            [&] {
+                return sharedCache.Results.size() == 1;
+            },
+            TDuration::Seconds(5));
+        UNIT_ASSERT(sharedCache.Results.front()->Get()->ResourcesReady);
+        UNIT_ASSERT(sharedCache.Results.front()->Get()->WaitPad == pad);
+        sharedCache.Results.clear();
+
+        sharedCache.Request(
+            sharedCache.Sender1, sharedCache.Collection1, { pinnedLocation, _P(9000) });
+        sharedCache.CheckFetches(
+            { TFetch{ 20, sharedCache.Collection1, { pinnedLocation, _P(9000) } } });
+        sharedCache.Provide(sharedCache.Collection1, { pinnedLocation, _P(9000) });
+        auto loaded = sharedCache.CheckResults(
+            { TFetch{ 2, sharedCache.Collection1, { pinnedLocation, _P(9000) } } });
+        UNIT_ASSERT_VALUES_EQUAL(loaded.size(), 2);
+    }
+
+    Y_UNIT_TEST(ReviewR15DetachRetiresGateForAnotherWorkingSetCollection) {
+        TSharedPageCacheMock sharedCache(ReviewHandlePressureConfig(), true);
+        sharedCache.Attach(sharedCache.Sender1, sharedCache.Collection2);
+        auto held = HoldAllReviewPageHandles(sharedCache);
+        auto pad = MakeIntrusive<TPagesWaitPad>();
+        pad->PendingRequests = 2;
+        pad->WorkingSetBytes = 3 * PAGE_TOTAL_SIZE;
+        pad->WorkingSetPages[sharedCache.Collection1->Label()] = { held.back().GetLocation(),
+            _P(9000) };
+        pad->WorkingSetPages[sharedCache.Collection2->Label()] = { _P(0) };
+        pad->HasPinnedPages.store(true);
+        sharedCache.Request(
+            sharedCache.Sender1, sharedCache.Collection1, { _P(9000) }, EPriority::Fast, 0, pad);
+        sharedCache.Request(
+            sharedCache.Sender1, sharedCache.Collection2, { _P(0) }, EPriority::Fast, 0, pad);
+        sharedCache.CheckResults(
+            { TFetch{ 1, sharedCache.Collection1, {} }, TFetch{ 2, sharedCache.Collection2, {} } },
+            NKikimrProto::RACE);
+        sharedCache.CheckFetches({});
+        UNIT_ASSERT(sharedCache.Results.empty());
+
+        sharedCache.Detach(sharedCache.Sender1, sharedCache.Collection2);
+        sharedCache.Runtime.WaitFor(
+            "detaching a non-anchor collection retires the resource gate",
+            [&] {
+                return sharedCache.Results.size() == 1;
+            },
+            TDuration::Seconds(5));
+        UNIT_ASSERT(sharedCache.Results.front()->Get()->ResourcesReady);
+        UNIT_ASSERT(sharedCache.Results.front()->Get()->WaitPad == pad);
+        sharedCache.Results.clear();
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PendingRequests->Val(), 0);
+    }
+
+    Y_UNIT_TEST(ReviewR15KeepCancellationDropsDeferredPreload) {
+        TSharedPageCacheMock sharedCache(ReviewHandlePressureConfig(), true);
+        auto collection = MakeIntrusive<TPageCollectionMock>(2ul, 1u);
+        collection->PageTypes = { EPage::Skip };
+        sharedCache.Collection2 = collection;
+        sharedCache.Attach(sharedCache.Sender2, collection);
+        auto held = HoldAllReviewPageHandles(sharedCache);
+        TEvAttach::TBtreeSeed seed;
+        seed.IndexCollectionId = collection->Label();
+        seed.DataCollectionId = collection->Label();
+        seed.Root = _P(0, EPage::DataPage);
+        seed.LevelCount = 0;
+        seed.QueueDataPages = true;
+        sharedCache.Attach(sharedCache.Sender2, collection, ECacheMode::TryKeepInMemory, { seed });
+        sharedCache.CheckFetches({});
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PendingRequests->Val(), 0);
+        UNIT_ASSERT(sharedCache.Results.empty());
+
+        sharedCache.Attach(sharedCache.Sender2, collection, ECacheMode::Regular);
+        sharedCache.Runtime.WaitFor(
+            "cancelled Keep request releases its bookkeeping",
+            [&] {
+                return sharedCache.Counters->PendingRequests->Val() == 0;
+            },
+            TDuration::Seconds(5));
+        held.pop_back();
+        auto& cache = TCache::Get();
+        UNIT_ASSERT(cache.AvailableHandleCount() != 0
+            || cache.BeginOperation().Eviction().ReclaimRegularPage());
+        sharedCache.Send(
+            sharedCache.Sender2, new TKikimrEvents::TEvWakeup(ui64(EWakeupTag::DoGCScheduled)));
+        sharedCache.CheckFetches({});
+        UNIT_ASSERT(sharedCache.Results.empty());
+    }
+
+    Y_UNIT_TEST(ResourceWaitResumesAfterHeldPagesAreReleased) {
+        TSharedPageCacheMock sharedCache;
+        sharedCache.SetLimit(2 * PAGE_TOTAL_SIZE, 0, 2 * PAGE_TOTAL_SIZE);
+        sharedCache.Request(sharedCache.Sender1, sharedCache.Collection1, { _P(0), _P(1) });
+        sharedCache.CheckFetches({ TFetch{ 20, sharedCache.Collection1, { _P(0), _P(1) } } });
+        sharedCache.Provide(sharedCache.Collection1, { _P(0), _P(1) });
+        auto held =
+            sharedCache.CheckResults({ TFetch{ 1, sharedCache.Collection1, { _P(0), _P(1) } } });
+        sharedCache.Request(sharedCache.Sender1, sharedCache.Collection1, { _P(2) });
+        sharedCache.Request(sharedCache.Sender2, sharedCache.Collection1, { _P(2) });
+        sharedCache.CheckFetches({});
+        UNIT_ASSERT(sharedCache.Results.empty());
+        held.erase(0);
+        sharedCache.CheckFetches({ TFetch{ 10, sharedCache.Collection1, { _P(2) } } });
+        sharedCache.Provide(sharedCache.Collection1, { _P(2) });
+        sharedCache.CheckResults({ TFetch{ 2, sharedCache.Collection1, { _P(2) } },
+            TFetch{ 3, sharedCache.Collection1, { _P(2) } } });
+    }
+
+    void ReviewStatsResourceWait(bool joinWaitingFetch) {
+        TSharedPageCacheMock sharedCache;
+        sharedCache.SetLimit(2 * PAGE_TOTAL_SIZE, 0, 2 * PAGE_TOTAL_SIZE);
+        sharedCache.Request(sharedCache.Sender1, sharedCache.Collection1, { _P(0), _P(1) });
+        sharedCache.CheckFetches({ TFetch{ 20, sharedCache.Collection1, { _P(0), _P(1) } } });
+        sharedCache.Provide(sharedCache.Collection1, { _P(0), _P(1) });
+        auto held =
+            sharedCache.CheckResults({ TFetch{ 1, sharedCache.Collection1, { _P(0), _P(1) } } });
+        if (joinWaitingFetch) {
+            sharedCache.Request(sharedCache.Sender1, sharedCache.Collection1, { _P(2) });
+            sharedCache.CheckFetches({});
+        }
+        auto pad = MakeIntrusive<TPagesWaitPad>();
+        pad->WorkingSetBytes = 2 * PAGE_TOTAL_SIZE;
+        pad->HasPinnedPages.store(true);
+        const ui64 cookie = sharedCache.RequestId + 1;
+        sharedCache.Request(
+            sharedCache.Sender2, sharedCache.Collection1, { _P(2) }, EPriority::Fast, 0, pad);
+        sharedCache.Runtime.WaitFor(
+            "statistics resource-pressure reply",
+            [&] {
+                return !sharedCache.Results.empty();
+            },
+            TDuration::Seconds(5));
+        UNIT_ASSERT(sharedCache.Results.front()->Get()->ResourcePressure);
+        UNIT_ASSERT(sharedCache.Results.front()->Get()->WaitPad == pad);
+        sharedCache.CheckResults(
+            { TFetch{ cookie, sharedCache.Collection1, {} } }, NKikimrProto::RACE);
+        // Release the stats attempt's pin; an unrelated owner still occupies half the budget.
+        held.erase(0);
+        if (joinWaitingFetch) {
+            sharedCache.CheckFetches({ TFetch{ 10, sharedCache.Collection1, { _P(2) } } });
+            sharedCache.Provide(sharedCache.Collection1, { _P(2) });
+            sharedCache.CheckResults({ TFetch{ 2, sharedCache.Collection1, { _P(2) } } });
+        }
+        sharedCache.Wakeup();
+        UNIT_ASSERT(sharedCache.Results.empty());
+        held.clear();
+        sharedCache.Runtime.WaitFor(
+            "statistics working-set readiness",
+            [&] {
+                return !sharedCache.Results.empty();
+            },
+            TDuration::Seconds(5));
+        UNIT_ASSERT(sharedCache.Results.front()->Get()->ResourcesReady);
+        UNIT_ASSERT(sharedCache.Results.front()->Get()->WaitPad == pad);
+        sharedCache.Results.clear();
+        sharedCache.CheckFetches({});
+    }
+
+    Y_UNIT_TEST(ReviewR11NewFetchWaitsForResources) {
+        ReviewStatsResourceWait(false);
+    }
+
+    Y_UNIT_TEST(ReviewR11JoinedFetchWaitsForResources) {
+        ReviewStatsResourceWait(true);
+    }
+
+    Y_UNIT_TEST(ResourceWaitKeepsFetchAfterOriginalRequesterUnregisters) {
+        TSharedPageCacheMock sharedCache;
+        sharedCache.SetLimit(2 * PAGE_TOTAL_SIZE, 0, 2 * PAGE_TOTAL_SIZE);
+        sharedCache.Request(sharedCache.Sender1, sharedCache.Collection1, { _P(0), _P(1) });
+        sharedCache.CheckFetches({ TFetch{ 20, sharedCache.Collection1, { _P(0), _P(1) } } });
+        sharedCache.Provide(sharedCache.Collection1, { _P(0), _P(1) });
+        auto held =
+            sharedCache.CheckResults({ TFetch{ 1, sharedCache.Collection1, { _P(0), _P(1) } } });
+
+        sharedCache.Request(sharedCache.Sender1, sharedCache.Collection1, { _P(2) });
+        sharedCache.Request(sharedCache.Sender2, sharedCache.Collection1, { _P(2) });
+        sharedCache.CheckFetches({});
+        sharedCache.Unregister(sharedCache.Sender1);
+        sharedCache.CheckResults({ TFetch{ 2, sharedCache.Collection1, {} } }, NKikimrProto::RACE);
+        sharedCache.CheckFetches({});
+        UNIT_ASSERT(sharedCache.Results.empty());
+
+        held.clear();
+        sharedCache.CheckFetches({ TFetch{ 10, sharedCache.Collection1, { _P(2) } } });
+        sharedCache.Provide(sharedCache.Collection1, { _P(2) });
+        sharedCache.CheckResults({ TFetch{ 3, sharedCache.Collection1, { _P(2) } } });
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->FailedRequests->Val(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->SucceedRequests->Val(), 2);
+    }
+
+    Y_UNIT_TEST(ResourceWaitDropsFetchAfterLastRequesterUnregisters) {
+        TSharedPageCacheMock sharedCache;
+        sharedCache.SetLimit(2 * PAGE_TOTAL_SIZE, 0, 2 * PAGE_TOTAL_SIZE);
+        sharedCache.Request(sharedCache.Sender1, sharedCache.Collection1, { _P(0), _P(1) });
+        sharedCache.CheckFetches({ TFetch{ 20, sharedCache.Collection1, { _P(0), _P(1) } } });
+        sharedCache.Provide(sharedCache.Collection1, { _P(0), _P(1) });
+        auto held =
+            sharedCache.CheckResults({ TFetch{ 1, sharedCache.Collection1, { _P(0), _P(1) } } });
+
+        sharedCache.Request(sharedCache.Sender1, sharedCache.Collection1, { _P(2) });
+        sharedCache.Request(sharedCache.Sender2, sharedCache.Collection1, { _P(2) });
+        sharedCache.CheckFetches({});
+        sharedCache.Unregister(sharedCache.Sender1);
+        sharedCache.CheckResults({ TFetch{ 2, sharedCache.Collection1, {} } }, NKikimrProto::RACE);
+        sharedCache.Unregister(sharedCache.Sender2);
+        sharedCache.CheckResults({ TFetch{ 3, sharedCache.Collection1, {} } }, NKikimrProto::RACE);
+        sharedCache.CheckFetches({});
+
+        auto* core = &NSharedCache::TCache::Get();
+        {
+            TCacheCollectionRef collection;
+            UNIT_ASSERT(core->Find(sharedCache.Collection1->Label(), collection)
+                == ECacheResultStatus::Hit);
+            TCachePageRef page;
+            UNIT_ASSERT(core->Find(collection.CacheItem(), static_cast<ui64>(_P(2).Offset), page)
+                == ECacheResultStatus::Miss);
+        }
+        held.clear();
+        sharedCache.CheckFetches({});
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PendingRequests->Val(), 0);
+    }
+
+    Y_UNIT_TEST(ResourceWaitWithNoFreeHandlesDoesNotWakeItself) {
+        TSharedPageCacheMock sharedCache(TSharedPageCacheMock::DefaultConfig(), true);
+        sharedCache.Attach(sharedCache.Sender1, sharedCache.Collection1);
+        auto& cache = TCache::Get();
+        TCacheCollectionRef collection;
+        UNIT_ASSERT(
+            cache.Find(sharedCache.Collection1->Label(), collection) == ECacheResultStatus::Hit);
+        const TPageLocation location = _P(0);
+        const TCacheHandleRequirement requirement{ sharedCache.Collection1->Label(),
+            { &location, 1 } };
+        TVector<TCacheCollectionRef> foreignCollections;
+        for (ui64 id = 100; cache.CanAllocateHandles({ &requirement, 1 }); ++id) {
+            UNIT_ASSERT(foreignCollections.size() < cache.TargetHandleCount());
+            foreignCollections.push_back(NTable::NTest::AdmitCollection(
+                cache, MakeIntrusiveConst<TPageCollectionMock>(id, 1u)));
+        }
+        for (const auto& foreign : foreignCollections) {
+            UNIT_ASSERT(cache.DetachCollection(foreign.CacheItem()));
+        }
+        UNIT_ASSERT(cache.CanReserve(PAGE_TOTAL_SIZE));
+        ui32 notifications = 0;
+        ui32 wakeups = 0;
+        auto wakeupObserver =
+            sharedCache.Runtime.AddObserver<TKikimrEvents::TEvWakeup>([&](auto& event) {
+                if (event->GetRecipientRewrite() == sharedCache.ActorId) {
+                    ++wakeups;
+                }
+            });
+        TVector<TEvResourcesAvailable::TPtr> blocked;
+        auto observer = sharedCache.Runtime.AddObserver<TEvResourcesAvailable>([&](auto& event) {
+            // Stop an accidental notification loop so the assertions can report it
+            if (++notifications > 16) {
+                blocked.push_back(std::move(event));
+            }
+        });
+        sharedCache.Request(sharedCache.Sender1, sharedCache.Collection1, { location });
+        sharedCache.Runtime.SimulateSleep(TDuration::MilliSeconds(50));
+        UNIT_ASSERT(blocked.empty());
+        UNIT_ASSERT_VALUES_EQUAL(wakeups, 0);
+        // The request's equal-limit update may notify once; the parked waiter must then stay quiet
+        const ui32 settledNotifications = notifications;
+        sharedCache.Runtime.SimulateSleep(TDuration::MilliSeconds(50));
+        UNIT_ASSERT_VALUES_EQUAL(notifications, settledNotifications);
+        UNIT_ASSERT_VALUES_EQUAL(wakeups, 0);
+        UNIT_ASSERT(sharedCache.Fetches->empty());
+        UNIT_ASSERT(sharedCache.Results.empty());
+        const ui64 generation = cache.AdmissionGeneration();
+        sharedCache.Send(sharedCache.Sender1, new TEvResourcesAvailable);
+        sharedCache.Runtime.SimulateSleep(TDuration::MilliSeconds(50));
+        UNIT_ASSERT_VALUES_EQUAL(notifications, settledNotifications + 1);
+        UNIT_ASSERT_VALUES_EQUAL(wakeups, 0);
+        UNIT_ASSERT(blocked.empty());
+        UNIT_ASSERT_VALUES_EQUAL(cache.AdmissionGeneration(), generation);
+        UNIT_ASSERT_VALUES_EQUAL(cache.ReservedBytes(), 0);
+        UNIT_ASSERT(sharedCache.Fetches->empty());
+        observer.Remove();
+        wakeupObserver.Remove();
+        foreignCollections.clear();
+        sharedCache.CheckFetches({ TFetch{ 10, sharedCache.Collection1, { location } } });
+        sharedCache.Provide(sharedCache.Collection1, { location });
+        sharedCache.CheckResults({ TFetch{ 1, sharedCache.Collection1, { location } } });
+    }
+
+    Y_UNIT_TEST(PendingResourceEventSurvivesOrdinaryRequest) {
+        TSharedPageCacheMock sharedCache;
+        sharedCache.Attach(sharedCache.Sender1, sharedCache.Collection1);
+        auto& cache = TCache::Get();
+        TCacheCollectionRef collection;
+        UNIT_ASSERT(
+            cache.Find(sharedCache.Collection1->Label(), collection) == ECacheResultStatus::Hit);
+        const TPageLocation location = _P(0);
+        const TCacheHandleRequirement requirement{ sharedCache.Collection1->Label(),
+            { &location, 1 } };
+        TVector<TCacheCollectionRef> foreignCollections;
+        for (ui64 id = 100; cache.CanAllocateHandles({ &requirement, 1 }); ++id) {
+            UNIT_ASSERT(foreignCollections.size() < cache.TargetHandleCount());
+            foreignCollections.push_back(NTable::NTest::AdmitCollection(
+                cache, MakeIntrusiveConst<TPageCollectionMock>(id, 1u)));
+        }
+        for (const auto& foreign : foreignCollections) {
+            UNIT_ASSERT(cache.DetachCollection(foreign.CacheItem()));
+        }
+        sharedCache.Request(sharedCache.Sender1, sharedCache.Collection1, { location });
+        sharedCache.Runtime.SimulateSleep(TDuration::MilliSeconds(1));
+        UNIT_ASSERT(sharedCache.Fetches->empty());
+        TVector<TEvResourcesAvailable::TPtr> resourceEvents;
+        auto observer = sharedCache.Runtime.AddObserver<TEvResourcesAvailable>([&](auto& event) {
+            resourceEvents.push_back(std::move(event));
+        });
+        UNIT_ASSERT(!foreignCollections.empty());
+        foreignCollections.pop_back();
+        sharedCache.Runtime.SimulateSleep(TDuration::MilliSeconds(1));
+        UNIT_ASSERT(!resourceEvents.empty());
+        sharedCache.Request(sharedCache.Sender1, sharedCache.Collection1, { location });
+        sharedCache.CheckFetches({ TFetch{ 10, sharedCache.Collection1, { location } } });
+        observer.Remove();
+        for (auto& event : resourceEvents) {
+            sharedCache.Runtime.Send(event.Release(), 0, /* viaActorSystem */ true);
+        }
+        resourceEvents.clear();
+        sharedCache.Runtime.SimulateSleep(TDuration::MilliSeconds(1));
+        sharedCache.CheckFetches({});
+        sharedCache.Provide(sharedCache.Collection1, { location });
+        sharedCache.CheckResults({ TFetch{ 1, sharedCache.Collection1, { location } },
+            TFetch{ 2, sharedCache.Collection1, { location } } });
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PendingRequests->Val(), 0);
+    }
+
+    Y_UNIT_TEST(ResourceWaitSharedFetchPostponesPinnedTransactionOnce) {
+        TSharedPageCacheMock sharedCache;
+        sharedCache.SetLimit(3 * PAGE_TOTAL_SIZE, 0, 3 * PAGE_TOTAL_SIZE);
+        sharedCache.Request(sharedCache.Sender1, sharedCache.Collection1, { _P(0), _P(1), _P(4) });
+        sharedCache.CheckFetches(
+            { TFetch{ 30, sharedCache.Collection1, { _P(0), _P(1), _P(4) } } });
+        sharedCache.Provide(sharedCache.Collection1, { _P(0), _P(1), _P(4) });
+        auto held = sharedCache.CheckResults(
+            { TFetch{ 1, sharedCache.Collection1, { _P(0), _P(1), _P(4) } } });
+
+        // The fetch owner has no transaction pad; another transaction joins both blocked fetches.
+        sharedCache.Request(sharedCache.Sender1, sharedCache.Collection1, { _P(2), _P(3) });
+        {
+            auto* core = &NSharedCache::TCache::Get();
+            TCacheCollectionRef collection;
+            UNIT_ASSERT(core->Find(sharedCache.Collection1->Label(), collection)
+                == ECacheResultStatus::Hit);
+            TCachePageRequest producer(_P(2), MakeIntrusive<TPageFetchWaiter>());
+            UNIT_ASSERT(core->FindOrInsertBatch(collection.CacheItem(), { &producer, 1 }));
+            UNIT_ASSERT(producer.Status() == ECacheResultStatus::Pending);
+        }
+        TIntrusivePtr<TPagesWaitPad> pinnedPad = new TPagesWaitPad;
+        pinnedPad->PendingRequests = 1;
+        pinnedPad->WorkingSetBytes = 3 * PAGE_TOTAL_SIZE;
+        pinnedPad->HasPinnedPages.store(true);
+        sharedCache.Request(sharedCache.Sender2, sharedCache.Collection1, { _P(2), _P(3) },
+            EPriority::Fast, 0, pinnedPad);
+        sharedCache.Runtime.WaitFor(
+            "shared-fetch transaction pressure",
+            [&] {
+                return sharedCache.Results.size() == 1;
+            },
+            TDuration::Seconds(5));
+        UNIT_ASSERT(sharedCache.Results.front()->Get()->ResourcePressure);
+        UNIT_ASSERT(sharedCache.Results.front()->Get()->WaitPad == pinnedPad);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Results.front()->Get()->Cookie, 3);
+        UNIT_ASSERT(pinnedPad->PostponedForResources);
+        sharedCache.Results.clear();
+
+        TIntrusivePtr<TPagesWaitPad> unpinnedPad = new TPagesWaitPad;
+        unpinnedPad->PendingRequests = 1;
+        unpinnedPad->WorkingSetBytes = 2 * PAGE_TOTAL_SIZE;
+        sharedCache.Request(sharedCache.Sender1, sharedCache.Collection1, { _P(2), _P(3) },
+            EPriority::Fast, 0, unpinnedPad);
+        sharedCache.CheckFetches({});
+        UNIT_ASSERT(sharedCache.Results.empty());
+        UNIT_ASSERT(!unpinnedPad->PostponedForResources);
+
+        held.clear();
+        sharedCache.CheckFetches({ TFetch{ 20, sharedCache.Collection1, { _P(2), _P(3) } } });
+        sharedCache.Provide(sharedCache.Collection1, { _P(2), _P(3) });
+        // Working-set readiness can arrive before either fetch completion
+        sharedCache.Runtime.WaitFor(
+            "shared-fetch replies and working-set readiness",
+            [&] {
+                return sharedCache.Results.size() >= 3;
+            },
+            TDuration::Seconds(5));
+        ui32 readinessReplies = 0;
+        for (auto reply = sharedCache.Results.begin(); reply != sharedCache.Results.end();) {
+            const auto& result = *(*reply)->Get();
+            if (!result.ResourcesReady) {
+                ++reply;
+                continue;
+            }
+            UNIT_ASSERT_VALUES_EQUAL(result.Status, NKikimrProto::OK);
+            UNIT_ASSERT_VALUES_EQUAL(result.Cookie, 3);
+            UNIT_ASSERT(result.WaitPad == pinnedPad);
+            UNIT_ASSERT(result.Pages.empty());
+            ++readinessReplies;
+            reply = sharedCache.Results.erase(reply);
+        }
+        UNIT_ASSERT_VALUES_EQUAL(readinessReplies, 1);
+        sharedCache.CheckResults({ TFetch{ 2, sharedCache.Collection1, { _P(2), _P(3) } },
+            TFetch{ 4, sharedCache.Collection1, { _P(2), _P(3) } } });
+        sharedCache.CheckFetches({});
+        UNIT_ASSERT(sharedCache.Results.empty());
+    }
+
+    Y_UNIT_TEST(ResourceWaitPartialBatchPublishesPinnedPages) {
+        TSharedPageCacheMock sharedCache;
+        sharedCache.SetLimit(2 * PAGE_TOTAL_SIZE, 0, 2 * PAGE_TOTAL_SIZE);
+        sharedCache.Request(sharedCache.Sender1, sharedCache.Collection1, { _P(0), _P(1) });
+        sharedCache.CheckFetches({ TFetch{ 20, sharedCache.Collection1, { _P(0), _P(1) } } });
+        sharedCache.Provide(sharedCache.Collection1, { _P(0), _P(1) });
+        auto held =
+            sharedCache.CheckResults({ TFetch{ 1, sharedCache.Collection1, { _P(0), _P(1) } } });
+
+        TIntrusivePtr<TPagesWaitPad> pad = new TPagesWaitPad;
+        pad->PendingRequests = 1;
+        pad->WorkingSetBytes = 2 * PAGE_TOTAL_SIZE;
+        UNIT_ASSERT(!pad->HasPinnedPages.load());
+        // The cached page is retained by the completion while the other page waits for memory.
+        sharedCache.Request(sharedCache.Sender1, sharedCache.Collection1, { _P(0), _P(2) },
+            EPriority::Fast, 0, pad);
+        sharedCache.Runtime.WaitFor(
+            "partial batch releases its ready page under pressure",
+            [&] {
+                return sharedCache.Results.size() == 1;
+            },
+            TDuration::Seconds(5));
+        UNIT_ASSERT(pad->HasPinnedPages.load());
+        UNIT_ASSERT(pad->PostponedForResources);
+        UNIT_ASSERT(sharedCache.Results.front()->Get()->ResourcePressure);
+        UNIT_ASSERT(sharedCache.Results.front()->Get()->WaitPad == pad);
+        UNIT_ASSERT(sharedCache.Results.front()->Get()->Pages.empty());
+        sharedCache.Results.clear();
+        sharedCache.CheckFetches({});
+
+        held.clear();
+        sharedCache.Runtime.WaitFor(
+            "partial-batch working-set room",
+            [&] {
+                return sharedCache.Results.size() == 1;
+            },
+            TDuration::Seconds(5));
+        UNIT_ASSERT(sharedCache.Results.front()->Get()->ResourcesReady);
+        UNIT_ASSERT(sharedCache.Results.front()->Get()->WaitPad == pad);
+        sharedCache.Results.clear();
+        sharedCache.CheckFetches({});
+    }
+
+    Y_UNIT_TEST(ReviewR14StickyPartialBatchesResumeAfterDemotion) {
+        TSharedPageCacheMock sharedCache(TSharedPageCacheMock::DefaultConfig(), true);
+        sharedCache.SetLimit(0, 0, 2 * PAGE_TOTAL_SIZE);
+        sharedCache.Attach(
+            sharedCache.Sender1, sharedCache.Collection1, ECacheMode::Sticky, {}, true);
+        sharedCache.Request(sharedCache.Sender1, sharedCache.Collection1, { _P(0), _P(1) });
+        sharedCache.CheckFetches({ TFetch{ 20, sharedCache.Collection1, { _P(0), _P(1) } } });
+        sharedCache.Provide(sharedCache.Collection1, { _P(0), _P(1) });
+        auto held =
+            sharedCache.CheckResults({ TFetch{ 1, sharedCache.Collection1, { _P(0), _P(1) } } });
+        UNIT_ASSERT(held.at(0).IsSticky());
+        UNIT_ASSERT(held.at(1).IsSticky());
+        held.clear();
+
+        auto firstPad = MakeIntrusive<TPagesWaitPad>();
+        auto secondPad = MakeIntrusive<TPagesWaitPad>();
+        for (const auto& pad : { firstPad, secondPad }) {
+            pad->PendingRequests = 1;
+            pad->WorkingSetBytes = 2 * PAGE_TOTAL_SIZE;
+            UNIT_ASSERT(!pad->HasPinnedPages.load());
+        }
+        // Each attempt fits alone; together their partial Sticky hits block both missing pages.
+        sharedCache.Request(sharedCache.Sender1, sharedCache.Collection1, { _P(0), _P(2) },
+            EPriority::Fast, 0, firstPad);
+        sharedCache.Request(sharedCache.Sender2, sharedCache.Collection1, { _P(1), _P(3) },
+            EPriority::Fast, 0, secondPad);
+        sharedCache.Runtime.WaitFor(
+            "Sticky partial batches release their pins",
+            [&] {
+                return sharedCache.Results.size() == 2;
+            },
+            TDuration::Seconds(5));
+        for (const auto& result : sharedCache.Results) {
+            const auto& pad = result->Get()->WaitPad;
+            UNIT_ASSERT(pad == firstPad || pad == secondPad);
+            UNIT_ASSERT(pad->HasPinnedPages.load());
+            UNIT_ASSERT(pad->PostponedForResources);
+            UNIT_ASSERT(result->Get()->ResourcePressure);
+            UNIT_ASSERT(!result->Get()->ResourcesReady);
+        }
+        sharedCache.CheckResults(
+            { TFetch{ 2, sharedCache.Collection1, {} }, TFetch{ 3, sharedCache.Collection1, {} } },
+            NKikimrProto::RACE);
+        sharedCache.CheckFetches({});
+        UNIT_ASSERT(sharedCache.Results.empty());
+        UNIT_ASSERT_VALUES_EQUAL(TCache::Get().StickyBytes(), 2 * PAGE_TOTAL_SIZE);
+
+        sharedCache.Attach(sharedCache.Sender1, sharedCache.Collection1, ECacheMode::Regular);
+        sharedCache.Runtime.WaitFor(
+            "both attempts resume after Sticky demotion",
+            [&] {
+                return sharedCache.Results.size() == 2;
+            },
+            TDuration::Seconds(5));
+        for (const auto& pad : { firstPad, secondPad }) {
+            ui32 replies = 0;
+            for (const auto& result : sharedCache.Results) {
+                UNIT_ASSERT_VALUES_EQUAL(result->Get()->Status, NKikimrProto::OK);
+                UNIT_ASSERT(result->Get()->ResourcesReady);
+                UNIT_ASSERT(!result->Get()->ResourcePressure);
+                UNIT_ASSERT(result->Get()->Pages.empty());
+                replies += result->Get()->WaitPad == pad;
+            }
+            UNIT_ASSERT_VALUES_EQUAL(replies, 1);
+        }
+        sharedCache.Results.clear();
+
+        // Readiness is advisory: finish one retry and release its pins before running the other.
+        for (ui32 index = 0; index < 2; ++index) {
+            const TVector<TPageLocation> pages{ _P(index), _P(index + 2) };
+            sharedCache.Request(
+                index ? sharedCache.Sender2 : sharedCache.Sender1, sharedCache.Collection1, pages);
+            sharedCache.CheckFetches({ TFetch{ 20, sharedCache.Collection1, pages } });
+            sharedCache.Provide(sharedCache.Collection1, pages);
+            auto loaded =
+                sharedCache.CheckResults({ TFetch{ 4 + index, sharedCache.Collection1, pages } });
+            UNIT_ASSERT_VALUES_EQUAL(loaded.size(), 2);
+        }
+    }
+
+    Y_UNIT_TEST(ResourceWaitReportsTransactionPinsWithoutStorageFailure) {
+        TSharedPageCacheMock sharedCache;
+        sharedCache.SetLimit(2 * PAGE_TOTAL_SIZE, 0, 2 * PAGE_TOTAL_SIZE);
+        sharedCache.Request(sharedCache.Sender1, sharedCache.Collection1, { _P(0), _P(1) });
+        sharedCache.CheckFetches({ TFetch{ 20, sharedCache.Collection1, { _P(0), _P(1) } } });
+        sharedCache.Provide(sharedCache.Collection1, { _P(0), _P(1) });
+        auto held =
+            sharedCache.CheckResults({ TFetch{ 1, sharedCache.Collection1, { _P(0), _P(1) } } });
+        TIntrusivePtr<TPagesWaitPad> pad = new TPagesWaitPad;
+        pad->PendingRequests = 2;
+        pad->WorkingSetBytes = 2 * PAGE_TOTAL_SIZE;
+        pad->HasPinnedPages.store(true);
+        sharedCache.Request(
+            sharedCache.Sender1, sharedCache.Collection1, { _P(2) }, EPriority::Fast, 0, pad);
+        sharedCache.Runtime.WaitFor(
+            "transaction resource response",
+            [&] {
+                return sharedCache.Results.size() == 1;
+            },
+            TDuration::Seconds(5));
+        const auto* result = sharedCache.Results.front()->Get();
+        UNIT_ASSERT(result->ResourcePressure);
+        UNIT_ASSERT(result->WaitPad == pad);
+        UNIT_ASSERT(result->Pages.empty());
+        UNIT_ASSERT_VALUES_EQUAL(result->Status, NKikimrProto::RACE);
+        sharedCache.Results.clear();
+        // A request sent by the executor before it saw the pressure reply can arrive late.
+        sharedCache.Request(
+            sharedCache.Sender1, sharedCache.Collection1, { _P(2) }, EPriority::Fast, 0, pad);
+        sharedCache.Runtime.WaitFor(
+            "late request belongs to postponed attempt",
+            [&] {
+                return sharedCache.Results.size() == 1;
+            },
+            TDuration::Seconds(5));
+        UNIT_ASSERT(sharedCache.Results.front()->Get()->ResourcePressure);
+        sharedCache.Results.clear();
+        sharedCache.CheckFetches({});
+        UNIT_ASSERT(sharedCache.Results.empty());
+        held.erase(0);
+        sharedCache.CheckFetches({});
+        UNIT_ASSERT(sharedCache.Results.empty());
+        held.clear();
+        sharedCache.Runtime.WaitFor(
+            "transaction working set room",
+            [&] {
+                return sharedCache.Results.size() == 1;
+            },
+            TDuration::Seconds(5));
+        UNIT_ASSERT(sharedCache.Results.front()->Get()->ResourcesReady);
+        UNIT_ASSERT(sharedCache.Results.front()->Get()->WaitPad == pad);
+        sharedCache.CheckFetches({});
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Results.size(), 1);
+        sharedCache.Results.clear();
+    }
 }
 
 } // namespace NKikimr::NSharedCache
