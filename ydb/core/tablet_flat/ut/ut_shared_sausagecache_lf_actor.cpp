@@ -4438,6 +4438,701 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
         UNIT_ASSERT_VALUES_EQUAL(sharedCache.Results.size(), 1);
         sharedCache.Results.clear();
     }
+
+    Y_UNIT_TEST(Request_Failed) {
+        TSharedPageCacheMock sharedCache;
+
+        sharedCache.Request(sharedCache.Sender1, sharedCache.Collection1, { _P(1), _P(2) });
+        sharedCache.Request(sharedCache.Sender2, sharedCache.Collection1, { _P(1), _P(2) });
+        sharedCache.Request(sharedCache.Sender1, sharedCache.Collection2, { _P(3) });
+        sharedCache.CheckFetches({ TFetch{ 20, sharedCache.Collection1, { _P(1), _P(2) } },
+            TFetch{ 10, sharedCache.Collection2, { _P(3) } } });
+        sharedCache.Fail(sharedCache.Collection1, { _P(1), _P(2) });
+        sharedCache.CheckResults(
+            { TFetch{ 1, sharedCache.Collection1, {} }, TFetch{ 2, sharedCache.Collection1, {} } },
+            NKikimrProto::ERROR);
+        sharedCache.Provide(sharedCache.Collection2, { _P(3) });
+        sharedCache.CheckResults({ TFetch{ 3, sharedCache.Collection2, { _P(3) } } });
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->LoadInFlyPages->Val(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PendingRequests->Val(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->FailedRequests->Val(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->SucceedRequests->Val(), 1);
+    }
+
+    Y_UNIT_TEST(Request_Queue) {
+        TSharedPageCacheMock sharedCache;
+
+        sharedCache.Request(sharedCache.Sender1, sharedCache.Collection1,
+            { _P(1), _P(2), _P(3), _P(4), _P(5) }, EPriority::Bkgr);
+        sharedCache.Request(
+            sharedCache.Sender2, sharedCache.Collection2, { _P(1), _P(2), _P(3) }, EPriority::Bkgr);
+        sharedCache.CheckFetches({ TFetch{ 20, sharedCache.Collection1, { _P(1), _P(2) } } });
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->LoadInFlyPages->Val(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->CacheMissPages->Val(), 8);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PendingRequests->Val(), 2);
+
+        sharedCache.Provide(sharedCache.Collection1, { _P(1), _P(2) }, ASYNC_QUEUE_COOKIE);
+        sharedCache.CheckFetches({ TFetch{ 20, sharedCache.Collection1, { _P(3), _P(4) } } });
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->LoadInFlyPages->Val(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PendingRequests->Val(), 2);
+
+        sharedCache.Provide(sharedCache.Collection1, { _P(3), _P(4) }, ASYNC_QUEUE_COOKIE);
+        sharedCache.CheckFetches({
+            // TODO: shouldn't we finish with Collection1 page 5?
+            TFetch{ 20, sharedCache.Collection2, { _P(1), _P(2) } },
+        });
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->LoadInFlyPages->Val(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PendingRequests->Val(), 2);
+
+        sharedCache.Provide(sharedCache.Collection2, { _P(1), _P(2) }, ASYNC_QUEUE_COOKIE);
+        sharedCache.CheckFetches({
+            TFetch{ 10, sharedCache.Collection2, { _P(3) } },
+            TFetch{ 10, sharedCache.Collection1, { _P(5) } },
+        });
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->LoadInFlyPages->Val(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PendingRequests->Val(), 2);
+
+        sharedCache.Provide(sharedCache.Collection2, { _P(3) });
+        sharedCache.Provide(sharedCache.Collection1, { _P(5) });
+        sharedCache.CheckResults({ TFetch{ 2, sharedCache.Collection2, { _P(1), _P(2), _P(3) } },
+            TFetch{ 1, sharedCache.Collection1, { _P(1), _P(2), _P(3), _P(4), _P(5) } } });
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->LoadInFlyPages->Val(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PendingRequests->Val(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->SucceedRequests->Val(), 2);
+    }
+
+    Y_UNIT_TEST(Request_Queue_Failed) {
+        TSharedPageCacheMock sharedCache;
+
+        sharedCache.Request(
+            sharedCache.Sender1, sharedCache.Collection1, { _P(1), _P(2), _P(3) }, EPriority::Bkgr);
+        sharedCache.Request(
+            sharedCache.Sender1, sharedCache.Collection2, { _P(4) }, EPriority::Bkgr);
+        sharedCache.CheckFetches({ TFetch{ 20, sharedCache.Collection1, { _P(1), _P(2) } } });
+        sharedCache.Fail(sharedCache.Collection1, { _P(1), _P(2) });
+        sharedCache.CheckResults({ TFetch{ 1, sharedCache.Collection1, {} } }, NKikimrProto::ERROR);
+        sharedCache.CheckFetches({ TFetch{ 10, sharedCache.Collection2, { _P(4) } } });
+        sharedCache.Provide(sharedCache.Collection2, { _P(4) });
+        sharedCache.CheckResults({ TFetch{ 2, sharedCache.Collection2, { _P(4) } } });
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->LoadInFlyPages->Val(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PendingRequests->Val(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->FailedRequests->Val(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->SucceedRequests->Val(), 1);
+    }
+
+    Y_UNIT_TEST(Request_Queue_Fast) {
+        TSharedPageCacheMock sharedCache;
+
+        sharedCache.Request(sharedCache.Sender1, sharedCache.Collection1,
+            { _P(1), _P(2), _P(3), _P(4), _P(5) }, EPriority::Bkgr);
+        sharedCache.CheckFetches({ TFetch{ 20, sharedCache.Collection1, { _P(1), _P(2) } } });
+        sharedCache.Request(sharedCache.Sender1, sharedCache.Collection1,
+            { _P(1), _P(2), _P(3), _P(4), _P(6) }, EPriority::Fast);
+        sharedCache.CheckFetches(
+            { TFetch{ 30, sharedCache.Collection1, { _P(3), _P(4), _P(6) } } });
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->LoadInFlyPages->Val(), 5);
+        sharedCache.Provide(sharedCache.Collection1, { _P(3), _P(4), _P(6) });
+        sharedCache.CheckResults({});
+
+        sharedCache.Provide(sharedCache.Collection1, { _P(1), _P(2) });
+        sharedCache.CheckFetches({ TFetch{ 10, sharedCache.Collection1, { _P(5) } } });
+        sharedCache.CheckResults(
+            { TFetch{ 2, sharedCache.Collection1, { _P(1), _P(2), _P(3), _P(4), _P(6) } } });
+
+        sharedCache.Provide(sharedCache.Collection1, { _P(5) });
+        sharedCache.CheckResults(
+            { TFetch{ 1, sharedCache.Collection1, { _P(1), _P(2), _P(3), _P(4), _P(5) } } });
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->LoadInFlyPages->Val(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PendingRequests->Val(), 0);
+    }
+
+    Y_UNIT_TEST(Request_Sequential) {
+        TSharedPageCacheMock sharedCache;
+
+        {
+            sharedCache.Request(
+                sharedCache.Sender1, sharedCache.Collection1, { _P(1), _P(2), _P(3) });
+            sharedCache.CheckFetches(
+                { TFetch{ 30, sharedCache.Collection1, { _P(1), _P(2), _P(3) } } });
+
+            UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->CacheMissPages->Val(), 3);
+            UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PendingRequests->Val(), 1);
+
+            sharedCache.Provide(sharedCache.Collection1, { _P(1), _P(2), _P(3) });
+            sharedCache.CheckResults(
+                { TFetch{ 1, sharedCache.Collection1, { _P(1), _P(2), _P(3) } } });
+
+            UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PendingRequests->Val(), 0);
+        }
+
+        {
+            sharedCache.Request(sharedCache.Sender2, sharedCache.Collection2, { _P(1), _P(2) });
+            sharedCache.CheckFetches({ TFetch{ 20, sharedCache.Collection2, { _P(1), _P(2) } } });
+
+            UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->CacheMissPages->Val(), 5);
+            UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PendingRequests->Val(), 1);
+
+            sharedCache.Provide(sharedCache.Collection2, { _P(1), _P(2) });
+            sharedCache.CheckResults({ TFetch{ 2, sharedCache.Collection2, { _P(1), _P(2) } } });
+
+            UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PendingRequests->Val(), 0);
+        }
+    }
+
+    Y_UNIT_TEST(Request_Cached) {
+        TSharedPageCacheMock sharedCache;
+        TVector<TPageLocation> pages;
+        for (TPageId pageId : xrange(1, 8)) {
+            pages.push_back(_P(pageId));
+        }
+        sharedCache.Request(sharedCache.Sender1, sharedCache.Collection1, pages);
+        sharedCache.CheckFetches({ TFetch{ 70, sharedCache.Collection1, pages } });
+
+        sharedCache.Provide(sharedCache.Collection1, pages);
+        sharedCache.CheckResults({ TFetch{ 1, sharedCache.Collection1, pages } });
+        sharedCache.Request(sharedCache.Sender1, sharedCache.Collection1, pages);
+        sharedCache.CheckFetches({});
+        sharedCache.CheckResults({ TFetch{ 2, sharedCache.Collection1, pages } });
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->CacheMissPages->Val(), 7);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->CacheHitPages->Val(), 7);
+    }
+
+    Y_UNIT_TEST(Request_Different_Collections) {
+        TSharedPageCacheMock sharedCache;
+
+        sharedCache.Request(sharedCache.Sender1, sharedCache.Collection1, { _P(1), _P(2), _P(3) });
+        sharedCache.Request(sharedCache.Sender2, sharedCache.Collection2, { _P(1), _P(2) });
+
+        sharedCache.CheckFetches({ TFetch{ 30, sharedCache.Collection1, { _P(1), _P(2), _P(3) } },
+            TFetch{ 20, sharedCache.Collection2, { _P(1), _P(2) } } });
+
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->CacheMissPages->Val(), 5);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PendingRequests->Val(), 2);
+
+        sharedCache.Provide(sharedCache.Collection1, { _P(1), _P(2), _P(3) });
+        sharedCache.Provide(sharedCache.Collection2, { _P(1), _P(2) });
+
+        sharedCache.CheckResults({ TFetch{ 1, sharedCache.Collection1, { _P(1), _P(2), _P(3) } },
+            TFetch{ 2, sharedCache.Collection2, { _P(1), _P(2) } } });
+    }
+
+    Y_UNIT_TEST(Request_Different_Pages) {
+        TSharedPageCacheMock sharedCache;
+
+        sharedCache.Request(sharedCache.Sender1, sharedCache.Collection1, { _P(1), _P(2), _P(3) });
+        sharedCache.Request(sharedCache.Sender2, sharedCache.Collection1, { _P(4), _P(5) });
+
+        sharedCache.CheckFetches({ TFetch{ 30, sharedCache.Collection1, { _P(1), _P(2), _P(3) } },
+            TFetch{ 20, sharedCache.Collection1, { _P(4), _P(5) } } });
+
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->CacheMissPages->Val(), 5);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PendingRequests->Val(), 2);
+
+        sharedCache.Provide(sharedCache.Collection1, { _P(1), _P(2), _P(3) });
+        sharedCache.Provide(sharedCache.Collection1, { _P(4), _P(5) });
+
+        sharedCache.CheckResults({ TFetch{ 1, sharedCache.Collection1, { _P(1), _P(2), _P(3) } },
+            TFetch{ 2, sharedCache.Collection1, { _P(4), _P(5) } } });
+    }
+
+    Y_UNIT_TEST(Request_Different_Pages_Reversed) {
+        TSharedPageCacheMock sharedCache;
+
+        sharedCache.Request(sharedCache.Sender1, sharedCache.Collection1, { _P(1), _P(2), _P(3) });
+        sharedCache.Request(sharedCache.Sender2, sharedCache.Collection1, { _P(4), _P(5) });
+
+        sharedCache.CheckFetches({ TFetch{ 30, sharedCache.Collection1, { _P(1), _P(2), _P(3) } },
+            TFetch{ 20, sharedCache.Collection1, { _P(4), _P(5) } } });
+
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->CacheMissPages->Val(), 5);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PendingRequests->Val(), 2);
+
+        sharedCache.Provide(sharedCache.Collection1, { _P(4), _P(5) });
+        sharedCache.Provide(sharedCache.Collection1, { _P(1), _P(2), _P(3) });
+
+        sharedCache.CheckResults({ TFetch{ 2, sharedCache.Collection1, { _P(4), _P(5) } },
+            TFetch{ 1, sharedCache.Collection1, { _P(1), _P(2), _P(3) } } });
+    }
+
+    Y_UNIT_TEST(Request_Subset) {
+        TSharedPageCacheMock sharedCache;
+
+        sharedCache.Request(sharedCache.Sender1, sharedCache.Collection1, { _P(1), _P(2), _P(3) });
+        sharedCache.Request(sharedCache.Sender2, sharedCache.Collection1, { _P(1), _P(2) });
+
+        sharedCache.CheckFetches(
+            { TFetch{ 30, sharedCache.Collection1, { _P(1), _P(2), _P(3) } } });
+
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->CacheMissPages->Val(), 5);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PendingRequests->Val(), 2);
+
+        sharedCache.Provide(sharedCache.Collection1, { _P(1), _P(2), _P(3) });
+
+        sharedCache.CheckResults({ TFetch{ 1, sharedCache.Collection1, { _P(1), _P(2), _P(3) } },
+            TFetch{ 2, sharedCache.Collection1, { _P(1), _P(2) } } });
+    }
+
+    Y_UNIT_TEST(Request_Subset_Shuffled) {
+        TSharedPageCacheMock sharedCache;
+
+        sharedCache.Request(sharedCache.Sender1, sharedCache.Collection1, { _P(1), _P(2), _P(3) });
+        sharedCache.Request(sharedCache.Sender2, sharedCache.Collection1, { _P(3), _P(1) });
+
+        sharedCache.CheckFetches(
+            { TFetch{ 30, sharedCache.Collection1, { _P(1), _P(2), _P(3) } } });
+
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->CacheMissPages->Val(), 5);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PendingRequests->Val(), 2);
+
+        sharedCache.Provide(sharedCache.Collection1, { _P(1), _P(2), _P(3) });
+
+        sharedCache.CheckResults({ TFetch{ 1, sharedCache.Collection1, { _P(1), _P(2), _P(3) } },
+            TFetch{ 2, sharedCache.Collection1, { _P(3), _P(1) } } });
+    }
+
+    Y_UNIT_TEST(Request_Superset) {
+        TSharedPageCacheMock sharedCache;
+
+        sharedCache.Request(sharedCache.Sender1, sharedCache.Collection1, { _P(1), _P(2), _P(3) });
+        sharedCache.Request(
+            sharedCache.Sender2, sharedCache.Collection1, { _P(1), _P(2), _P(3), _P(4) });
+
+        sharedCache.CheckFetches({ TFetch{ 30, sharedCache.Collection1, { _P(1), _P(2), _P(3) } },
+            TFetch{ 10, sharedCache.Collection1, { _P(4) } } });
+
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->CacheMissPages->Val(), 7);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PendingRequests->Val(), 2);
+
+        sharedCache.Provide(sharedCache.Collection1, { _P(1), _P(2), _P(3) });
+        sharedCache.Provide(sharedCache.Collection1, { _P(4) });
+
+        sharedCache.CheckResults({ TFetch{ 1, sharedCache.Collection1, { _P(1), _P(2), _P(3) } },
+            TFetch{ 2, sharedCache.Collection1, { _P(1), _P(2), _P(3), _P(4) } } });
+    }
+
+    Y_UNIT_TEST(Request_Superset_Reversed) {
+        TSharedPageCacheMock sharedCache;
+
+        sharedCache.Request(sharedCache.Sender1, sharedCache.Collection1, { _P(1), _P(2), _P(3) });
+        sharedCache.Request(
+            sharedCache.Sender2, sharedCache.Collection1, { _P(1), _P(2), _P(3), _P(4) });
+
+        sharedCache.CheckFetches({ TFetch{ 30, sharedCache.Collection1, { _P(1), _P(2), _P(3) } },
+            TFetch{ 10, sharedCache.Collection1, { _P(4) } } });
+
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->CacheMissPages->Val(), 7);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PendingRequests->Val(), 2);
+
+        sharedCache.Provide(sharedCache.Collection1, { _P(4) });
+        sharedCache.Provide(sharedCache.Collection1, { _P(1), _P(2), _P(3) });
+
+        sharedCache.CheckResults({ TFetch{ 1, sharedCache.Collection1, { _P(1), _P(2), _P(3) } },
+            TFetch{ 2, sharedCache.Collection1, { _P(1), _P(2), _P(3), _P(4) } } });
+    }
+
+    Y_UNIT_TEST(Request_Crossing) {
+        TSharedPageCacheMock sharedCache;
+
+        sharedCache.Request(sharedCache.Sender1, sharedCache.Collection1, { _P(1), _P(2), _P(3) });
+        sharedCache.Request(sharedCache.Sender2, sharedCache.Collection1, { _P(3), _P(4) });
+
+        sharedCache.CheckFetches({ TFetch{ 30, sharedCache.Collection1, { _P(1), _P(2), _P(3) } },
+            TFetch{ 10, sharedCache.Collection1, { _P(4) } } });
+
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->CacheMissPages->Val(), 5);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PendingRequests->Val(), 2);
+
+        sharedCache.Provide(sharedCache.Collection1, { _P(1), _P(2), _P(3) });
+        sharedCache.Provide(sharedCache.Collection1, { _P(4) });
+
+        sharedCache.CheckResults({ TFetch{ 1, sharedCache.Collection1, { _P(1), _P(2), _P(3) } },
+            TFetch{ 2, sharedCache.Collection1, { _P(3), _P(4) } } });
+    }
+
+    Y_UNIT_TEST(Request_Crossing_Reversed) {
+        TSharedPageCacheMock sharedCache;
+
+        sharedCache.Request(sharedCache.Sender1, sharedCache.Collection1, { _P(1), _P(2), _P(3) });
+        sharedCache.Request(sharedCache.Sender2, sharedCache.Collection1, { _P(3), _P(4) });
+
+        sharedCache.CheckFetches({ TFetch{ 30, sharedCache.Collection1, { _P(1), _P(2), _P(3) } },
+            TFetch{ 10, sharedCache.Collection1, { _P(4) } } });
+
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->CacheMissPages->Val(), 5);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PendingRequests->Val(), 2);
+
+        sharedCache.Provide(sharedCache.Collection1, { _P(4) });
+        sharedCache.Provide(sharedCache.Collection1, { _P(1), _P(2), _P(3) });
+
+        sharedCache.CheckResults({ TFetch{ 1, sharedCache.Collection1, { _P(1), _P(2), _P(3) } },
+            TFetch{ 2, sharedCache.Collection1, { _P(3), _P(4) } } });
+    }
+
+    Y_UNIT_TEST(Request_Crossing_Shuffled) {
+        TSharedPageCacheMock sharedCache;
+
+        sharedCache.Request(sharedCache.Sender1, sharedCache.Collection1, { _P(1), _P(2), _P(3) });
+        sharedCache.Request(sharedCache.Sender2, sharedCache.Collection1, { _P(4), _P(3) });
+
+        sharedCache.CheckFetches({ TFetch{ 30, sharedCache.Collection1, { _P(1), _P(2), _P(3) } },
+            TFetch{ 10, sharedCache.Collection1, { _P(4) } } });
+
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->CacheMissPages->Val(), 5);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PendingRequests->Val(), 2);
+
+        sharedCache.Provide(sharedCache.Collection1, { _P(1), _P(2), _P(3) });
+        sharedCache.Provide(sharedCache.Collection1, { _P(4) });
+
+        sharedCache.CheckResults({ TFetch{ 1, sharedCache.Collection1, { _P(1), _P(2), _P(3) } },
+            TFetch{ 2, sharedCache.Collection1, { _P(4), _P(3) } } });
+    }
+
+    Y_UNIT_TEST(Attach_Basics) {
+        TSharedPageCacheMock sharedCache;
+
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PageCollections->Val(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->Owners->Val(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PageCollectionOwners->Val(), 0);
+
+        sharedCache.Attach(sharedCache.Sender1, sharedCache.Collection1);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PageCollections->Val(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->Owners->Val(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PageCollectionOwners->Val(), 1);
+
+        // call again
+        sharedCache.Attach(sharedCache.Sender1, sharedCache.Collection1);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PageCollections->Val(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->Owners->Val(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PageCollectionOwners->Val(), 1);
+
+        sharedCache.Attach(sharedCache.Sender1, sharedCache.Collection2);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PageCollections->Val(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->Owners->Val(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PageCollectionOwners->Val(), 2);
+
+        sharedCache.Attach(sharedCache.Sender2, sharedCache.Collection2);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PageCollections->Val(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->Owners->Val(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PageCollectionOwners->Val(), 3);
+
+        sharedCache.Attach(sharedCache.Sender2, sharedCache.Collection1);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PageCollections->Val(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->Owners->Val(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PageCollectionOwners->Val(), 4);
+    }
+
+    Y_UNIT_TEST(Attach_Request) {
+        TSharedPageCacheMock sharedCache;
+
+        sharedCache.Request(sharedCache.Sender1, sharedCache.Collection1, { _P(1), _P(2), _P(3) });
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PageCollections->Val(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->Owners->Val(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PageCollectionOwners->Val(), 1);
+
+        sharedCache.Request(sharedCache.Sender1, sharedCache.Collection1, { _P(1), _P(2), _P(3) });
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PageCollections->Val(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->Owners->Val(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PageCollectionOwners->Val(), 1);
+
+        sharedCache.Request(sharedCache.Sender1, sharedCache.Collection2, { _P(1), _P(2), _P(3) });
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PageCollections->Val(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->Owners->Val(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PageCollectionOwners->Val(), 2);
+    }
+
+    Y_UNIT_TEST(Detach_Basics) {
+        TSharedPageCacheMock sharedCache;
+
+        sharedCache.Attach(sharedCache.Sender1, sharedCache.Collection1);
+        sharedCache.Attach(sharedCache.Sender1, sharedCache.Collection2);
+        sharedCache.Attach(sharedCache.Sender2, sharedCache.Collection2);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PageCollections->Val(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->Owners->Val(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PageCollectionOwners->Val(), 3);
+
+        sharedCache.Detach(sharedCache.Sender1, sharedCache.Collection2);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PageCollections->Val(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->Owners->Val(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PageCollectionOwners->Val(), 2);
+
+        // call again
+        sharedCache.Detach(sharedCache.Sender1, sharedCache.Collection2);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PageCollections->Val(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->Owners->Val(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PageCollectionOwners->Val(), 2);
+
+        sharedCache.Detach(sharedCache.Sender1, sharedCache.Collection1);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PageCollections->Val(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->Owners->Val(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PageCollectionOwners->Val(), 1);
+
+        sharedCache.Detach(sharedCache.Sender2, sharedCache.Collection2);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PageCollections->Val(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->Owners->Val(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PageCollectionOwners->Val(), 0);
+    }
+
+    Y_UNIT_TEST(Detach_Cached) {
+        TSharedPageCacheMock sharedCache;
+
+        sharedCache.Request(sharedCache.Sender1, sharedCache.Collection1, { _P(1), _P(2), _P(3) });
+        sharedCache.CheckFetches(
+            { TFetch{ 30, sharedCache.Collection1, { _P(1), _P(2), _P(3) } } });
+        sharedCache.Provide(sharedCache.Collection1, { _P(1), _P(2), _P(3) });
+        sharedCache.CheckResults({ TFetch{ 1, sharedCache.Collection1, { _P(1), _P(2), _P(3) } } });
+
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->ActivePages->Val(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PassivePages->Val(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PageCollections->Val(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->Owners->Val(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PageCollectionOwners->Val(), 1);
+
+        sharedCache.Detach(sharedCache.Sender1, sharedCache.Collection1);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->ActivePages->Val(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PassivePages->Val(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PageCollections->Val(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->Owners->Val(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PageCollectionOwners->Val(), 0);
+        sharedCache.ReclaimUnusedCollections(0);
+    }
+
+    Y_UNIT_TEST(Detach_InFly) {
+        TSharedPageCacheMock sharedCache;
+
+        sharedCache.Request(sharedCache.Sender1, sharedCache.Collection1, { _P(1) });
+        sharedCache.Request(sharedCache.Sender1, sharedCache.Collection2, { _P(2) });
+        sharedCache.Request(sharedCache.Sender2, sharedCache.Collection1, { _P(1) });
+        sharedCache.Request(sharedCache.Sender2, sharedCache.Collection1, { _P(1), _P(3) });
+        sharedCache.CheckFetches({
+            TFetch{ 10, sharedCache.Collection1, { _P(1) } },
+            TFetch{ 10, sharedCache.Collection2, { _P(2) } },
+            TFetch{ 10, sharedCache.Collection1, { _P(3) } },
+        });
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->LoadInFlyPages->Val(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PendingRequests->Val(), 4);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PageCollections->Val(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->Owners->Val(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PageCollectionOwners->Val(), 3);
+
+        sharedCache.Detach(sharedCache.Sender1, sharedCache.Collection1);
+        sharedCache.CheckResults({ TFetch{ 1, sharedCache.Collection1, {} } }, NKikimrProto::RACE);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->LoadInFlyPages->Val(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PendingRequests->Val(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->SucceedRequests->Val(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->FailedRequests->Val(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PageCollections->Val(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->Owners->Val(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PageCollectionOwners->Val(), 2);
+
+        sharedCache.Provide(sharedCache.Collection1, { _P(1) });
+        sharedCache.CheckResults({ TFetch{ 3, sharedCache.Collection1, { _P(1) } } });
+        sharedCache.Provide(sharedCache.Collection1, { _P(3) });
+        sharedCache.CheckResults({ TFetch{ 4, sharedCache.Collection1, { _P(1), _P(3) } } });
+        sharedCache.Provide(sharedCache.Collection2, { _P(2) });
+        sharedCache.CheckResults({ TFetch{ 2, sharedCache.Collection2, { _P(2) } } });
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->LoadInFlyPages->Val(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PendingRequests->Val(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->SucceedRequests->Val(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->FailedRequests->Val(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PageCollections->Val(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->Owners->Val(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PageCollectionOwners->Val(), 2);
+    }
+
+    Y_UNIT_TEST(Detach_Queued) {
+        TSharedPageCacheMock sharedCache;
+
+        sharedCache.Request(sharedCache.Sender1, sharedCache.Collection1,
+            { _P(1), _P(2), _P(3), _P(4) }, EPriority::Bkgr);
+        sharedCache.Request(
+            sharedCache.Sender2, sharedCache.Collection1, { _P(1), _P(3) }, EPriority::Bkgr);
+        sharedCache.CheckFetches({ TFetch{ 20, sharedCache.Collection1, { _P(1), _P(2) } } });
+        sharedCache.Detach(sharedCache.Sender1, sharedCache.Collection1);
+        sharedCache.CheckResults({ TFetch{ 1, sharedCache.Collection1, {} } }, NKikimrProto::RACE);
+
+        sharedCache.Provide(sharedCache.Collection1, { _P(1), _P(2) });
+        sharedCache.CheckFetches({ TFetch{ 10, sharedCache.Collection1, { _P(3) } } });
+        sharedCache.Provide(sharedCache.Collection1, { _P(3) });
+        sharedCache.CheckResults({ TFetch{ 2, sharedCache.Collection1, { _P(1), _P(3) } } });
+
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->LoadInFlyPages->Val(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PendingRequests->Val(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->FailedRequests->Val(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->SucceedRequests->Val(), 1);
+    }
+
+    Y_UNIT_TEST(Unregister_Basics) {
+        TSharedPageCacheMock sharedCache;
+
+        sharedCache.Attach(sharedCache.Sender1, sharedCache.Collection1);
+        sharedCache.Attach(sharedCache.Sender1, sharedCache.Collection2);
+        sharedCache.Attach(sharedCache.Sender2, sharedCache.Collection2);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PageCollections->Val(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->Owners->Val(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PageCollectionOwners->Val(), 3);
+
+        sharedCache.Unregister(sharedCache.Sender1);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PageCollections->Val(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->Owners->Val(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PageCollectionOwners->Val(), 1);
+
+        // call again
+        sharedCache.Unregister(sharedCache.Sender1);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PageCollections->Val(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->Owners->Val(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PageCollectionOwners->Val(), 1);
+
+        sharedCache.Unregister(sharedCache.Sender2);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PageCollections->Val(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->Owners->Val(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PageCollectionOwners->Val(), 0);
+    }
+
+    Y_UNIT_TEST(Unregister_Cached) {
+        TSharedPageCacheMock sharedCache;
+
+        sharedCache.Request(sharedCache.Sender1, sharedCache.Collection1, { _P(1), _P(2), _P(3) });
+        sharedCache.CheckFetches(
+            { TFetch{ 30, sharedCache.Collection1, { _P(1), _P(2), _P(3) } } });
+        sharedCache.Provide(sharedCache.Collection1, { _P(1), _P(2), _P(3) });
+        sharedCache.CheckResults({ TFetch{ 1, sharedCache.Collection1, { _P(1), _P(2), _P(3) } } });
+
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->ActivePages->Val(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PassivePages->Val(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PageCollections->Val(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->Owners->Val(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PageCollectionOwners->Val(), 1);
+
+        sharedCache.Unregister(sharedCache.Sender1);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->ActivePages->Val(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PassivePages->Val(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PageCollections->Val(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->Owners->Val(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PageCollectionOwners->Val(), 0);
+        sharedCache.ReclaimUnusedCollections(0);
+    }
+
+    Y_UNIT_TEST(Unregister_InFly) {
+        TSharedPageCacheMock sharedCache;
+
+        sharedCache.Request(sharedCache.Sender1, sharedCache.Collection1, { _P(1) });
+        sharedCache.Request(sharedCache.Sender1, sharedCache.Collection2, { _P(2) });
+        sharedCache.Request(sharedCache.Sender2, sharedCache.Collection1, { _P(1) });
+        sharedCache.Request(sharedCache.Sender2, sharedCache.Collection1, { _P(1), _P(3) });
+        sharedCache.CheckFetches({
+            TFetch{ 10, sharedCache.Collection1, { _P(1) } },
+            TFetch{ 10, sharedCache.Collection2, { _P(2) } },
+            TFetch{ 10, sharedCache.Collection1, { _P(3) } },
+        });
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->LoadInFlyPages->Val(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PendingRequests->Val(), 4);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PageCollections->Val(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->Owners->Val(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PageCollectionOwners->Val(), 3);
+
+        sharedCache.Unregister(sharedCache.Sender1);
+        sharedCache.CheckResults(
+            { TFetch{ 1, sharedCache.Collection1, {} }, TFetch{ 2, sharedCache.Collection2, {} } },
+            NKikimrProto::RACE);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->LoadInFlyPages->Val(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PendingRequests->Val(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->SucceedRequests->Val(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->FailedRequests->Val(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PageCollections->Val(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->Owners->Val(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PageCollectionOwners->Val(), 1);
+
+        sharedCache.Provide(sharedCache.Collection1, { _P(1) });
+        sharedCache.Provide(sharedCache.Collection2, { _P(2) });
+        sharedCache.CheckResults({ TFetch{ 3, sharedCache.Collection1, { _P(1) } } });
+        sharedCache.Provide(sharedCache.Collection1, { _P(3) });
+        sharedCache.CheckResults({ TFetch{ 4, sharedCache.Collection1, { _P(1), _P(3) } } });
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->LoadInFlyPages->Val(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PendingRequests->Val(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->SucceedRequests->Val(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->FailedRequests->Val(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PageCollections->Val(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->Owners->Val(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PageCollectionOwners->Val(), 1);
+        sharedCache.ReclaimUnusedCollections(1);
+    }
+
+    Y_UNIT_TEST(Unregister_Queued) {
+        TSharedPageCacheMock sharedCache;
+
+        sharedCache.Request(sharedCache.Sender1, sharedCache.Collection1,
+            { _P(1), _P(2), _P(3), _P(4) }, EPriority::Bkgr);
+        sharedCache.Request(
+            sharedCache.Sender2, sharedCache.Collection1, { _P(1), _P(3) }, EPriority::Bkgr);
+        sharedCache.CheckFetches({ TFetch{ 20, sharedCache.Collection1, { _P(1), _P(2) } } });
+        sharedCache.Unregister(sharedCache.Sender1);
+        sharedCache.CheckResults({ TFetch{ 1, sharedCache.Collection1, {} } }, NKikimrProto::RACE);
+
+        sharedCache.Provide(sharedCache.Collection1, { _P(1), _P(2) });
+        sharedCache.CheckFetches({ TFetch{ 10, sharedCache.Collection1, { _P(3) } } });
+        sharedCache.Provide(sharedCache.Collection1, { _P(3) });
+        sharedCache.CheckResults({ TFetch{ 2, sharedCache.Collection1, { _P(1), _P(3) } } });
+
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->LoadInFlyPages->Val(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PendingRequests->Val(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->FailedRequests->Val(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->SucceedRequests->Val(), 1);
+    }
+
+    Y_UNIT_TEST(Unregister_Queued_Pending) {
+        TSharedPageCacheMock sharedCache;
+
+        sharedCache.Request(
+            sharedCache.Sender1, sharedCache.Collection1, { _P(1) }, EPriority::Bkgr);
+        sharedCache.Request(
+            sharedCache.Sender2, sharedCache.Collection2, { _P(10), _P(11) }, EPriority::Bkgr);
+        sharedCache.Request(
+            sharedCache.Sender2, sharedCache.Collection2, { _P(12) }, EPriority::Bkgr);
+        sharedCache.CheckFetches({ TFetch{ 10, sharedCache.Collection1, { _P(1) } },
+            TFetch{ 10, sharedCache.Collection2, { _P(10) } } });
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->LoadInFlyPages->Val(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PendingRequests->Val(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PageCollections->Val(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->Owners->Val(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PageCollectionOwners->Val(), 2);
+
+        sharedCache.Unregister(sharedCache.Sender2);
+        sharedCache.CheckResults(
+            { TFetch{ 2, sharedCache.Collection2, {} }, TFetch{ 3, sharedCache.Collection2, {} } },
+            NKikimrProto::RACE);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->LoadInFlyPages->Val(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PendingRequests->Val(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->SucceedRequests->Val(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->FailedRequests->Val(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PageCollections->Val(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->Owners->Val(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PageCollectionOwners->Val(), 1);
+
+        sharedCache.Provide(sharedCache.Collection1, { _P(1) }, ASYNC_QUEUE_COOKIE);
+        sharedCache.CheckResults({
+            TFetch{ 1, sharedCache.Collection1, { _P(1) } },
+        });
+        sharedCache.CheckFetches({});
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->LoadInFlyPages->Val(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PendingRequests->Val(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->SucceedRequests->Val(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->FailedRequests->Val(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PageCollections->Val(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->Owners->Val(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PageCollectionOwners->Val(), 1);
+
+        sharedCache.Provide(sharedCache.Collection2, { _P(10) }, ASYNC_QUEUE_COOKIE);
+        sharedCache.CheckResults({});
+        sharedCache.CheckFetches({});
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->LoadInFlyPages->Val(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PendingRequests->Val(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->SucceedRequests->Val(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->FailedRequests->Val(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PageCollections->Val(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->Owners->Val(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PageCollectionOwners->Val(), 1);
+        sharedCache.ReclaimUnusedCollections(1);
+    }
 }
 
 } // namespace NKikimr::NSharedCache
