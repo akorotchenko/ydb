@@ -2732,6 +2732,729 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
         sharedCache.CheckResults({ TFetch{ 0, sharedCache.Collection1, {} } }, NKikimrProto::ERROR);
         sharedCache.CheckFetches({});
     }
+
+    Y_UNIT_TEST(RequestCompletionSendsOneResultAfterLastPage) {
+        constexpr ui32 PageCount = 8;
+        TSharedPageCacheMock sharedCache;
+        TVector<TPageLocation> locations;
+        locations.reserve(PageCount);
+        for (ui32 index = 0; index < PageCount; ++index) {
+            locations.push_back(_P(index + 1));
+        }
+
+        TVector<TPageLocation> expected;
+        for (ui32 index = 0; index < PageCount; ++index) {
+            expected.push_back(_P(index + 1));
+        }
+        sharedCache.Request(sharedCache.Sender1, sharedCache.Collection1, locations);
+        sharedCache.CheckFetches({ TFetch{ 10 * PageCount, sharedCache.Collection1, locations } });
+        sharedCache.Provide(sharedCache.Collection1, locations);
+        auto admitted =
+            sharedCache.CheckResults({ TFetch{ 1, sharedCache.Collection1, expected } });
+        auto* core = &NSharedCache::TCache::Get();
+
+        TIntrusivePtr<TRequestCompletion> completion =
+            new TRequestCompletion(TRequestCompletionParams{
+                .ActorSystem = sharedCache.Runtime.GetActorSystem(0),
+                .ReplyTo = sharedCache.Sender1,
+                .EventCookie = 17,
+                .ExecutorGeneration = 19,
+                .RequestId = 23,
+                .Collection =
+                    NTable::NTest::AdmitCollection(TCache::Get(), sharedCache.Collection1),
+                .Pages = locations,
+                .Cookie = 29,
+            });
+
+        TVector<std::thread> threads;
+        threads.reserve(PageCount);
+        for (ui32 index = 0; index < PageCount; ++index) {
+            auto page = std::move(admitted.at(index + 1));
+            threads.emplace_back(
+                [completion, index, core, actorSystem = sharedCache.Runtime.GetActorSystem(0),
+                    page = std::move(page)]() mutable {
+                    TCacheTestThreadContext context(
+                        *actorSystem, TCacheThreadTestAccess::Hazard(*core, index + 1));
+                    completion->Complete(index, std::move(page), EPageFetchCompletion::Ready);
+                });
+        }
+        for (std::thread& thread : threads) {
+            thread.join();
+        }
+
+        sharedCache.Runtime.WaitFor(
+            "request completion",
+            [&] {
+                return sharedCache.Results.size() == 1;
+            },
+            TDuration::Seconds(5));
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Results.size(), 1);
+        const TEvResult::TPtr& event = sharedCache.Results.front();
+        UNIT_ASSERT_VALUES_EQUAL(event->Cookie, 17);
+        UNIT_ASSERT_VALUES_EQUAL(event->Get()->Status, NKikimrProto::OK);
+        UNIT_ASSERT_VALUES_EQUAL(event->Get()->Cookie, 29);
+        UNIT_ASSERT_VALUES_EQUAL(event->Get()->ExecutorGeneration, 19);
+        UNIT_ASSERT_VALUES_EQUAL(event->Get()->RequestId, 23);
+        UNIT_ASSERT_VALUES_EQUAL(event->Get()->Pages.size(), PageCount);
+        for (ui32 index = 0; index < PageCount; ++index) {
+            UNIT_ASSERT_VALUES_EQUAL(event->Get()->Pages[index].Offset, locations[index].Offset);
+            UNIT_ASSERT_VALUES_EQUAL(event->Get()->Pages[index].Size, locations[index].Size);
+            UNIT_ASSERT(event->Get()->Pages[index].Page);
+        }
+    }
+
+    enum class ECompletionAction {
+        Fail,
+        Cancel,
+        CancelImmediately,
+        Postpone,
+    };
+
+    void CheckCompletionSuccessClaim(ECompletionAction action) {
+        TSharedPageCacheMock sharedCache;
+        auto& cache = TCache::Get();
+        auto completion = MakeIntrusive<TRequestCompletion>(TRequestCompletionParams{
+            .ActorSystem = sharedCache.Runtime.GetActorSystem(0),
+            .ReplyTo = sharedCache.Sender1,
+            .Collection = NTable::NTest::AdmitCollection(cache, sharedCache.Collection1),
+            .Pages = { _P(0) },
+            .Cookie = 94,
+        });
+        auto page = NTable::NTest::AdmitPage(
+            cache, sharedCache.Collection1, _P(0), TSharedData::Copy(TString(10, 'x')));
+        const auto item = page.CacheItem();
+        TRequestCompletionTestAccess::AfterReplyClaim(*completion, 0, std::move(page), [&] {
+            switch (action) {
+                case ECompletionAction::Fail:
+                    completion->Fail();
+                    break;
+                case ECompletionAction::Cancel:
+                case ECompletionAction::CancelImmediately:
+                    completion->Cancel(action == ECompletionAction::CancelImmediately
+                            ? TRequestCompletion::EReplyMode::Now
+                            : TRequestCompletion::EReplyMode::AfterPages);
+                    break;
+                case ECompletionAction::Postpone:
+                    completion->PostponeForResources();
+                    break;
+            }
+            UNIT_ASSERT(!completion->IsActive());
+            UNIT_ASSERT(!completion->IsCancelled());
+            UNIT_ASSERT(!completion->HasFailed());
+        });
+        sharedCache.Runtime.WaitFor(
+            "selected success reply",
+            [&] {
+                return !sharedCache.Results.empty();
+            },
+            TDuration::Seconds(5));
+        UNIT_ASSERT(!sharedCache.Results.front()->Get()->ResourcePressure);
+        auto pages = sharedCache.CheckResults({ TFetch{ 94, sharedCache.Collection1, { _P(0) } } });
+        UNIT_ASSERT(pages.at(0).CacheItem() == item);
+        UNIT_ASSERT_VALUES_EQUAL(
+            TStringBuf(pages.at(0).data(), pages.at(0).size()), TString(10, 'x'));
+        sharedCache.CheckResults({});
+    }
+
+    Y_UNIT_TEST(RequestCompletionSuccessClaimSurvivesCancellation) {
+        CheckCompletionSuccessClaim(ECompletionAction::Cancel);
+    }
+
+    Y_UNIT_TEST(RequestCompletionSuccessClaimSurvivesImmediateCancellation) {
+        CheckCompletionSuccessClaim(ECompletionAction::CancelImmediately);
+    }
+
+    Y_UNIT_TEST(RequestCompletionSuccessClaimSurvivesFailure) {
+        CheckCompletionSuccessClaim(ECompletionAction::Fail);
+    }
+
+    Y_UNIT_TEST(RequestCompletionSuccessClaimSurvivesPostponement) {
+        CheckCompletionSuccessClaim(ECompletionAction::Postpone);
+    }
+
+    void CheckCompletionPublicationCancellation(bool afterPublication) {
+        TSharedPageCacheMock sharedCache;
+        auto& cache = TCache::Get();
+        auto waitPad = MakeIntrusive<TPagesWaitPad>();
+        auto completion = MakeIntrusive<TRequestCompletion>(TRequestCompletionParams{
+            .ActorSystem = sharedCache.Runtime.GetActorSystem(0),
+            .ReplyTo = sharedCache.Sender1,
+            .Collection = NTable::NTest::AdmitCollection(cache, sharedCache.Collection1),
+            .Pages = { _P(0) },
+            .WaitPad = waitPad,
+            .Cookie = 95,
+        });
+        auto page = NTable::NTest::AdmitPage(
+            cache, sharedCache.Collection1, _P(0), TSharedData::Copy(TString(10, 'x')));
+        if (afterPublication) {
+            TRequestCompletionTestAccess::AfterPublish(*completion, 0, std::move(page), [&] {
+                completion->Cancel();
+                UNIT_ASSERT(completion->IsCancelled());
+            });
+        } else {
+            TRequestCompletionTestAccess::PublishAfterCancel(*completion, 0, std::move(page));
+        }
+        UNIT_ASSERT_VALUES_EQUAL(
+            waitPad->HasPinnedPages.load(std::memory_order_acquire), afterPublication);
+        sharedCache.CheckResults({ TFetch{ 95, sharedCache.Collection1, {} } }, NKikimrProto::RACE);
+        sharedCache.CheckResults({});
+    }
+
+    Y_UNIT_TEST(RequestCompletionCancellationClosesUnpublishedSlot) {
+        CheckCompletionPublicationCancellation(false);
+    }
+
+    Y_UNIT_TEST(RequestCompletionCancellationDoesNotWaitForPublishedCallback) {
+        CheckCompletionPublicationCancellation(true);
+    }
+
+    Y_UNIT_TEST(RequestCompletionDeferredCancellationWaitsForLastCallback) {
+        TSharedPageCacheMock sharedCache;
+        auto completion = MakeIntrusive<TRequestCompletion>(TRequestCompletionParams{
+            .ActorSystem = sharedCache.Runtime.GetActorSystem(0),
+            .ReplyTo = sharedCache.Sender1,
+            .Collection = NTable::NTest::AdmitCollection(TCache::Get(), sharedCache.Collection1),
+            .Pages = { _P(0), _P(1) },
+            .Cookie = 96,
+        });
+        completion->Cancel();
+        completion->Complete(0, {}, EPageFetchCompletion::Failed);
+        sharedCache.CheckResults({});
+        completion->Complete(1, {}, EPageFetchCompletion::Failed);
+        sharedCache.CheckResults({ TFetch{ 96, sharedCache.Collection1, {} } }, NKikimrProto::RACE);
+        sharedCache.CheckResults({});
+    }
+
+    Y_UNIT_TEST(RequestCompletionExplicitFailurePreservesDeferredCancellation) {
+        TSharedPageCacheMock sharedCache;
+        auto completion = MakeIntrusive<TRequestCompletion>(TRequestCompletionParams{
+            .ActorSystem = sharedCache.Runtime.GetActorSystem(0),
+            .ReplyTo = sharedCache.Sender1,
+            .Collection = NTable::NTest::AdmitCollection(TCache::Get(), sharedCache.Collection1),
+            .Pages = { _P(0) },
+            .Cookie = 97,
+        });
+        completion->Cancel();
+        completion->Fail();
+        UNIT_ASSERT(completion->IsCancelled());
+        UNIT_ASSERT(!completion->HasFailed());
+        sharedCache.CheckResults({});
+        completion->Complete(0, {}, EPageFetchCompletion::Failed);
+        sharedCache.CheckResults({ TFetch{ 97, sharedCache.Collection1, {} } }, NKikimrProto::RACE);
+        sharedCache.CheckResults({});
+    }
+
+    Y_UNIT_TEST(RequestCompletionImmediateCancellationAcceleratesDeferredReply) {
+        TSharedPageCacheMock sharedCache;
+        auto completion = MakeIntrusive<TRequestCompletion>(TRequestCompletionParams{
+            .ActorSystem = sharedCache.Runtime.GetActorSystem(0),
+            .ReplyTo = sharedCache.Sender1,
+            .Collection = NTable::NTest::AdmitCollection(TCache::Get(), sharedCache.Collection1),
+            .Pages = { _P(0), _P(1) },
+            .Cookie = 101,
+        });
+        completion->Cancel();
+        completion->Complete(0, {}, EPageFetchCompletion::Failed);
+        sharedCache.CheckResults({});
+        completion->Cancel(TRequestCompletion::EReplyMode::Now);
+        sharedCache.CheckResults(
+            { TFetch{ 101, sharedCache.Collection1, {} } }, NKikimrProto::RACE);
+        completion->Complete(1, {}, EPageFetchCompletion::Failed);
+        sharedCache.CheckResults({});
+    }
+
+    Y_UNIT_TEST(RequestCompletionPostponementPreservesDeferredCancellationOutcome) {
+        TSharedPageCacheMock sharedCache;
+        auto completion = MakeIntrusive<TRequestCompletion>(TRequestCompletionParams{
+            .ActorSystem = sharedCache.Runtime.GetActorSystem(0),
+            .ReplyTo = sharedCache.Sender1,
+            .Collection = NTable::NTest::AdmitCollection(TCache::Get(), sharedCache.Collection1),
+            .Pages = { _P(0) },
+        });
+        completion->Cancel();
+        completion->PostponeForResources();
+        sharedCache.Runtime.WaitFor(
+            "cancelled outcome before postponement",
+            [&] {
+                return !sharedCache.Results.empty();
+            },
+            TDuration::Seconds(5));
+        UNIT_ASSERT(!sharedCache.Results.front()->Get()->ResourcePressure);
+        UNIT_ASSERT(completion->IsCancelled());
+        sharedCache.CheckResults({ TFetch{ 0, sharedCache.Collection1, {} } }, NKikimrProto::RACE);
+        completion->Complete(0, {}, EPageFetchCompletion::Failed);
+        sharedCache.CheckResults({});
+    }
+
+    Y_UNIT_TEST(RequestCompletionFailureOutcomeSurvivesCancellationAndPostponement) {
+        TSharedPageCacheMock sharedCache;
+        auto completion = MakeIntrusive<TRequestCompletion>(TRequestCompletionParams{
+            .ActorSystem = sharedCache.Runtime.GetActorSystem(0),
+            .ReplyTo = sharedCache.Sender1,
+            .Collection = NTable::NTest::AdmitCollection(TCache::Get(), sharedCache.Collection1),
+            .Pages = { _P(0) },
+        });
+        TRequestCompletionTestAccess::AfterFailureClaim(*completion, [&] {
+            completion->Cancel();
+            completion->Cancel(TRequestCompletion::EReplyMode::Now);
+            completion->PostponeForResources();
+            UNIT_ASSERT(completion->HasFailed());
+            UNIT_ASSERT(!completion->IsCancelled());
+            UNIT_ASSERT(!completion->IsActive());
+        });
+        sharedCache.Runtime.WaitFor(
+            "failure outcome before cancellation",
+            [&] {
+                return !sharedCache.Results.empty();
+            },
+            TDuration::Seconds(5));
+        UNIT_ASSERT(!sharedCache.Results.front()->Get()->ResourcePressure);
+        sharedCache.CheckResults({ TFetch{ 0, sharedCache.Collection1, {} } }, NKikimrProto::ERROR);
+        completion->Complete(0, {}, EPageFetchCompletion::Failed);
+        sharedCache.CheckResults({});
+    }
+
+    Y_UNIT_TEST(RequestCompletionRepeatedOffsetsTransferSeparateOwners) {
+        TSharedPageCacheMock sharedCache;
+        auto& cache = TCache::Get();
+        auto completion = MakeIntrusive<TRequestCompletion>(TRequestCompletionParams{
+            .ActorSystem = sharedCache.Runtime.GetActorSystem(0),
+            .ReplyTo = sharedCache.Sender1,
+            .Collection = NTable::NTest::AdmitCollection(cache, sharedCache.Collection1),
+            .Pages = { _P(0), _P(0) },
+            .Cookie = 98,
+        });
+        auto first = NTable::NTest::AdmitPage(
+            cache, sharedCache.Collection1, _P(0), TSharedData::Copy(TString(10, 'x')));
+        auto second = first.Acquire();
+        const auto item = first.CacheItem();
+        completion->Complete(1, std::move(second), EPageFetchCompletion::Ready);
+        completion->Complete(0, std::move(first), EPageFetchCompletion::Ready);
+        sharedCache.Runtime.WaitFor(
+            "repeated page offsets",
+            [&] {
+                return sharedCache.Results.size() == 1;
+            },
+            TDuration::Seconds(5));
+        const auto& result = *sharedCache.Results.front()->Get();
+        UNIT_ASSERT_VALUES_EQUAL(result.Status, NKikimrProto::OK);
+        UNIT_ASSERT_VALUES_EQUAL(result.Pages.size(), 2);
+        for (const auto& loaded : result.Pages) {
+            UNIT_ASSERT(loaded.Offset == _P(0).Offset);
+            UNIT_ASSERT(loaded.Page.CacheItem() == item);
+            UNIT_ASSERT_VALUES_EQUAL(
+                TStringBuf(loaded.Page.data(), loaded.Page.size()), TString(10, 'x'));
+        }
+        sharedCache.Results.clear();
+        sharedCache.CheckResults({});
+    }
+
+    Y_UNIT_TEST(RequestCompletionInitialErrorAndEmptySuccess) {
+        TSharedPageCacheMock sharedCache;
+        auto failed = MakeIntrusive<TRequestCompletion>(TRequestCompletionParams{
+            .ActorSystem = sharedCache.Runtime.GetActorSystem(0),
+            .ReplyTo = sharedCache.Sender1,
+            .PageCollection = sharedCache.Collection1,
+            .Status = NKikimrProto::NODATA,
+            .Pages = { _P(0) },
+            .Cookie = 99,
+        });
+        sharedCache.CheckResults(
+            { TFetch{ 99, sharedCache.Collection1, {} } }, NKikimrProto::NODATA);
+        std::thread late([&] {
+            failed->Complete(0, {}, EPageFetchCompletion::Failed);
+        });
+        late.join();
+        auto empty = MakeIntrusive<TRequestCompletion>(TRequestCompletionParams{
+            .ActorSystem = sharedCache.Runtime.GetActorSystem(0),
+            .ReplyTo = sharedCache.Sender1,
+            .PageCollection = sharedCache.Collection1,
+            .Cookie = 100,
+        });
+        sharedCache.CheckResults({ TFetch{ 100, sharedCache.Collection1, {} } });
+        sharedCache.CheckResults({});
+    }
+
+    Y_UNIT_TEST(RequestCompletionDestructionReleasesPagesWithoutReply) {
+        TSharedPageCacheMock sharedCache;
+        auto& cache = TCache::Get();
+        UNIT_ASSERT(cache.UpdateSoftLimitOverride(0));
+        const ui64 before = cache.BufferBytes();
+        auto completion = MakeIntrusive<TRequestCompletion>(TRequestCompletionParams{
+            .ActorSystem = sharedCache.Runtime.GetActorSystem(0),
+            .ReplyTo = sharedCache.Sender1,
+            .Collection = NTable::NTest::AdmitCollection(cache, sharedCache.Collection1),
+            .Pages = { _P(0), _P(1) },
+        });
+        auto page = NTable::NTest::AdmitPage(
+            cache, sharedCache.Collection1, _P(0), TSharedData::Copy(TString(10, 'x')));
+        UNIT_ASSERT(page);
+        completion->Complete(0, std::move(page), EPageFetchCompletion::Ready);
+        UNIT_ASSERT(cache.BufferBytes() > before);
+        completion.Drop();
+        UNIT_ASSERT_VALUES_EQUAL(cache.BufferBytes(), before);
+        sharedCache.CheckResults({});
+    }
+
+    Y_UNIT_TEST(RequestCompletionFailureAndPostponementChooseOneCoherentReply) {
+        TSharedPageCacheMock sharedCache;
+        for (ui32 iteration = 0; iteration < 16; ++iteration) {
+            auto completion = MakeIntrusive<TRequestCompletion>(TRequestCompletionParams{
+                .ActorSystem = sharedCache.Runtime.GetActorSystem(0),
+                .ReplyTo = sharedCache.Sender1,
+                .Collection =
+                    NTable::NTest::AdmitCollection(TCache::Get(), sharedCache.Collection1),
+                .Pages = { _P(0), _P(1) },
+                .Cookie = iteration,
+            });
+            std::atomic<bool> start = false;
+            const auto wait = [&] {
+                while (!start.load(std::memory_order_acquire)) {
+                    std::this_thread::yield();
+                }
+            };
+            std::thread first([&] {
+                wait();
+                completion->Complete(0, {}, EPageFetchCompletion::Failed);
+            });
+            std::thread second([&] {
+                wait();
+                completion->Complete(1, {}, EPageFetchCompletion::Failed);
+            });
+            std::thread postpone([&] {
+                wait();
+                completion->PostponeForResources();
+            });
+            std::thread cancel([&] {
+                wait();
+                completion->Cancel(TRequestCompletion::EReplyMode::Now);
+            });
+            start.store(true, std::memory_order_release);
+            first.join();
+            second.join();
+            postpone.join();
+            cancel.join();
+            sharedCache.Runtime.WaitFor(
+                "one coherent completion reply",
+                [&] {
+                    return !sharedCache.Results.empty();
+                },
+                TDuration::Seconds(5));
+            sharedCache.Runtime.SimulateSleep(TDuration::MilliSeconds(1));
+            UNIT_ASSERT_VALUES_EQUAL(sharedCache.Results.size(), 1);
+            const auto& result = *sharedCache.Results.front()->Get();
+            UNIT_ASSERT(
+                result.Status == NKikimrProto::ERROR || result.Status == NKikimrProto::RACE);
+            UNIT_ASSERT(!result.ResourcePressure || result.Status == NKikimrProto::RACE);
+            UNIT_ASSERT(!completion->IsActive());
+            UNIT_ASSERT_VALUES_EQUAL(completion->HasFailed(), result.Status == NKikimrProto::ERROR);
+            UNIT_ASSERT_VALUES_EQUAL(
+                completion->IsCancelled(), result.Status == NKikimrProto::RACE);
+            UNIT_ASSERT_VALUES_EQUAL(result.Cookie, iteration);
+            UNIT_ASSERT(result.Pages.empty());
+            sharedCache.Results.clear();
+        }
+    }
+
+    Y_UNIT_TEST(RequestCompletionCancelReplySnapshotSurvivesPostponement) {
+        TSharedPageCacheMock sharedCache;
+        auto completion = MakeIntrusive<TRequestCompletion>(TRequestCompletionParams{
+            .ActorSystem = sharedCache.Runtime.GetActorSystem(0),
+            .ReplyTo = sharedCache.Sender1,
+            .Collection = NTable::NTest::AdmitCollection(TCache::Get(), sharedCache.Collection1),
+            .Pages = { _P(0) },
+        });
+        TRequestCompletionTestAccess::AfterCancelReplyClaim(*completion, [&] {
+            completion->PostponeForResources();
+            completion->Complete(0, {}, EPageFetchCompletion::Failed);
+        });
+        sharedCache.Runtime.WaitFor(
+            "selected cancellation reply",
+            [&] {
+                return !sharedCache.Results.empty();
+            },
+            TDuration::Seconds(5));
+        UNIT_ASSERT(!sharedCache.Results.front()->Get()->ResourcePressure);
+        sharedCache.CheckResults({ TFetch{ 0, sharedCache.Collection1, {} } }, NKikimrProto::RACE);
+        sharedCache.CheckResults({});
+    }
+
+    Y_UNIT_TEST(RequestCompletionResourceMessagesDoNotClaimOrdinaryReply) {
+        TSharedPageCacheMock sharedCache;
+        auto completion = MakeIntrusive<TRequestCompletion>(TRequestCompletionParams{
+            .ActorSystem = sharedCache.Runtime.GetActorSystem(0),
+            .ReplyTo = sharedCache.Sender1,
+            .Collection = NTable::NTest::AdmitCollection(TCache::Get(), sharedCache.Collection1),
+            .Pages = { _P(0) },
+        });
+        completion->PostponeForResources();
+        completion->NotifyResourcesReady();
+        completion->NotifyWorkingSetTooLarge();
+        completion->Complete(0, {}, EPageFetchCompletion::Failed);
+        sharedCache.Runtime.WaitFor(
+            "ordinary and resource replies",
+            [&] {
+                return sharedCache.Results.size() >= 3;
+            },
+            TDuration::Seconds(5));
+        sharedCache.Runtime.SimulateSleep(TDuration::MilliSeconds(1));
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Results.size(), 3);
+        ui32 pressure = 0, ready = 0, tooLarge = 0;
+        for (const auto& event : sharedCache.Results) {
+            const auto& result = *event->Get();
+            pressure += result.ResourcePressure;
+            ready += result.ResourcesReady;
+            tooLarge += result.WorkingSetTooLarge;
+        }
+        UNIT_ASSERT_VALUES_EQUAL(pressure, 1);
+        UNIT_ASSERT_VALUES_EQUAL(ready, 1);
+        UNIT_ASSERT_VALUES_EQUAL(tooLarge, 1);
+        sharedCache.Results.clear();
+    }
+
+    void CheckCompletionPageRelease(ECompletionAction action) {
+        TSharedPageCacheMock sharedCache;
+        auto& cache = TCache::Get();
+        UNIT_ASSERT(cache.UpdateSoftLimitOverride(0));
+
+        struct TReleaseProbe final : TSharedData::IOwner {
+            using THeader = TSharedData::THeader;
+            using TPrivateHeader = TSharedData::TPrivateHeader;
+
+            TRequestCompletion* Completion = nullptr;
+            ui32 Releases = 0;
+
+            TSharedData Allocate(size_t size) {
+                char* raw = new char[TSharedData::OverheadSize + size];
+                reinterpret_cast<TPrivateHeader*>(raw)->AllocSize =
+                    TSharedData::OverheadSize + size;
+                new (raw + TSharedData::PrivateHeaderSize) THeader(this);
+                return TSharedData::AttachUnsafe(raw + TSharedData::OverheadSize, size);
+            }
+
+            size_t GetAllocationSize(const char* data) const noexcept override {
+                return reinterpret_cast<const TPrivateHeader*>(data - TSharedData::OverheadSize)
+                    ->AllocSize;
+            }
+
+            void Deallocate(char* data) noexcept override {
+                if (auto* completion = std::exchange(Completion, nullptr)) {
+                    std::atomic<bool> returned = false;
+                    std::thread other([&] {
+                        completion->Complete(3, {}, EPageFetchCompletion::Failed);
+                        returned.store(true, std::memory_order_release);
+                    });
+                    const TInstant deadline = TInstant::Now() + TDuration::Seconds(10);
+                    while (!returned.load(std::memory_order_acquire)) {
+                        Y_ABORT_UNLESS(TInstant::Now() < deadline,
+                            "A reentrant callback must not wait for page cleanup or release "
+                            "another slot");
+                        std::this_thread::yield();
+                    }
+                    other.join();
+                }
+                ++Releases;
+                reinterpret_cast<THeader*>(data - sizeof(THeader))->~THeader();
+                char* raw = data - TSharedData::OverheadSize;
+                delete[] raw;
+            }
+        } probe;
+
+        constexpr ui64 cookie = 93;
+        auto completion = MakeIntrusive<TRequestCompletion>(TRequestCompletionParams{
+            .ActorSystem = sharedCache.Runtime.GetActorSystem(0),
+            .ReplyTo = sharedCache.Sender1,
+            .Collection = NTable::NTest::AdmitCollection(TCache::Get(), sharedCache.Collection1),
+            .Pages = { _P(0), _P(1), _P(2), _P(3) },
+            .Cookie = cookie,
+        });
+        probe.Completion = completion.Get();
+        Y_DEFER {
+            probe.Completion = nullptr;
+            completion->Cancel();
+        };
+        auto page = NTable::NTest::AdmitPage(
+            cache, sharedCache.Collection1, _P(0), probe.Allocate(_P(0).Size));
+        UNIT_ASSERT(page);
+        completion->Complete(0, std::move(page), EPageFetchCompletion::Ready);
+        auto secondPage = NTable::NTest::AdmitPage(
+            cache, sharedCache.Collection1, _P(1), probe.Allocate(_P(1).Size));
+        UNIT_ASSERT(secondPage);
+        completion->Complete(1, std::move(secondPage), EPageFetchCompletion::Ready);
+        UNIT_ASSERT_VALUES_EQUAL(probe.Releases, 0);
+
+        switch (action) {
+            case ECompletionAction::Fail:
+                completion->Complete(2, {}, EPageFetchCompletion::Failed);
+                break;
+            case ECompletionAction::Cancel:
+                TRequestCompletionTestAccess::CancelBeforeLastCallback(*completion, 2);
+                break;
+            case ECompletionAction::CancelImmediately:
+                completion->Cancel(TRequestCompletion::EReplyMode::Now);
+                break;
+            case ECompletionAction::Postpone:
+                completion->PostponeForResources();
+                break;
+        }
+        UNIT_ASSERT_VALUES_EQUAL(probe.Releases, 2);
+        if (action == ECompletionAction::CancelImmediately
+            || action == ECompletionAction::Postpone) {
+            completion->Complete(2, {}, EPageFetchCompletion::Failed);
+        }
+        sharedCache.Runtime.WaitFor(
+            "completion after releasing pages",
+            [&] {
+                return sharedCache.Results.size() == 1;
+            },
+            TDuration::Seconds(5));
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Results.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Results.front()->Get()->ResourcePressure,
+            action == ECompletionAction::Postpone);
+        const auto status =
+            action == ECompletionAction::Fail ? NKikimrProto::ERROR : NKikimrProto::RACE;
+        sharedCache.CheckResults({ TFetch{ cookie, sharedCache.Collection1, {} } }, status);
+        sharedCache.CheckResults({});
+    }
+
+    Y_UNIT_TEST(RequestCompletionFailureReleasesPagesOutsideMutex) {
+        CheckCompletionPageRelease(ECompletionAction::Fail);
+    }
+    Y_UNIT_TEST(RequestCompletionCancelReleasesPagesOutsideMutex) {
+        CheckCompletionPageRelease(ECompletionAction::Cancel);
+    }
+    Y_UNIT_TEST(RequestCompletionImmediateCancelReleasesPagesOutsideMutex) {
+        CheckCompletionPageRelease(ECompletionAction::CancelImmediately);
+    }
+    Y_UNIT_TEST(RequestCompletionPostponeReleasesPagesOutsideMutex) {
+        CheckCompletionPageRelease(ECompletionAction::Postpone);
+    }
+
+    Y_UNIT_TEST(RequestPageWaiterReportsFirstFailureWithoutCacheContext) {
+        TSharedPageCacheMock sharedCache;
+        auto canonical = NTable::NTest::AdmitCollection(TCache::Get(), sharedCache.Collection1);
+        auto completion = MakeIntrusive<TRequestCompletion>(TRequestCompletionParams{
+            .ActorSystem = sharedCache.Runtime.GetActorSystem(0),
+            .ReplyTo = sharedCache.Sender1,
+            .Collection = std::move(canonical),
+            .Pages = { _P(0) },
+            .Cookie = 96,
+        });
+        auto waiter = MakeIntrusive<TRequestPageWaiter>(completion, ui32{ 0 });
+        bool noCacheContext = false;
+        std::thread callback([&] {
+            noCacheContext = TCache::TryGet() == nullptr;
+            if (noCacheContext) {
+                waiter->Complete(nullptr, {}, EPageFetchCompletion::Ready);
+            }
+        });
+        callback.join();
+        UNIT_ASSERT(noCacheContext);
+        sharedCache.CheckResults(
+            { TFetch{ 96, sharedCache.Collection1, {} } }, NKikimrProto::ERROR);
+    }
+
+    Y_UNIT_TEST(RequestPageWaiterPropagatesFailure) {
+        TSharedPageCacheMock sharedCache;
+        TIntrusivePtr<TRequestCompletion> completion =
+            new TRequestCompletion(TRequestCompletionParams{
+                .ActorSystem = sharedCache.Runtime.GetActorSystem(0),
+                .ReplyTo = sharedCache.Sender1,
+                .Collection =
+                    NTable::NTest::AdmitCollection(TCache::Get(), sharedCache.Collection1),
+                .Pages = { _P(1) },
+            });
+        TIntrusivePtr<TPageFetchWaiter> waiter = new TRequestPageWaiter(completion, 0);
+        waiter->Complete(nullptr, {}, EPageFetchCompletion::Failed);
+
+        sharedCache.Runtime.WaitFor(
+            "failed request completion",
+            [&] {
+                return sharedCache.Results.size() == 1;
+            },
+            TDuration::Seconds(5));
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Results.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Results.front()->Get()->Status, NKikimrProto::ERROR);
+        UNIT_ASSERT(sharedCache.Results.front()->Get()->Pages.empty());
+    }
+
+    Y_UNIT_TEST(ReviewR19CompletionReportsFailureBeforeRemainingPages) {
+        TSharedPageCacheMock sharedCache;
+        TIntrusivePtr<TRequestCompletion> completion =
+            new TRequestCompletion(TRequestCompletionParams{
+                .ActorSystem = sharedCache.Runtime.GetActorSystem(0),
+                .ReplyTo = sharedCache.Sender1,
+                .Collection =
+                    NTable::NTest::AdmitCollection(TCache::Get(), sharedCache.Collection1),
+                .Pages = { _P(1), _P(2), _P(3) },
+                .Cookie = 91,
+            });
+        TIntrusivePtr<TPageFetchWaiter> failed = new TRequestPageWaiter(completion, 0);
+        TIntrusivePtr<TPageFetchWaiter> firstPending = new TRequestPageWaiter(completion, 1);
+        TIntrusivePtr<TPageFetchWaiter> secondPending = new TRequestPageWaiter(completion, 2);
+        failed->Complete(nullptr, {}, EPageFetchCompletion::Failed);
+        sharedCache.CheckResults(
+            { TFetch{ 91, sharedCache.Collection1, {} } }, NKikimrProto::ERROR);
+        UNIT_ASSERT(!firstPending->IsActive());
+        UNIT_ASSERT(!secondPending->IsActive());
+
+        std::thread first([&] {
+            firstPending->Complete(nullptr, {}, EPageFetchCompletion::Failed);
+        });
+        std::thread second([&] {
+            secondPending->Complete(nullptr, {}, EPageFetchCompletion::Failed);
+        });
+        first.join();
+        second.join();
+        sharedCache.CheckResults({});
+    }
+
+    void ReviewFailedRequestWithMemoryWait(bool sharedBlockedPage) {
+        TSharedPageCacheMock sharedCache;
+        sharedCache.SetLimit(3 * PAGE_TOTAL_SIZE, 0, 3 * PAGE_TOTAL_SIZE);
+        sharedCache.Request(sharedCache.Sender1, sharedCache.Collection2, { _P(0), _P(1) });
+        sharedCache.CheckFetches({ TFetch{ 20, sharedCache.Collection2, { _P(0), _P(1) } } });
+        sharedCache.Provide(sharedCache.Collection2, { _P(0), _P(1) });
+        auto held =
+            sharedCache.CheckResults({ TFetch{ 1, sharedCache.Collection2, { _P(0), _P(1) } } });
+
+        sharedCache.Request(sharedCache.Sender1, sharedCache.Collection1, { _P(0) });
+        sharedCache.CheckFetches({ TFetch{ 10, sharedCache.Collection1, { _P(0) } } });
+        sharedCache.Request(sharedCache.Sender2, sharedCache.Collection1, { _P(0), _P(1), _P(2) });
+        sharedCache.CheckFetches({});
+        UNIT_ASSERT(sharedCache.Results.empty());
+        if (sharedBlockedPage) {
+            sharedCache.Request(sharedCache.Sender1, sharedCache.Collection1, { _P(1) });
+            sharedCache.CheckFetches({});
+            UNIT_ASSERT(sharedCache.Results.empty());
+        }
+
+        sharedCache.Fail(sharedCache.Collection1, { _P(0) });
+        sharedCache.CheckResults(
+            { TFetch{ 2, sharedCache.Collection1, {} }, TFetch{ 3, sharedCache.Collection1, {} } },
+            NKikimrProto::ERROR);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->FailedRequests->Val(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(held.size(), 2);
+        if (sharedBlockedPage) {
+            sharedCache.CheckFetches({ TFetch{ 10, sharedCache.Collection1, { _P(1) } } });
+            UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PendingRequests->Val(), 1);
+            sharedCache.Provide(sharedCache.Collection1, { _P(1) });
+            sharedCache.CheckResults({ TFetch{ 4, sharedCache.Collection1, { _P(1) } } });
+        } else {
+            sharedCache.CheckFetches({});
+        }
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PendingRequests->Val(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(TCache::Get().ReservedBytes(), 0);
+        sharedCache.CheckResults({});
+    }
+
+    Y_UNIT_TEST(ReviewR19FailedRequestDoesNotWaitForPageMemory) {
+        ReviewFailedRequestWithMemoryWait(false);
+    }
+
+    Y_UNIT_TEST(ReviewR19FailurePreservesAnotherBlockedPageConsumer) {
+        ReviewFailedRequestWithMemoryWait(true);
+    }
 }
 
 } // namespace NKikimr::NSharedCache
