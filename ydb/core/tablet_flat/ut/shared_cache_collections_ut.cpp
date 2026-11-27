@@ -767,7 +767,8 @@ Y_UNIT_TEST_SUITE(TSharedCacheCollections) {
                 return loaded.size() == 1;
             },
             TDuration::Seconds(5));
-        const ui64 losingBytes = loaded.front()->Get()->PageCollection->GetMetadataMemoryUsage();
+        const ui64 losingBytes =
+            loaded.front()->Get()->PageCollection->GetMetadataBuffer()->GetAllocationSize();
         UNIT_ASSERT_VALUES_EQUAL(TCache::Get().StorageBytes(), losingBytes);
         auto writer = MakeIntrusiveConst<NPageCollection::TPageCollection>(
             metadata.Descriptor, TSharedData(metadata.Raw));

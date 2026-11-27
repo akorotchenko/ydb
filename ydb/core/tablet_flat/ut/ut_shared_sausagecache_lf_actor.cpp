@@ -2075,9 +2075,9 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
         UNIT_ASSERT(cache.FindOrInsert(source, value, inserted, hit) == ECacheResultStatus::Hit);
         UNIT_ASSERT(hit.CacheItem() == publisher);
         UNIT_ASSERT_VALUES_EQUAL(source->MetadataReads.load(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(cache.StorageBytes(), 32);
+        UNIT_ASSERT_VALUES_EQUAL(cache.StorageBytes(), 13);
         value.Destroy();
-        UNIT_ASSERT_VALUES_EQUAL(cache.StorageBytes(), 32);
+        UNIT_ASSERT_VALUES_EQUAL(cache.StorageBytes(), 13);
         source.Reset();
         UNIT_ASSERT_VALUES_EQUAL(cache.StorageBytes(), 13);
     }
@@ -2271,7 +2271,7 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
         UNIT_ASSERT_VALUES_EQUAL(cache.StorageBytes(), 13);
         UNIT_ASSERT_VALUES_EQUAL(cache.PendingBufferBytes(), 0);
         terminal.clear();
-        UNIT_ASSERT_VALUES_EQUAL(cache.StorageBytes(), 13);
+        UNIT_ASSERT_VALUES_EQUAL(cache.StorageBytes(), 0);
         UNIT_ASSERT_VALUES_EQUAL(original->MetadataReads.load(), 0);
         // The cancellation reply also owns the canonical descriptor
         sharedCache.CheckResults({ TFetch{ 1, canonical, {} } }, NKikimrProto::RACE);
@@ -2284,7 +2284,6 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
         auto& cache = TCache::Get();
         TIntrusiveConstPtr<TPageCollectionMock> seed =
             MakeIntrusive<TPageCollectionMock>(ui64{ 12 }, ui32{ 1 }, TSharedData{}, ui64{ 19 });
-        cache.AccountMetadata(*seed);
         auto completion = MakeIntrusive<TRequestCompletion>(TRequestCompletionParams{
             .ActorSystem = sharedCache.Runtime.GetActorSystem(0),
             .ReplyTo = sharedCache.Sender1,
@@ -2293,15 +2292,15 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
             .Cookie = 97,
         });
         UNIT_ASSERT(!completion->Collection());
-        UNIT_ASSERT_VALUES_EQUAL(cache.StorageBytes(), 19);
+        UNIT_ASSERT_VALUES_EQUAL(cache.StorageBytes(), 0);
         TIntrusiveConstPtr<TPageCollectionMock> descriptor =
             MakeIntrusive<TPageCollectionMock>(ui64{ 12 }, ui32{ 1 }, TSharedData{}, ui64{ 13 });
         auto canonical = NTable::NTest::AdmitCollection(cache, descriptor);
-        UNIT_ASSERT_VALUES_EQUAL(cache.StorageBytes(), 32);
+        UNIT_ASSERT_VALUES_EQUAL(cache.StorageBytes(), 13);
         UNIT_ASSERT(completion->BindCollection(canonical.Acquire()));
         UNIT_ASSERT(completion->Collection().CacheItem() == canonical.CacheItem());
         UNIT_ASSERT_VALUES_EQUAL(completion->PageCollection().Get(), descriptor.Get());
-        UNIT_ASSERT_VALUES_EQUAL(cache.StorageBytes(), 32);
+        UNIT_ASSERT_VALUES_EQUAL(cache.StorageBytes(), 13);
         seed.Reset();
         UNIT_ASSERT_VALUES_EQUAL(cache.StorageBytes(), 13);
         auto other = NTable::NTest::AdmitCollection(cache,
@@ -2370,7 +2369,7 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
         sharedCache.ReclaimUnusedCollections(0);
         UNIT_ASSERT(cache.EraseCollection(item));
         collection.Drop();
-        UNIT_ASSERT_VALUES_EQUAL(cache.StorageBytes(), fixedBytes);
+        UNIT_ASSERT_VALUES_EQUAL(cache.StorageBytes(), 0);
         descriptor.Reset();
         UNIT_ASSERT_VALUES_EQUAL(cache.StorageBytes(), 0);
     }
