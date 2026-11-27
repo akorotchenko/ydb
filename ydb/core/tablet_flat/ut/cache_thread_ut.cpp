@@ -27,11 +27,10 @@ namespace NKikimr::NSharedCache {
 
 Y_UNIT_TEST_SUITE(TCacheThreadTest) {
     struct TSample {
-        TSpaceHazard* Hazard;
+        ui32 Index;
         ui32 Worker;
         ui32 Pool;
         bool HasThreadContext;
-        ui32 HazardArraySize;
     };
 
     struct TProbeState {
@@ -62,8 +61,8 @@ Y_UNIT_TEST_SUITE(TCacheThreadTest) {
 
     private:
         static TSample Sample(NActors::TThreadContext* context) {
-            return { TlsCacheHazards.data(), context->WorkerId(), context->PoolId(),
-                NActors::TlsThreadContext == context, static_cast<ui32>(TlsCacheHazards.size()) };
+            return { TlsCacheThreadIndex, context->WorkerId(), context->PoolId(),
+                NActors::TlsThreadContext == context };
         }
 
         TProbeState& State_;
@@ -98,52 +97,56 @@ Y_UNIT_TEST_SUITE(TCacheThreadTest) {
         UNIT_ASSERT_VALUES_EQUAL(state.Started.size(), 3);
         UNIT_ASSERT_VALUES_EQUAL(state.Stopped.size(), 3);
         for (const auto* samples : { &state.Started, &state.Stopped }) {
-            TVector<TSpaceHazard*> hazards;
+            TVector<ui32> slots;
             TVector<ui32> pools;
             for (const auto& sample : *samples) {
                 UNIT_ASSERT_VALUES_EQUAL(sample.Worker, 0);
-                UNIT_ASSERT(sample.Hazard);
+                UNIT_ASSERT(sample.Index < domain->ThreadCount());
                 UNIT_ASSERT(sample.HasThreadContext);
-                UNIT_ASSERT_VALUES_EQUAL(sample.HazardArraySize, 1);
-                hazards.push_back(sample.Hazard);
+                slots.push_back(sample.Index);
                 pools.push_back(sample.Pool);
             }
-            std::sort(hazards.begin(), hazards.end());
+            std::sort(slots.begin(), slots.end());
             std::sort(pools.begin(), pools.end());
-            UNIT_ASSERT(std::adjacent_find(hazards.begin(), hazards.end()) == hazards.end());
+            UNIT_ASSERT_VALUES_EQUAL(slots, (TVector<ui32>{ 0, 1, 2 }));
             UNIT_ASSERT_VALUES_EQUAL(pools, (TVector<ui32>{ 0, 1, 2 }));
         }
     }
 
-    Y_UNIT_TEST(ThreadStopClearsPointerAndPreservesRecord) {
-        UNIT_ASSERT(!TlsCacheHazards);
+    Y_UNIT_TEST(ThreadStopClearsIndexAndPreservesRecord) {
+        UNIT_ASSERT(!HasCacheThreadIndex());
         Y_DEFER {
-            TlsCacheHazards = {};
+            TlsCacheThreadIndex = InvalidCacheThreadIndex;
         };
         TCacheThreadSubSystem indices;
         NActors::TThreadContext context(0, nullptr, nullptr);
         indices.OnExecutorThreadPrepare(&context);
+        TCacheCapacityConfig capacity;
+        UNIT_ASSERT(TryCalculateCacheFootprint(5, 4096, 0, indices.ThreadCount(), capacity));
+        auto space = TCacheSpace::Create(capacity, capacity, indices);
+        UNIT_ASSERT(space);
         auto* previous = std::exchange(NActors::TlsThreadContext, &context);
         Y_DEFER {
             NActors::TlsThreadContext = previous;
         };
 
-        UNIT_ASSERT(!TlsCacheHazards);
+        UNIT_ASSERT(!HasCacheThreadIndex());
         for (ui32 pass = 0; pass < 2; ++pass) {
             indices.OnExecutorThreadStart(&context);
-            UNIT_ASSERT(TlsCacheHazards);
-            auto* hazard = TlsCacheHazards.data();
-            hazard->SpareItem.store(17, std::memory_order_relaxed);
+            UNIT_ASSERT_VALUES_EQUAL(TlsCacheThreadIndex, 0);
+            auto& hazard = TCacheThreadTestAccess::Hazard(*space, TlsCacheThreadIndex);
+            UNIT_ASSERT_VALUES_EQUAL(
+                hazard.SpareItem.load(std::memory_order_relaxed), pass ? 17 : 0);
+            hazard.SpareItem.store(17, std::memory_order_relaxed);
             indices.OnExecutorThreadStop(&context);
-            UNIT_ASSERT_VALUES_EQUAL(hazard->SpareItem.load(std::memory_order_relaxed), 17);
-            UNIT_ASSERT(!TlsCacheHazards);
+            UNIT_ASSERT(!HasCacheThreadIndex());
         }
     }
 
     Y_UNIT_TEST(SimulatedContextsDoNotInstallWorkerRegistration) {
-        UNIT_ASSERT(!TlsCacheHazards);
+        UNIT_ASSERT(!HasCacheThreadIndex());
         Y_DEFER {
-            TlsCacheHazards = {};
+            TlsCacheThreadIndex = InvalidCacheThreadIndex;
         };
         TCacheThreadSubSystem indices;
         NActors::TThreadContext first(0, nullptr, nullptr);
@@ -157,31 +160,36 @@ Y_UNIT_TEST_SUITE(TCacheThreadTest) {
 
         for (auto* context : { &first, &second }) {
             NActors::TlsThreadContext = context;
-            UNIT_ASSERT(!TlsCacheHazards);
+            UNIT_ASSERT(!HasCacheThreadIndex());
         }
     }
 
     Y_UNIT_TEST(IndependentSystemsUseDifferentRecords) {
-        UNIT_ASSERT(!TlsCacheHazards);
+        UNIT_ASSERT(!HasCacheThreadIndex());
         Y_DEFER {
-            TlsCacheHazards = {};
+            TlsCacheThreadIndex = InvalidCacheThreadIndex;
         };
         TCacheThreadSubSystem first;
         TCacheThreadSubSystem second;
         NActors::TThreadContext context(0, nullptr, nullptr);
         first.OnExecutorThreadPrepare(&context);
         second.OnExecutorThreadPrepare(&context);
+        TCacheCapacityConfig capacity;
+        UNIT_ASSERT(TryCalculateCacheFootprint(5, 4096, 0, 1, capacity));
+        auto firstSpace = TCacheSpace::Create(capacity, capacity, first);
+        auto secondSpace = TCacheSpace::Create(capacity, capacity, second);
+        UNIT_ASSERT(firstSpace && secondSpace);
 
         first.OnExecutorThreadStart(&context);
-        auto* firstHazard = TlsCacheHazards.data();
-        UNIT_ASSERT(firstHazard);
+        auto* firstHazard = &TCacheThreadTestAccess::Hazard(*firstSpace, TlsCacheThreadIndex);
         first.OnExecutorThreadStop(&context);
 
         second.OnExecutorThreadStart(&context);
-        UNIT_ASSERT(TlsCacheHazards);
-        UNIT_ASSERT(TlsCacheHazards.data() != firstHazard);
+        UNIT_ASSERT_VALUES_EQUAL(TlsCacheThreadIndex, 0);
+        UNIT_ASSERT(
+            &TCacheThreadTestAccess::Hazard(*secondSpace, TlsCacheThreadIndex) != firstHazard);
         second.OnExecutorThreadStop(&context);
-        UNIT_ASSERT(!TlsCacheHazards);
+        UNIT_ASSERT(!HasCacheThreadIndex());
     }
 
     class TSimulatedProbe final : public NActors::TActor<TSimulatedProbe> {
@@ -216,7 +224,7 @@ Y_UNIT_TEST_SUITE(TCacheThreadTest) {
                 auto& threads =
                     *Runtime.GetActorSystem(node)->GetSubSystem<TCacheThreadSubSystem>();
                 Spaces[node] = TCacheSpace::Create(capacity, capacity, threads);
-                UNIT_ASSERT(&TlsCacheHazards[node] == &threads.Hazard());
+                UNIT_ASSERT(Spaces[node]);
             }
         }
 
@@ -225,18 +233,20 @@ Y_UNIT_TEST_SUITE(TCacheThreadTest) {
     };
 
     Y_UNIT_TEST(SimulatedNodesKeepDistinctHazardsWithoutTlsRebinding) {
-        UNIT_ASSERT(!NActors::TlsActivationContext && !TlsCacheHazards);
+        UNIT_ASSERT(!NActors::TlsActivationContext && !HasCacheThreadIndex());
         {
             TSimulatedCaches fixture;
             auto& runtime = fixture.Runtime;
-            auto* array = TlsCacheHazards.data();
-            UNIT_ASSERT_VALUES_EQUAL(TlsCacheHazards.size(), TSimulatedCaches::CacheCount);
+            UNIT_ASSERT_VALUES_EQUAL(TlsCacheThreadIndex, 0);
+            auto& first = TCacheThreadTestAccess::Hazard(*fixture.Spaces[0]);
+            auto& second = TCacheThreadTestAccess::Hazard(*fixture.Spaces[1]);
+            UNIT_ASSERT(&first != &second);
             ui32 visits = 0;
             const auto inner = runtime.Register(new TSimulatedProbe([&] {
-                UNIT_ASSERT(TlsCacheHazards.data() == array);
+                UNIT_ASSERT_VALUES_EQUAL(TlsCacheThreadIndex, 0);
                 auto operation = fixture.Spaces[1]->BeginOperation();
-                UNIT_ASSERT(&operation.Hazard() == &array[1]);
-                UNIT_ASSERT_VALUES_EQUAL(SpaceHazardActiveCount(array[0].State.load()), 1);
+                UNIT_ASSERT(&operation.Hazard() == &second);
+                UNIT_ASSERT_VALUES_EQUAL(SpaceHazardActiveCount(first.State.load()), 1);
                 ++visits;
             }),
                 1);
@@ -244,39 +254,39 @@ Y_UNIT_TEST_SUITE(TCacheThreadTest) {
                 auto operation = fixture.Spaces[0]->BeginOperation();
                 runtime.Send(
                     new NActors::IEventHandle(inner, {}, new NActors::TEvents::TEvPing), 1);
-                UNIT_ASSERT(TlsCacheHazards.data() == array);
-                UNIT_ASSERT(&operation.Hazard() == &array[0]);
-                UNIT_ASSERT_VALUES_EQUAL(SpaceHazardActiveCount(array[1].State.load()), 0);
+                UNIT_ASSERT_VALUES_EQUAL(TlsCacheThreadIndex, 0);
+                UNIT_ASSERT(&operation.Hazard() == &first);
+                UNIT_ASSERT_VALUES_EQUAL(SpaceHazardActiveCount(second.State.load()), 0);
                 ++visits;
             }));
             runtime.Send(new NActors::IEventHandle(outer, {}, new NActors::TEvents::TEvPing));
             UNIT_ASSERT_VALUES_EQUAL(visits, 2);
-            UNIT_ASSERT(!NActors::TlsActivationContext && TlsCacheHazards.data() == array);
-            UNIT_ASSERT_VALUES_EQUAL(SpaceHazardActiveCount(array[0].State.load()), 0);
-            UNIT_ASSERT_VALUES_EQUAL(SpaceHazardActiveCount(array[1].State.load()), 0);
+            UNIT_ASSERT(!NActors::TlsActivationContext && TlsCacheThreadIndex == 0);
+            UNIT_ASSERT_VALUES_EQUAL(SpaceHazardActiveCount(first.State.load()), 0);
+            UNIT_ASSERT_VALUES_EQUAL(SpaceHazardActiveCount(second.State.load()), 0);
         }
-        UNIT_ASSERT(!NActors::TlsActivationContext && !TlsCacheHazards);
+        UNIT_ASSERT(!NActors::TlsActivationContext && !HasCacheThreadIndex());
     }
 
-    Y_UNIT_TEST(EachRegisteredThreadHasItsOwnArray) {
+    Y_UNIT_TEST(EachRegisteredThreadHasItsOwnSlotInEachCache) {
         TSimulatedCaches fixture;
-        auto* mainArray = TlsCacheHazards.data();
-        auto* workerArray = &TCacheThreadTestAccess::Hazard(*fixture.Spaces[0], 1);
-        UNIT_ASSERT(workerArray != mainArray);
+        const auto hazard = [&](ui32 cache, ui32 index) -> TSpaceHazard& {
+            return TCacheThreadTestAccess::Hazard(*fixture.Spaces[cache], index);
+        };
         TManualEvent started;
         TManualEvent finish;
         bool matched = false;
         std::thread worker([&] {
-            Y_ABORT_UNLESS(!TlsCacheHazards);
-            TlsCacheHazards = { workerArray, TSimulatedCaches::CacheCount };
+            Y_ABORT_UNLESS(!HasCacheThreadIndex());
+            TlsCacheThreadIndex = 1;
             {
                 auto first = fixture.Spaces[0]->BeginOperation();
                 auto second = fixture.Spaces[1]->BeginOperation();
-                matched = &first.Hazard() == &workerArray[0] && &second.Hazard() == &workerArray[1];
+                matched = &first.Hazard() == &hazard(0, 1) && &second.Hazard() == &hazard(1, 1);
                 started.Signal();
                 finish.WaitI();
             }
-            TlsCacheHazards = {};
+            TlsCacheThreadIndex = InvalidCacheThreadIndex;
         });
         Y_DEFER {
             finish.Signal();
@@ -288,17 +298,16 @@ Y_UNIT_TEST_SUITE(TCacheThreadTest) {
         {
             auto first = fixture.Spaces[0]->BeginOperation();
             auto second = fixture.Spaces[1]->BeginOperation();
-            UNIT_ASSERT(&first.Hazard() == &mainArray[0] && &second.Hazard() == &mainArray[1]);
+            UNIT_ASSERT(&first.Hazard() == &hazard(0, 0) && &second.Hazard() == &hazard(1, 0));
             for (ui32 cache = 0; cache < TSimulatedCaches::CacheCount; ++cache) {
-                UNIT_ASSERT_VALUES_EQUAL(SpaceHazardActiveCount(mainArray[cache].State.load()), 1);
-                UNIT_ASSERT_VALUES_EQUAL(
-                    SpaceHazardActiveCount(workerArray[cache].State.load()), 1);
+                UNIT_ASSERT_VALUES_EQUAL(SpaceHazardActiveCount(hazard(cache, 0).State.load()), 1);
+                UNIT_ASSERT_VALUES_EQUAL(SpaceHazardActiveCount(hazard(cache, 1).State.load()), 1);
             }
         }
         finish.Signal();
         worker.join();
         UNIT_ASSERT(matched);
-        UNIT_ASSERT(TlsCacheHazards.data() == mainArray);
+        UNIT_ASSERT_VALUES_EQUAL(TlsCacheThreadIndex, 0);
     }
 
     struct TTestThreadState {
@@ -336,11 +345,11 @@ Y_UNIT_TEST_SUITE(TCacheThreadTest) {
                 auto inner = State_.Space->BeginOperation();
                 auto moved = std::move(inner);
                 std::lock_guard lock(State_.Mutex);
-                State_.Matched &= &outer.Hazard() == TlsCacheHazards.data()
-                    && &moved.Hazard() == TlsCacheHazards.data()
-                    && SpaceHazardActiveCount(
-                           TlsCacheHazards[0].State.load(std::memory_order_relaxed))
-                        == 2;
+                const auto& hazard =
+                    TCacheThreadTestAccess::Hazard(*State_.Space, TlsCacheThreadIndex);
+                State_.Matched &= &outer.Hazard() == &hazard
+                    && &moved.Hazard() == &hazard
+                    && SpaceHazardActiveCount(hazard.State.load(std::memory_order_relaxed)) == 2;
                 ++State_.Visited;
             }
         }
@@ -359,7 +368,7 @@ Y_UNIT_TEST_SUITE(TCacheThreadTest) {
         const TCacheThreadSubSystem& Threads_;
     };
 
-    Y_UNIT_TEST(ThreadGuardsUsePointersAfterLateCacheCreation) {
+    Y_UNIT_TEST(ThreadGuardsUseSlotsAfterLateCacheCreation) {
         auto setup = MakeWorkerSetup();
         auto threads = std::make_unique<TCacheThreadSubSystem>();
         auto* owner = threads.get();
@@ -381,20 +390,20 @@ Y_UNIT_TEST_SUITE(TCacheThreadTest) {
         UNIT_ASSERT_VALUES_EQUAL(state.Space->HazardCount(), owner->ThreadCount());
     }
 
-    Y_UNIT_TEST(TestResolverFollowsThreadPointer) {
-        UNIT_ASSERT(!TlsCacheHazards);
+    Y_UNIT_TEST(TestResolverUsesExplicitCacheBinding) {
+        UNIT_ASSERT(!HasCacheThreadIndex());
         TCacheThreadSubSystem threadHazards(1);
         TCacheCapacityConfig capacity;
         UNIT_ASSERT(TryCalculateCacheFootprint(5, 4096, 0, 1, capacity));
         auto cache = TCacheImpl<TTestTraits>::Create(
             TCacheSpace::Create(capacity, capacity, threadHazards), capacity.Limit);
         UNIT_ASSERT(cache);
-        TlsCacheHazards = { &threadHazards.Hazard(), 1 };
+        TCacheThreadTestAccess::SetTestCache(*cache);
         Y_DEFER {
-            TlsCacheHazards = {};
+            TCacheThreadTestAccess::ClearTestCache();
         };
         auto operation = cache->BeginOperation();
-        UNIT_ASSERT_VALUES_EQUAL(&operation.Hazard(), TlsCacheHazards.data());
+        UNIT_ASSERT_VALUES_EQUAL(&operation.Hazard(), &TCacheThreadTestAccess::Hazard(*cache));
         UNIT_ASSERT_VALUES_EQUAL(&TCacheImpl<TTestTraits>::Get(), cache.Get());
     }
 
@@ -419,7 +428,7 @@ Y_UNIT_TEST_SUITE(TCacheThreadTest) {
         {}
 
         void BeforeResume() override {
-            ExpectedHazards_ = TlsCacheHazards;
+            ExpectedIndex_ = TlsCacheThreadIndex;
         }
 
         void Run() override {
@@ -450,7 +459,7 @@ Y_UNIT_TEST_SUITE(TCacheThreadTest) {
                     ++State_.UnexpectedEvents;
                 }
             } catch (const TDtorException&) {
-                State_.UnwoundWithoutRegistration = !TlsCacheHazards;
+                State_.UnwoundWithoutRegistration = !HasCacheThreadIndex();
                 return;
             }
             State_.Finished.Signal();
@@ -459,33 +468,32 @@ Y_UNIT_TEST_SUITE(TCacheThreadTest) {
     private:
         void Visit() {
             auto operation = State_.Space->BeginOperation();
-            State_.RegistrationMatched &= ExpectedHazards_
-                && ExpectedHazards_.data() == TlsCacheHazards.data()
-                && ExpectedHazards_.size() == TlsCacheHazards.size()
-                && &operation.Hazard() == TlsCacheHazards.data();
+            State_.RegistrationMatched &= ExpectedIndex_ == TlsCacheThreadIndex
+                && &operation.Hazard()
+                    == &TCacheThreadTestAccess::Hazard(*State_.Space, ExpectedIndex_);
             ++State_.Visits;
         }
 
 #if CORO_THROUGH_THREADS
         void StoreCacheThreadState() {
-            TlsCacheHazards = {};
+            TlsCacheThreadIndex = InvalidCacheThreadIndex;
             ++State_.Stores;
-            State_.RestoredEmpty &= !TlsCacheHazards;
+            State_.RestoredEmpty &= !HasCacheThreadIndex();
         }
 
         void RestoreCacheThreadState() {
-            TlsCacheHazards = ExpectedHazards_;
+            TlsCacheThreadIndex = ExpectedIndex_;
             ++State_.Restores;
         }
 #endif
         TCoroState& State_;
-        TArrayRef<TSpaceHazard> ExpectedHazards_;
+        ui32 ExpectedIndex_ = InvalidCacheThreadIndex;
     };
 
     void CheckCoroutineRegistration(bool finish) {
-        UNIT_ASSERT(!TlsCacheHazards);
+        UNIT_ASSERT(!HasCacheThreadIndex());
         Y_DEFER {
-            TlsCacheHazards = {};
+            TlsCacheThreadIndex = InvalidCacheThreadIndex;
         };
         auto setup = MakeWorkerSetup();
         auto indices = std::make_unique<TCacheThreadSubSystem>();

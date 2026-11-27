@@ -328,7 +328,7 @@ namespace {
             const auto* threads =
                 TActivationContext::ActorSystem()->GetSubSystem<TCacheThreadSubSystem>();
             Y_ENSURE(threads,
-                "Shared-cache thread records must be prepared before cache initialization");
+                "Shared-cache thread indices must be prepared before cache initialization");
             const ui32 hazardCount = threads->ThreadCount();
             // Small metadata pages can exhaust handles while the byte budget still has room.
             ui8 minimumAddressBits = Max<ui8>(MinCacheAddressBits, MinimumAddressBits);

@@ -82,7 +82,7 @@ public:
     }
 
     static TSpaceHazard& Hazard(const TCacheSpace& space, ui32 index) noexcept {
-        return *space.Hazards_[index];
+        return space.Hazards_[index];
     }
 
     static ui32 HazardCount(const TCacheSpace& space) noexcept {
@@ -185,16 +185,16 @@ public:
 
     static void SetGeneration(TCacheSpace& space, ui32 generation) noexcept {
         // Tests inject generations only while every hazard owner is quiescent
-        for (const auto* hazard : space.Hazards_) {
+        for (ui32 index = 0; index < space.HazardCount_; ++index) {
             Y_DEBUG_ABORT_UNLESS(
-                !SpaceHazardIsActive(hazard->State.load(std::memory_order_relaxed)));
+                !SpaceHazardIsActive(space.Hazards_[index].State.load(std::memory_order_relaxed)));
         }
         const auto old = space.CurrentSpaceState();
         const auto state = old.WithGeneration(generation);
         space.PrepareView(state, space.SpaceView(old));
         space.SpaceState_.store(state.Raw(), std::memory_order_release);
-        for (auto* hazard : space.Hazards_) {
-            hazard->State.store(ui64{ generation } << 32, std::memory_order_release);
+        for (ui32 index = 0; index < space.HazardCount_; ++index) {
+            space.Hazards_[index].State.store(ui64{ generation } << 32, std::memory_order_release);
         }
     }
 
@@ -1683,7 +1683,7 @@ Y_UNIT_TEST_SUITE(TCacheSpaceTest) {
             + 16 * sizeof(std::atomic<ui64>)
             + 16 * sizeof(std::atomic<ui64>)
             + 32 * sizeof(std::atomic<ui64>)
-            + 3 * (sizeof(TSpaceHazard) + sizeof(TSpaceHazard*));
+            + 3 * sizeof(TSpaceHazard);
         const ui64 expectedPayload = 30 * (4096 + NActors::TSharedData::OverheadSize);
         UNIT_ASSERT_VALUES_EQUAL(footprint.StaticBytes, expectedStatic);
         UNIT_ASSERT_VALUES_EQUAL(footprint.MinimumPayloadBytes, expectedPayload);
@@ -1695,11 +1695,10 @@ Y_UNIT_TEST_SUITE(TCacheSpaceTest) {
         UNIT_ASSERT(TryCalculateCacheFootprint(5, 4096, 0, 1, capacity));
         auto [spaceThreads, space] = TCacheThreadTestAccess::MakeSpace(capacity, capacity, 1);
         UNIT_ASSERT(space);
-        Y_ABORT_UNLESS(!NSharedCache::TlsCacheHazards);
-        NSharedCache::TlsCacheHazards = { &NSharedCache::TCacheThreadTestAccess::Hazard(*space, 0),
-            1 };
+        Y_ABORT_UNLESS(!NSharedCache::HasCacheThreadIndex());
+        NSharedCache::TlsCacheThreadIndex = 0;
         Y_DEFER {
-            NSharedCache::TlsCacheHazards = {};
+            NSharedCache::TlsCacheThreadIndex = NSharedCache::InvalidCacheThreadIndex;
         };
         auto operation = space->BeginOperation();
         auto ring = operation.KeepCold();
@@ -2202,12 +2201,10 @@ Y_UNIT_TEST_SUITE(TCacheSpaceTest) {
         UNIT_ASSERT(space);
 
         {
-            Y_ABORT_UNLESS(!NSharedCache::TlsCacheHazards);
-            NSharedCache::TlsCacheHazards = {
-                &NSharedCache::TCacheThreadTestAccess::Hazard(*space, 1), 1
-            };
+            Y_ABORT_UNLESS(!NSharedCache::HasCacheThreadIndex());
+            NSharedCache::TlsCacheThreadIndex = 1;
             Y_DEFER {
-                NSharedCache::TlsCacheHazards = {};
+                NSharedCache::TlsCacheThreadIndex = NSharedCache::InvalidCacheThreadIndex;
             };
             auto operation = space->BeginOperation();
             UNIT_ASSERT(SpaceHazardIsActive(TCacheSpaceTestAccess::Hazard(*space, 1).State.load()));
@@ -2228,12 +2225,10 @@ Y_UNIT_TEST_SUITE(TCacheSpaceTest) {
         std::atomic<bool> resume = false;
         ui64 observedHotSlots = 0;
         std::thread worker([&] {
-            Y_ABORT_UNLESS(!NSharedCache::TlsCacheHazards);
-            NSharedCache::TlsCacheHazards = {
-                &NSharedCache::TCacheThreadTestAccess::Hazard(*space, 0), 1
-            };
+            Y_ABORT_UNLESS(!NSharedCache::HasCacheThreadIndex());
+            NSharedCache::TlsCacheThreadIndex = 0;
             Y_DEFER {
-                NSharedCache::TlsCacheHazards = {};
+                NSharedCache::TlsCacheThreadIndex = NSharedCache::InvalidCacheThreadIndex;
             };
             auto operation = space->BeginOperation();
             observedHotSlots = operation.EffectiveHotSlots();
@@ -2268,11 +2263,10 @@ Y_UNIT_TEST_SUITE(TCacheSpaceTest) {
         UNIT_ASSERT(TryCalculateCacheFootprint(5, 4096, 0, 1, capacity));
         auto [spaceThreads, space] = TCacheThreadTestAccess::MakeSpace(capacity, capacity, 1);
         UNIT_ASSERT(space);
-        Y_ABORT_UNLESS(!NSharedCache::TlsCacheHazards);
-        NSharedCache::TlsCacheHazards = { &NSharedCache::TCacheThreadTestAccess::Hazard(*space, 0),
-            1 };
+        Y_ABORT_UNLESS(!NSharedCache::HasCacheThreadIndex());
+        NSharedCache::TlsCacheThreadIndex = 0;
         Y_DEFER {
-            NSharedCache::TlsCacheHazards = {};
+            NSharedCache::TlsCacheThreadIndex = NSharedCache::InvalidCacheThreadIndex;
         };
 
         auto outer = space->BeginOperation();
@@ -2505,11 +2499,10 @@ Y_UNIT_TEST_SUITE(TCacheSpaceTest) {
         UNIT_ASSERT(TryCalculateCacheFootprint(5, 4096, 0, 1, capacity));
         auto [spaceThreads, space] = TCacheThreadTestAccess::MakeSpace(capacity, capacity, 1);
         UNIT_ASSERT(space);
-        Y_ABORT_UNLESS(!NSharedCache::TlsCacheHazards);
-        NSharedCache::TlsCacheHazards = { &NSharedCache::TCacheThreadTestAccess::Hazard(*space, 0),
-            1 };
+        Y_ABORT_UNLESS(!NSharedCache::HasCacheThreadIndex());
+        NSharedCache::TlsCacheThreadIndex = 0;
         Y_DEFER {
-            NSharedCache::TlsCacheHazards = {};
+            NSharedCache::TlsCacheThreadIndex = NSharedCache::InvalidCacheThreadIndex;
         };
         auto operation = space->BeginOperation();
 
@@ -2554,12 +2547,10 @@ Y_UNIT_TEST_SUITE(TCacheSpaceTest) {
         TVector<std::thread> threads;
         for (ui32 thread = 0; thread < ThreadCount; ++thread) {
             threads.emplace_back([&, thread] {
-                Y_ABORT_UNLESS(!NSharedCache::TlsCacheHazards);
-                NSharedCache::TlsCacheHazards = {
-                    &NSharedCache::TCacheThreadTestAccess::Hazard(*space, thread), 1
-                };
+                Y_ABORT_UNLESS(!NSharedCache::HasCacheThreadIndex());
+                NSharedCache::TlsCacheThreadIndex = thread;
                 Y_DEFER {
-                    NSharedCache::TlsCacheHazards = {};
+                    NSharedCache::TlsCacheThreadIndex = NSharedCache::InvalidCacheThreadIndex;
                 };
                 auto operation = space->BeginOperation();
                 for (;;) {
@@ -2594,11 +2585,10 @@ Y_UNIT_TEST_SUITE(TCacheSpaceTest) {
         UNIT_ASSERT(TryCalculateCacheFootprint(5, 4096, 0, 1, capacity));
         auto [spaceThreads, space] = TCacheThreadTestAccess::MakeSpace(capacity, capacity, 1);
         UNIT_ASSERT(space);
-        Y_ABORT_UNLESS(!NSharedCache::TlsCacheHazards);
-        NSharedCache::TlsCacheHazards = { &NSharedCache::TCacheThreadTestAccess::Hazard(*space, 0),
-            1 };
+        Y_ABORT_UNLESS(!NSharedCache::HasCacheThreadIndex());
+        NSharedCache::TlsCacheThreadIndex = 0;
         Y_DEFER {
-            NSharedCache::TlsCacheHazards = {};
+            NSharedCache::TlsCacheThreadIndex = NSharedCache::InvalidCacheThreadIndex;
         };
         auto operation = space->BeginOperation();
 
@@ -2631,11 +2621,10 @@ Y_UNIT_TEST_SUITE(TCacheSpaceTest) {
         UNIT_ASSERT(TryCalculateCacheFootprint(5, 4096, 0, 1, capacity));
         auto [spaceThreads, space] = TCacheThreadTestAccess::MakeSpace(capacity, capacity, 1);
         UNIT_ASSERT(space);
-        Y_ABORT_UNLESS(!NSharedCache::TlsCacheHazards);
-        NSharedCache::TlsCacheHazards = { &NSharedCache::TCacheThreadTestAccess::Hazard(*space, 0),
-            1 };
+        Y_ABORT_UNLESS(!NSharedCache::HasCacheThreadIndex());
+        NSharedCache::TlsCacheThreadIndex = 0;
         Y_DEFER {
-            NSharedCache::TlsCacheHazards = {};
+            NSharedCache::TlsCacheThreadIndex = NSharedCache::InvalidCacheThreadIndex;
         };
         auto operation = space->BeginOperation();
 
@@ -2679,11 +2668,10 @@ Y_UNIT_TEST_SUITE(TCacheSpaceTest) {
 
         auto [spaceThreads, space] = TCacheThreadTestAccess::MakeSpace(small, large, 1);
         UNIT_ASSERT(space);
-        Y_ABORT_UNLESS(!NSharedCache::TlsCacheHazards);
-        NSharedCache::TlsCacheHazards = { &NSharedCache::TCacheThreadTestAccess::Hazard(*space, 0),
-            1 };
+        Y_ABORT_UNLESS(!NSharedCache::HasCacheThreadIndex());
+        NSharedCache::TlsCacheThreadIndex = 0;
         Y_DEFER {
-            NSharedCache::TlsCacheHazards = {};
+            NSharedCache::TlsCacheThreadIndex = NSharedCache::InvalidCacheThreadIndex;
         };
         THandle* smallHandles = TCacheSpaceTestAccess::Handles(*space);
         smallHandles[2].Key0.store(17, std::memory_order_relaxed);
@@ -2783,11 +2771,10 @@ Y_UNIT_TEST_SUITE(TCacheSpaceTest) {
 
         auto [spaceThreads, space] = TCacheThreadTestAccess::MakeSpace(small, large, 1);
         UNIT_ASSERT(space);
-        Y_ABORT_UNLESS(!NSharedCache::TlsCacheHazards);
-        NSharedCache::TlsCacheHazards = { &NSharedCache::TCacheThreadTestAccess::Hazard(*space, 0),
-            1 };
+        Y_ABORT_UNLESS(!NSharedCache::HasCacheThreadIndex());
+        NSharedCache::TlsCacheThreadIndex = 0;
         Y_DEFER {
-            NSharedCache::TlsCacheHazards = {};
+            NSharedCache::TlsCacheThreadIndex = NSharedCache::InvalidCacheThreadIndex;
         };
 
         TTransition transition;
@@ -2826,11 +2813,10 @@ Y_UNIT_TEST_SUITE(TCacheSpaceTest) {
 
         auto [spaceThreads, space] = TCacheThreadTestAccess::MakeSpace(small, large, 1);
         UNIT_ASSERT(space);
-        Y_ABORT_UNLESS(!NSharedCache::TlsCacheHazards);
-        NSharedCache::TlsCacheHazards = { &NSharedCache::TCacheThreadTestAccess::Hazard(*space, 0),
-            1 };
+        Y_ABORT_UNLESS(!NSharedCache::HasCacheThreadIndex());
+        NSharedCache::TlsCacheThreadIndex = 0;
         Y_DEFER {
-            NSharedCache::TlsCacheHazards = {};
+            NSharedCache::TlsCacheThreadIndex = NSharedCache::InvalidCacheThreadIndex;
         };
 
         TTransition canceled;
@@ -2877,11 +2863,10 @@ Y_UNIT_TEST_SUITE(TCacheSpaceTest) {
 
         auto [spaceThreads, space] = TCacheThreadTestAccess::MakeSpace(large, large, 1);
         UNIT_ASSERT(space);
-        Y_ABORT_UNLESS(!NSharedCache::TlsCacheHazards);
-        NSharedCache::TlsCacheHazards = { &NSharedCache::TCacheThreadTestAccess::Hazard(*space, 0),
-            1 };
+        Y_ABORT_UNLESS(!NSharedCache::HasCacheThreadIndex());
+        NSharedCache::TlsCacheThreadIndex = 0;
         Y_DEFER {
-            NSharedCache::TlsCacheHazards = {};
+            NSharedCache::TlsCacheThreadIndex = NSharedCache::InvalidCacheThreadIndex;
         };
         {
             auto operation = space->BeginOperation();

@@ -307,16 +307,16 @@ public:
 
 #if CORO_THROUGH_THREADS
     void BeforeResume() override {
-        CacheHazards_ = TlsCacheHazards;
+        CacheThreadIndex_ = TlsCacheThreadIndex;
     }
 #endif
 
     void Run() override {
 #if CORO_THROUGH_THREADS
-        // Borrow the waiting executor's cache hazard array on the coroutine thread
-        TlsCacheHazards = CacheHazards_;
+        // Borrow the waiting executor's cache slot on the coroutine thread
+        TlsCacheThreadIndex = CacheThreadIndex_;
         Y_DEFER {
-            TlsCacheHazards = {};
+            TlsCacheThreadIndex = InvalidCacheThreadIndex;
         };
 #endif
         try {
@@ -356,10 +356,10 @@ private:
             THolder<IEventHandle> event;
             {
 #if CORO_THROUGH_THREADS
-                TlsCacheHazards = {};
+                TlsCacheThreadIndex = InvalidCacheThreadIndex;
                 Y_DEFER {
-                    // BeforeResume captured the new executor's array, including teardown's empty view
-                    TlsCacheHazards = CacheHazards_;
+                    // BeforeResume captured the new executor's index, including teardown's unregistered state
+                    TlsCacheThreadIndex = CacheThreadIndex_;
                 };
 #endif
                 event = WaitForEvent();
@@ -501,7 +501,7 @@ private:
     }
 
 #if CORO_THROUGH_THREADS
-    TArrayRef<TSpaceHazard> CacheHazards_;
+    ui32 CacheThreadIndex_ = InvalidCacheThreadIndex;
 #endif
 
     TPageCache PageCache;

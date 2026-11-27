@@ -1,3 +1,4 @@
+#include <ydb/core/tablet_flat/cache_thread_test.h>
 #include <ydb/core/tablet_flat/test/libs/table/cache_fixture.h>
 #include "flat_page_btree_index.h"
 #include "flat_part_charge_flat_index.h"
@@ -81,7 +82,8 @@ namespace {
 
     ui32 ActiveReadOperations() {
         return NSharedCache::SpaceHazardActiveCount(
-            NSharedCache::TlsCacheHazards[0].State.load(std::memory_order_relaxed));
+            NSharedCache::TCacheThreadTestAccess::CurrentHazard(TCache::Get())
+                .State.load(std::memory_order_relaxed));
     }
 
     class TReadEnv : public NTabletFlatExecutor::TPageCollectionReadEnv {

@@ -588,8 +588,8 @@ bool TCacheSpace::TryDrainTransition(TTransition& transition) noexcept {
 }
 
 bool TCacheSpace::TryDrainBefore(ui32 publishedGeneration, ui32& nextHazardIndex) noexcept {
-    while (nextHazardIndex < HazardSlotCount_) {
-        auto& state = Hazards_[nextHazardIndex]->State;
+    while (nextHazardIndex < HazardCount_) {
+        auto& state = Hazards_[nextHazardIndex].State;
         ui64 hazardState = state.load(std::memory_order_acquire);
         if (SpaceHazardGeneration(hazardState) >= publishedGeneration) {
             ++nextHazardIndex;
@@ -618,7 +618,7 @@ bool TCacheSpace::TryDrainBefore(ui32 publishedGeneration, ui32& nextHazardIndex
 bool TCacheSpace::PublishFinalView(TTransition& transition) noexcept {
     const TSpaceState expectedState = CurrentSpaceState();
     if (transition.Phase_ != ETransitionPhase::Migrate
-        || transition.NextHazardIndex_ != HazardSlotCount_
+        || transition.NextHazardIndex_ != HazardCount_
         || expectedState.Resizing()
         || expectedState.AddressBits() != transition.TargetConfiguration_.AddressBits
         || expectedState.Generation() == MaxSpaceGeneration) {
@@ -772,7 +772,7 @@ template <bool WithHook>
 bool TCacheSpace::TryReleaseTransitionImpl(TTransition& transition, TReleaseHook hook) noexcept {
     if ((transition.Phase_ != ETransitionPhase::Release
             && transition.Phase_ != ETransitionPhase::ReleaseRetry)
-        || transition.NextHazardIndex_ != HazardSlotCount_) {
+        || transition.NextHazardIndex_ != HazardCount_) {
         return false;
     }
 

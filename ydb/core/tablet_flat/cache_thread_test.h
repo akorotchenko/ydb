@@ -9,32 +9,33 @@
 
 #include <memory>
 #include <thread>
-#include <vector>
 
 namespace NKikimr::NSharedCache {
 
 class TCacheTestThreadContext {
 public:
-    TCacheTestThreadContext(NActors::TActorSystem& system, TSpaceHazard& hazard)
+    explicit TCacheTestThreadContext(NActors::TActorSystem& system, ui32 index = 0)
         : Thread_(0, &system, nullptr, "cache-test")
-        , Context_(Mailbox_, Thread_, GetCycleCountFast(), NActors::TActorId{}) {
-        Y_ABORT_UNLESS(!NActors::TlsActivationContext && !TlsCacheHazards);
+        , Context_(Mailbox_, Thread_, GetCycleCountFast(), NActors::TActorId{})
+        , Index_(index)
+    {
+        Y_ABORT_UNLESS(!NActors::TlsActivationContext && !HasCacheThreadIndex());
         NActors::TlsActivationContext = &Context_;
-        TlsCacheHazards = { &hazard, 1 };
+        TlsCacheThreadIndex = Index_;
     }
 
     ~TCacheTestThreadContext() {
         Y_DEBUG_ABORT_UNLESS(NActors::TlsActivationContext == &Context_);
-        Y_DEBUG_ABORT_UNLESS(TlsCacheHazards
-            && !SpaceHazardIsActive(TlsCacheHazards[0].State.load(std::memory_order_relaxed)));
+        Y_DEBUG_ABORT_UNLESS(TlsCacheThreadIndex == Index_);
         NActors::TlsActivationContext = nullptr;
-        TlsCacheHazards = {};
+        TlsCacheThreadIndex = InvalidCacheThreadIndex;
     }
 
 private:
     NActors::TMailbox Mailbox_;
     NActors::TExecutorThread Thread_;
     NActors::TActorContext Context_;
+    ui32 Index_;
 };
 
 class TCacheThreadTestAccess {
@@ -45,8 +46,7 @@ class TCacheThreadTestAccess {
         }
 
         void OnAfterStart(NActors::TActorSystem& system) override {
-            auto& threads = *system.GetSubSystem<TCacheThreadSubSystem>();
-            Context_ = MakeHolder<TCacheTestThreadContext>(system, threads.Hazard());
+            Context_ = MakeHolder<TCacheTestThreadContext>(system);
         }
 
         void OnBeforeStop(NActors::TActorSystem&) override {
@@ -57,32 +57,20 @@ class TCacheThreadTestAccess {
         THolder<TCacheTestThreadContext> Context_;
     };
 
-    class TSimulatedThreadHazards {
+    class TSimulatedThreadIndex {
     public:
-        explicit TSimulatedThreadHazards(ui32 cacheCount)
-            : CacheCount_(cacheCount) {
-            Y_ABORT_UNLESS(!TlsCacheHazards);
-            Hazards.reserve(NActors::MaxWorkers);
-            for (ui32 thread = 0; thread < NActors::MaxWorkers; ++thread) {
-                Hazards.push_back(std::make_shared<TSpaceHazard[]>(cacheCount));
-            }
-            TlsCacheHazards = { Hazards.front().get(), cacheCount };
+        TSimulatedThreadIndex() {
+            Y_ABORT_UNLESS(!HasCacheThreadIndex());
+            TlsCacheThreadIndex = 0;
         }
 
-        ~TSimulatedThreadHazards() {
+        ~TSimulatedThreadIndex() {
             Y_ABORT_UNLESS(Thread_ == std::this_thread::get_id());
-            Y_DEBUG_ABORT_UNLESS(TlsCacheHazards.data() == Hazards.front().get());
-            for (ui32 index = 0; index < CacheCount_; ++index) {
-                Y_DEBUG_ABORT_UNLESS(!SpaceHazardIsActive(
-                    TlsCacheHazards[index].State.load(std::memory_order_relaxed)));
-            }
-            TlsCacheHazards = {};
+            Y_DEBUG_ABORT_UNLESS(TlsCacheThreadIndex == 0);
+            TlsCacheThreadIndex = InvalidCacheThreadIndex;
         }
-
-        std::vector<std::shared_ptr<TSpaceHazard[]>> Hazards;
 
     private:
-        const ui32 CacheCount_;
         const std::thread::id Thread_ = std::this_thread::get_id();
     };
 
@@ -96,12 +84,29 @@ public:
     }
 
     static TSpaceHazard& Hazard(const TCacheSpace& space, ui32 index = 0) {
-        return *space.Hazards_.at(index);
+        Y_ABORT_UNLESS(index < space.HazardCount_);
+        return space.Hazards_[index];
     }
 
     template <class TTraits>
     static TSpaceHazard& Hazard(const TCacheImpl<TTraits>& cache, ui32 index = 0) {
         return Hazard(*cache.Space_, index);
+    }
+
+    template <class TTraits>
+    static TSpaceHazard& CurrentHazard(const TCacheImpl<TTraits>& cache) {
+        return Hazard(cache, TlsCacheThreadIndex);
+    }
+
+    static void SetTestCache(TCacheImpl<TTestTraits>& cache, ui32 index = 0) noexcept {
+        Y_ABORT_UNLESS(index < cache.Space_->HazardCount_);
+        TTestTraits::CurrentCache = &cache;
+        TlsCacheThreadIndex = index;
+    }
+
+    static void ClearTestCache() noexcept {
+        TlsCacheThreadIndex = InvalidCacheThreadIndex;
+        TTestTraits::CurrentCache = nullptr;
     }
 
     template <class TRuntime>
@@ -114,33 +119,20 @@ template <class TRuntime>
 inline void TCacheThreadTestAccess::Setup(TRuntime& runtime) {
     auto previous = std::move(runtime.SetupNodeSubSystems);
     const ui32 count = runtime.IsRealThreads() ? 1 : NActors::MaxWorkers;
-    const ui32 cacheCount = runtime.IsRealThreads() ? 1 : runtime.GetNodeCount();
-    const bool applicationThread = !runtime.IsRealThreads() && runtime.GetNodeCount() == 1;
-    runtime.SetupNodeSubSystems = [count, cacheCount, applicationThread,
+    const bool simulatedNodes = !runtime.IsRealThreads() && runtime.GetNodeCount() > 1;
+    const bool applicationThread = !runtime.IsRealThreads() && !simulatedNodes;
+    runtime.SetupNodeSubSystems = [count, simulatedNodes, applicationThread,
                                       previous = std::move(previous),
-                                      hazards = std::shared_ptr<TSimulatedThreadHazards>{}](
+                                      index = std::shared_ptr<TSimulatedThreadIndex>{}](
                                       ui32 node, NActors::TActorSystemSetup* setup) mutable {
         if (previous) {
             previous(node, setup);
         }
-        if (auto* registered = NActors::GetSubSystem<TCacheThreadSubSystem>(setup->SubSystems)) {
-            Y_ABORT_UNLESS(cacheCount == 1
-                    || (registered->HazardIndex_ == node
-                        && !registered->Hazards_.empty()
-                        && registered->Hazards_.front().get() == TlsCacheHazards.data()
-                        && TlsCacheHazards.size() == cacheCount),
-                "Simulated nodes must share the cache test hazard arrays");
-        } else {
-            auto threads = std::make_unique<TCacheThreadSubSystem>(cacheCount > 1 ? 0 : count);
-            if (cacheCount > 1) {
-                // The setup callback retains the arrays until every simulated node has been cleaned up
-                if (!hazards) {
-                    hazards = std::make_shared<TSimulatedThreadHazards>(cacheCount);
-                }
-                threads->Hazards_ = hazards->Hazards;
-                threads->HazardIndex_ = node;
+        if (!NActors::GetSubSystem<TCacheThreadSubSystem>(setup->SubSystems)) {
+            if (simulatedNodes && !index) {
+                index = std::make_shared<TSimulatedThreadIndex>();
             }
-            setup->RegisterSubSystem(std::move(threads));
+            setup->RegisterSubSystem(std::make_unique<TCacheThreadSubSystem>(count));
         }
         if (applicationThread
             && !NActors::GetSubSystem<TApplicationThreadSubSystem>(setup->SubSystems)) {

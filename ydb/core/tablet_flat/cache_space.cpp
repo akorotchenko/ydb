@@ -137,8 +137,8 @@ TCacheItem TCacheSpace::TakeSpareForShrink(ui64 allocationLimit) noexcept {
         return TCacheItem{};
     };
 
-    for (ui32 index = 0; index < HazardSlotCount_; ++index) {
-        TCacheItem cacheItem = take(*Hazards_[index]);
+    for (ui32 index = 0; index < HazardCount_; ++index) {
+        TCacheItem cacheItem = take(Hazards_[index]);
         if (!cacheItem.IsNull()) {
             return cacheItem;
         }
@@ -178,8 +178,7 @@ bool TryCalculateCacheFootprint(ui8 addressBits, ui64 expectedPageSize, ui64 fix
         || !TryAccumulateProduct(handleCount / 2, sizeof(std::atomic<ui64>), staticBytes)
         || !TryAccumulateProduct(handleCount / 2, sizeof(std::atomic<ui64>), staticBytes)
         || !TryAccumulateProduct(handleCount, sizeof(std::atomic<ui64>), staticBytes)
-        || !TryAccumulateProduct(
-            Max<ui64>(hazardCount, 1), sizeof(TSpaceHazard) + sizeof(TSpaceHazard*), staticBytes)) {
+        || !TryAccumulateProduct(Max<ui64>(hazardCount, 1), sizeof(TSpaceHazard), staticBytes)) {
         return false;
     }
 
@@ -308,13 +307,11 @@ bool TCacheSpace::Initialize(const TCacheCapacityConfig& current,
             TCacheItem::Make(0, static_cast<ui32>(index)).Raw(), std::memory_order_relaxed);
     }
 
-    HazardIndex_ = threads.HazardIndex_;
-    Hazards_.reserve(threads.ThreadCount());
-    for (const auto& hazard : threads.Hazards_) {
-        Hazards_.push_back(&hazard[HazardIndex_]);
-    }
-    HazardSlotCount_ = Hazards_.size();
     HazardCount_ = threads.ThreadCount();
+    Hazards_ = std::make_unique<TSpaceHazard[]>(HazardCount_);
+    for (ui32 index = 0; index < HazardCount_; ++index) {
+        Hazards_[index].Space = this;
+    }
     Capacity_ = current;
     ReservedCapacity_ = reserved;
     NewestViewOwner_ = std::move(view);
@@ -329,7 +326,6 @@ bool TCacheSpace::Initialize(const TCacheCapacityConfig& current,
     SetTierSlotCounts(initialView, current);
     const TSpaceState initialState = TSpaceState::Make(0, current.AddressBits);
     PrepareView(initialState, initialView);
-    SetHazardSpace(Hazards_, this);
     SpaceState_.store(initialState.Raw(), std::memory_order_release);
     for (auto tier : { ECacheTier::Regular, ECacheTier::Keep }) {
         EffectiveHotSlots_[tier].store(current.Tiers[tier].HotSlots, std::memory_order_release);
@@ -390,13 +386,14 @@ bool TSpaceOperation::ReclaimSpareHandle() noexcept {
 }
 
 bool TCacheSpace::ReclaimSpareHandle(TSpaceOperation& spaceOp) noexcept {
-    for (TSpaceHazard* hazard : Hazards_) {
-        ui64 raw = hazard->SpareItem.load(std::memory_order_acquire);
+    for (ui32 index = 0; index < HazardCount_; ++index) {
+        auto& spare = Hazards_[index].SpareItem;
+        ui64 raw = spare.load(std::memory_order_acquire);
         const TCacheItem cacheItem = TCacheItem::FromRaw(raw);
         if (cacheItem.IsNull() || cacheItem.Index() >= spaceOp.AccessibleHandleCount()) {
             continue;
         }
-        if (!hazard->SpareItem.compare_exchange_strong(
+        if (!spare.compare_exchange_strong(
                 raw, 0, std::memory_order_acquire, std::memory_order_relaxed)) {
             continue;
         }

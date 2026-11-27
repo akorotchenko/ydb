@@ -1,3 +1,4 @@
+#include <ydb/core/tablet_flat/cache_thread_test.h>
 #include <ydb/core/tablet_flat/test/libs/table/cache_fixture.h>
 #include <ydb/core/tablet_flat/test/libs/rows/layout.h>
 
@@ -116,7 +117,10 @@ namespace {
         NActors::TSharedData FindPage(
             TCacheOperationView<TProdTraits>&, TCollection&, TPageOffset offset) override
         {
-            UNIT_ASSERT_VALUES_EQUAL(SpaceHazardActiveCount(TlsCacheHazards[0].State.load()), 1);
+            UNIT_ASSERT_VALUES_EQUAL(
+                SpaceHazardActiveCount(
+                    TCacheThreadTestAccess::CurrentHazard(TCache::Get()).State.load()),
+                1);
             ++LookupBatches.back();
             if (const auto* page = CorePages.FindPtr(offset)) {
                 return *page;
@@ -127,7 +131,8 @@ namespace {
         void FetchIndexLevel(
             TCollection&, TVector<TPageLocation>&&, const TLogoBlobID& walkCollectionId) override
         {
-            UNIT_ASSERT(!SpaceHazardIsActive(TlsCacheHazards[0].State.load()));
+            UNIT_ASSERT(!SpaceHazardIsActive(
+                TCacheThreadTestAccess::CurrentHazard(TCache::Get()).State.load()));
             UNIT_ASSERT_C(AllowFetch, "Unexpected index fetch");
             FetchWalkCollectionId = walkCollectionId;
         }
@@ -212,7 +217,8 @@ Y_UNIT_TEST_SUITE_F(TCacheBTreeWalkController, ::NKikimr::NTable::NTest::TTableC
         UNIT_ASSERT_VALUES_EQUAL(host.LookupBatches[0], 1);
         UNIT_ASSERT_VALUES_EQUAL(host.LookupBatches[1], 3);
         UNIT_ASSERT(host.FetchWalkCollectionId == host.Collection->Id());
-        UNIT_ASSERT(!SpaceHazardIsActive(TlsCacheHazards[0].State.load()));
+        UNIT_ASSERT(!SpaceHazardIsActive(
+            TCacheThreadTestAccess::CurrentHazard(TCache::Get()).State.load()));
     }
 
     Y_UNIT_TEST(CoreKeepIndexUsesPendingQueueAndParsesReadyPage) {

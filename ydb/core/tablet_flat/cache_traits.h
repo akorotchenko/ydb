@@ -135,13 +135,14 @@ struct TTestTraits {
     void NotifyCollectionBytesChanged(const TLogoBlobID&, TCollectionCacheItem) const noexcept {}
 
     static void* TryGetCache() noexcept {
-        // Standalone test caches use index zero
-        return TlsCacheHazards ? TlsCacheHazards[0].TestCache : nullptr;
+        return HasCacheThreadIndex() ? CurrentCache : nullptr;
     }
 
     static bool InstallCache(void*) noexcept {
         return true;
     }
+
+    static inline thread_local constinit void* CurrentCache = nullptr;
 };
 
 struct TCachePolicy {

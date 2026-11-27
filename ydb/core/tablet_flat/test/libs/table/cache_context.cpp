@@ -45,26 +45,26 @@ TTableCacheContext::TTableCacheContext()
 {}
 
 TTableCacheContext::TTableCacheContext(const NSharedCache::TCacheCapacityConfig& capacity) {
-    Y_ABORT_UNLESS(!NActors::TlsActivationContext && !NSharedCache::TlsCacheHazards);
+    Y_ABORT_UNLESS(!NActors::TlsActivationContext && !NSharedCache::HasCacheThreadIndex());
     Context_ = MakeHolder<TActorSystemStub>();
     NKikimrConfig::TFeatureFlags flags;
     flags.SetEnableLockFreePageCache(true);
     Context_->AppData.InitFeatureFlags(flags);
     constexpr ui32 hazards = NActors::MaxWorkers;
     Threads_ = MakeHolder<NSharedCache::TCacheThreadSubSystem>(hazards);
-    NSharedCache::TlsCacheHazards = { &Threads_->Hazard(), 1 };
+    NSharedCache::TlsCacheThreadIndex = 0;
     try {
         auto cache = NSharedCache::TCache::Create(
             NSharedCache::TCacheSpace::Create(capacity, capacity, *Threads_), capacity.Limit);
         Y_ENSURE(cache);
     } catch (...) {
-        NSharedCache::TlsCacheHazards = {};
+        NSharedCache::TlsCacheThreadIndex = NSharedCache::InvalidCacheThreadIndex;
         throw;
     }
 }
 
 TTableCacheContext::~TTableCacheContext() {
-    NSharedCache::TlsCacheHazards = {};
+    NSharedCache::TlsCacheThreadIndex = NSharedCache::InvalidCacheThreadIndex;
     Context_.Reset();
 }
 

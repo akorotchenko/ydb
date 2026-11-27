@@ -222,7 +222,7 @@ Y_UNIT_TEST_SUITE(TFlatExecutorLeases) {
     };
 
     void DoBasics(bool deliverDropLease, bool enableInitialLease, bool sleepAfterInitialWrite = false) {
-        Y_ABORT_UNLESS(!TlsActivationContext && !NSharedCache::TlsCacheHazards);
+        Y_ABORT_UNLESS(!TlsActivationContext && !NSharedCache::HasCacheThreadIndex());
         TTestBasicRuntime runtime(2);
         SetupTabletServices(runtime);
         runtime.SetLogPriority(NKikimrServices::TABLET_MAIN, NActors::NLog::PRI_DEBUG);

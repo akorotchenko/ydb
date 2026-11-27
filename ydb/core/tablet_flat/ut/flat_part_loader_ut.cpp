@@ -180,7 +180,8 @@ namespace {
 
     ui32 ActiveLoaderOperations() {
         return NSharedCache::SpaceHazardActiveCount(
-            NSharedCache::TlsCacheHazards[0].State.load(std::memory_order_relaxed));
+            NSharedCache::TCacheThreadTestAccess::CurrentHazard(TCache::Get())
+                .State.load(std::memory_order_relaxed));
     }
 
     const NPageCollection::TPageData& FindWrittenPage(const TBundle::TResult& written,

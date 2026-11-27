@@ -129,11 +129,6 @@ TCache::TCacheImpl(THolder<TCacheSpace> space, ui64 hardLimit, TTraits traits)
                 static_cast<TCache*>(context)->NotifyResourcesAvailable();
             },
     };
-    if constexpr (std::is_same_v<TTraits, TTestTraits>) {
-        for (TSpaceHazard* hazard : Space_->Hazards_) {
-            hazard->TestCache = this;
-        }
-    }
     RefreshSoftLimit();
 }
 

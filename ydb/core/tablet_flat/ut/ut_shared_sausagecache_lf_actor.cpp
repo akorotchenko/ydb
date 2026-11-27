@@ -856,7 +856,7 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
     }
 
     Y_UNIT_TEST(QueuedResultIsAbandonedDuringRuntimeShutdown) {
-        UNIT_ASSERT(!TlsActivationContext && !TlsCacheHazards);
+        UNIT_ASSERT(!TlsActivationContext && !HasCacheThreadIndex());
         {
             TSharedPageCacheMock sharedCache;
             UNIT_ASSERT_VALUES_EQUAL(
@@ -872,7 +872,7 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
             const auto recipient = sharedCache.Runtime.AllocateEdgeActor();
             sharedCache.Runtime.Send(new IEventHandle(recipient, {}, result), 0, true);
         }
-        UNIT_ASSERT(!TlsActivationContext && !TlsCacheHazards);
+        UNIT_ASSERT(!TlsActivationContext && !HasCacheThreadIndex());
     }
 
     void ReviewBootWaitsForCache(bool follower) {
@@ -950,7 +950,7 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
         config.SetMemoryLimit(0);
         UNIT_ASSERT_EXCEPTION_CONTAINS(
             TSharedPageCacheMock(config), yexception, "Shared-cache MemoryLimit must be positive");
-        UNIT_ASSERT(!TlsActivationContext && !TlsCacheHazards);
+        UNIT_ASSERT(!TlsActivationContext && !HasCacheThreadIndex());
     }
 
     Y_UNIT_TEST(ReservationUsesNodeCeilingAndAllowsLaterGrowth) {
@@ -1212,8 +1212,7 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
         for (ui32 index = 0; index < 8; ++index) {
             threads.emplace_back(
                 [&, index, owner = page.Acquire(), metadata = collection.Acquire()]() mutable {
-                    TCacheTestThreadContext context(
-                        *actorSystem, TCacheThreadTestAccess::Hazard(pages, index + 1));
+                    TCacheTestThreadContext context(*actorSystem, index + 1);
                     while (!start.load(std::memory_order_acquire)) {
                         std::this_thread::yield();
                     }
@@ -1583,7 +1582,8 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
             saved.AddWrittenBatch(batch, { pages.data(), prefix }, true);
             saved.AddWrittenBatch(batch, { pages.data() + prefix, pages.size() - prefix }, true);
         }
-        UNIT_ASSERT(!SpaceHazardIsActive(TlsCacheHazards[0].State.load()));
+        UNIT_ASSERT(!SpaceHazardIsActive(
+            TCacheThreadTestAccess::CurrentHazard(TCache::Get()).State.load()));
         UNIT_ASSERT_VALUES_EQUAL(saved.Pages.size(), pageCount);
         UNIT_ASSERT_VALUES_EQUAL(cache.ReservedPages(), 0);
         UNIT_ASSERT_VALUES_EQUAL(cache.PayloadUsage(), pageCount * PAGE_TOTAL_SIZE);
@@ -1613,7 +1613,8 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
             empty.AddWrittenBatch(batch, {}, false);
         }
         UNIT_ASSERT(empty.Pages.empty() && !empty.CacheItem);
-        UNIT_ASSERT(!SpaceHazardIsActive(TlsCacheHazards[0].State.load()));
+        UNIT_ASSERT(!SpaceHazardIsActive(
+            TCacheThreadTestAccess::CurrentHazard(TCache::Get()).State.load()));
         auto collection = NTable::NTest::AdmitCollection(cache, sharedCache.Collection1);
         UNIT_ASSERT(cache.SetCollectionPagesCacheMode(collection.CacheItem(), ECacheMode::Regular));
         TEvSaveCompactedPages saved(collection.Acquire());
@@ -1627,7 +1628,8 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
             saved.AddWrittenBatch(batch, sticky, true);
             saved.AddWrittenBatch(batch, regular, false);
         }
-        UNIT_ASSERT(!SpaceHazardIsActive(TlsCacheHazards[0].State.load()));
+        UNIT_ASSERT(!SpaceHazardIsActive(
+            TCacheThreadTestAccess::CurrentHazard(TCache::Get()).State.load()));
         UNIT_ASSERT_VALUES_EQUAL(saved.Pages.size(), 3);
         UNIT_ASSERT(saved.Pages[0] == _P(0) && saved.Pages[1] == _P(1) && saved.Pages[2] == _P(0));
         TCachePageRef first;
@@ -2409,8 +2411,8 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
         sharedCache.CheckFetches({ TFetch{ 10, sharedCache.Collection1, { page } } });
         sharedCache.Provide(sharedCache.Collection1, { page });
         auto pages = sharedCache.CheckResults({ TFetch{ 1, sharedCache.Collection1, { page } } });
-        auto* core = &NSharedCache::TCache::Get();
         UNIT_ASSERT(pages.at(0).IsSticky());
+        auto* core = &NSharedCache::TCache::Get();
         TCachePageRef copy;
         TCacheCollectionRef collection;
         UNIT_ASSERT(
@@ -2751,7 +2753,6 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
         sharedCache.Provide(sharedCache.Collection1, locations);
         auto admitted =
             sharedCache.CheckResults({ TFetch{ 1, sharedCache.Collection1, expected } });
-        auto* core = &NSharedCache::TCache::Get();
 
         TIntrusivePtr<TRequestCompletion> completion =
             new TRequestCompletion(TRequestCompletionParams{
@@ -2771,10 +2772,9 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
         for (ui32 index = 0; index < PageCount; ++index) {
             auto page = std::move(admitted.at(index + 1));
             threads.emplace_back(
-                [completion, index, core, actorSystem = sharedCache.Runtime.GetActorSystem(0),
+                [completion, index, actorSystem = sharedCache.Runtime.GetActorSystem(0),
                     page = std::move(page)]() mutable {
-                    TCacheTestThreadContext context(
-                        *actorSystem, TCacheThreadTestAccess::Hazard(*core, index + 1));
+                    TCacheTestThreadContext context(*actorSystem, index + 1);
                     completion->Complete(index, std::move(page), EPageFetchCompletion::Ready);
                 });
         }

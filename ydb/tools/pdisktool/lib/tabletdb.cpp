@@ -85,13 +85,13 @@ public:
     explicit TApplicationContext(ui64 cacheBytes)
         : AppData_(0, 0, 0, 0, {}, nullptr, nullptr, nullptr, nullptr)
     {
-        Y_ABORT_UNLESS(!TlsActivationContext && !NSharedCache::TlsCacheHazards);
+        Y_ABORT_UNLESS(!TlsActivationContext && !NSharedCache::HasCacheThreadIndex());
         THolder<TActorSystemSetup> setup = MakeHolder<TActorSystemSetup>();
         System_ = MakeHolder<TActorSystem>(setup, &AppData_);
         Thread_ = MakeHolder<TExecutorThread>(0, System_.Get(), nullptr, "pdisktool");
         Context_ = MakeHolder<TActorContext>(Mailbox_, *Thread_, GetCycleCountFast(), TActorId{});
         TlsActivationContext = Context_.Get();
-        NSharedCache::TlsCacheHazards = { &CacheThreads_.Hazard(), 1 };
+        NSharedCache::TlsCacheThreadIndex = 0;
 
         try {
             NSharedCache::TCacheCapacityConfig capacity;
@@ -110,14 +110,14 @@ public:
             Y_ENSURE(core->UpdateSoftLimitOverride(0));
         } catch (...) {
             TlsActivationContext = nullptr;
-            NSharedCache::TlsCacheHazards = {};
+            NSharedCache::TlsCacheThreadIndex = NSharedCache::InvalidCacheThreadIndex;
             throw;
         }
     }
 
     ~TApplicationContext() {
         TlsActivationContext = nullptr;
-        NSharedCache::TlsCacheHazards = {};
+        NSharedCache::TlsCacheThreadIndex = NSharedCache::InvalidCacheThreadIndex;
     }
 
 private:
