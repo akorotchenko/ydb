@@ -123,7 +123,6 @@ SRCS(
     cache_space.cpp
     cache_space_resize.cpp
     cache_table.cpp
-    cache_thread.cpp
     cache_table_resize.cpp
     shared_handle.cpp
     shared_sausagecache.cpp

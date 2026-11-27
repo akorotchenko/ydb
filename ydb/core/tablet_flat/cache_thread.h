@@ -53,7 +53,9 @@ inline bool HasCacheThreadIndex() noexcept {
 
 class TCacheThreadSubSystem final : public NActors::ISubSystem {
 public:
-    explicit TCacheThreadSubSystem(ui32 threadCount = 0);
+    explicit TCacheThreadSubSystem(ui32 threadCount = 0)
+        : ThreadCount_(threadCount)
+    {}
 
     TCacheThreadSubSystem(const TCacheThreadSubSystem&) = delete;
     TCacheThreadSubSystem& operator=(const TCacheThreadSubSystem&) = delete;
