@@ -855,7 +855,23 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
         CheckInitialCollectionMode(ECacheMode::Sticky, true);
     }
 
-    Y_UNIT_TEST(QueuedResultIsAbandonedDuringRuntimeShutdown) {
+    Y_UNIT_TEST(QueuedResultIsDestroyedBeforeCacheDuringRuntimeShutdown) {
+        struct TShutdownResult : TEvResult {
+            TShutdownResult(TIntrusiveConstPtr<NPageCollection::IPageCollection> source,
+                bool& destroyedBeforeCache)
+                : TEvResult(std::move(source), NKikimrProto::OK, 0)
+                , DestroyedBeforeCache(destroyedBeforeCache)
+            {}
+
+            ~TShutdownResult() override {
+                // The queued result and the live cache collection both retain the descriptor
+                DestroyedBeforeCache = PageCollection.RefCount() > 1;
+            }
+
+            bool& DestroyedBeforeCache;
+        };
+
+        bool destroyedBeforeCache = false;
         UNIT_ASSERT(!TlsActivationContext && !HasCacheThreadIndex());
         {
             TSharedPageCacheMock sharedCache;
@@ -863,15 +879,17 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
                 TActivationContext::ActorSystem(), sharedCache.Runtime.GetActorSystem(0));
             UNIT_ASSERT_VALUES_EQUAL(
                 &TCache::Get(), sharedCache.Runtime.GetAppData().SharedCache.Get());
-            auto source = MakeIntrusiveConst<TPageCollectionMock>(ui64{ 19762 }, ui32{ 1 });
+            auto source = MakeIntrusiveConst<TPageCollectionMock>(
+                ui64{ 19762 }, ui32{ 1 }, TSharedData{}, ui64{ 23 });
             auto page = NTable::NTest::AdmitPage(
                 TCache::Get(), source, _P(0), TSharedData::Copy(TString(10, 'q')));
             UNIT_ASSERT(page);
-            auto* result = new TEvResult(source, NKikimrProto::OK, 0);
+            auto* result = new TShutdownResult(source, destroyedBeforeCache);
             result->Pages.emplace_back(_P(0).Offset, page.size(), std::move(page));
             const auto recipient = sharedCache.Runtime.AllocateEdgeActor();
             sharedCache.Runtime.Send(new IEventHandle(recipient, {}, result), 0, true);
         }
+        UNIT_ASSERT(destroyedBeforeCache);
         UNIT_ASSERT(!TlsActivationContext && !HasCacheThreadIndex());
     }
 

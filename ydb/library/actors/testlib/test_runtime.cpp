@@ -606,7 +606,20 @@ namespace NActors {
     }
 
     void TTestActorRuntimeBase::CleanupNodes() {
+        // Queued test events may hold references into node-owned services
+        TVector<std::shared_ptr<void>> appData;
+        appData.reserve(Nodes.size());
+        for (const auto& [_, node] : Nodes) {
+            appData.push_back(node->AppData0);
+        }
+
+        // Stop all producers before discarding their remaining events
         Nodes.clear();
+        for (ui32 round = 0; !Mailboxes.empty(); ++round) {
+            Y_ABORT_UNLESS(round < 10, "cyclic event creation while discarding test mailboxes");
+            auto mailboxes = std::exchange(Mailboxes, {});
+            mailboxes.clear();
+        }
     }
 
     bool TTestActorRuntimeBase::IsRealThreads() const {
