@@ -32,19 +32,27 @@ namespace NBlockIO {
         {
         }
 
-        TEvFetch(EPriority priority, NSharedCache::TCacheCollectionRef collection,
-            TVector<TPageLocation> pages, ui64 cookie)
-            : TEvFetch(priority, collection->PageCollection(), std::move(pages), cookie)
+        TEvFetch(EPriority priority,
+            TIntrusiveConstPtr<NPageCollection::IPageCollection> pageCollection,
+            TVector<NSharedCache::TPageFetch> pendingPages, ui64 cookie)
+            : Priority(priority)
+            , PageCollection(std::move(pageCollection))
+            , Cookie(cookie)
+            , PendingPages(std::move(pendingPages))
         {
-            Collection = std::move(collection);
+        }
+
+        size_t PageCount() const noexcept {
+            return PendingPages.empty() ? Pages.size() : PendingPages.size();
         }
 
         const EPriority Priority;
         TIntrusiveConstPtr<NPageCollection::IPageCollection> PageCollection;
-        NSharedCache::TCacheCollectionRef Collection;
         TVector<TPageLocation> Pages;
         NWilson::TTraceId TraceId;
         const ui64 Cookie;
+        bool AccountMetadata = false;
+        TVector<NSharedCache::TPageFetch> PendingPages;
     };
 
     struct TEvData: public TEventLocal<TEvData, ui32(EEv::Data)> {
@@ -69,7 +77,7 @@ namespace NBlockIO {
 
         const EStatus Status;
         TIntrusiveConstPtr<NPageCollection::IPageCollection> PageCollection;
-        NSharedCache::TCacheCollectionRef Collection;
+        TVector<NSharedCache::TPageFetch> PendingPages;
         TVector<NPageCollection::TLoadedPageData> Pages;
         NSharedCache::TCachePendingBuffers PendingBuffers;
         const ui64 Cookie;

@@ -1,4 +1,5 @@
 #include "cache.h"
+#include "flat_page_blobs.h"
 #include "shared_cache_events_lf.h"
 
 #include <ydb/library/actors/core/actorsystem.h>
@@ -25,15 +26,23 @@ TCachePageRef TEvSaveCompactedPages::AddPage(
     return cacheOp.AdmitPage(CacheItem, page.Location, std::move(page.Data), sticky);
 }
 
-void TEvSaveCompactedPages::AddWrittenBatch(
-    TCache::TOpBatch& batch, TArrayRef<NPageCollection::TPageData> pages, bool sticky)
-{
+void TEvSaveCompactedPages::AddWrittenBatch(TCache::TOpBatch& batch,
+    TArrayRef<NPageCollection::TPageData> pages, bool sticky, TCacheCollectionRef* pseudo) {
     if (pages.empty()) {
         return;
     }
     Y_DEBUG_ABORT_UNLESS(Collection_);
     for (auto& pageData : pages) {
         batch.ProcessPage([&](auto& cacheOp) {
+            if (pseudo && pageData.Location.Type == NTable::NPage::EPage::Globs) {
+                using TExtBlobs = NTable::NPage::TExtBlobs;
+                Y_ENSURE(!*pseudo);
+                auto blobs = MakeIntrusiveConst<TExtBlobs>(
+                    std::move(pageData.Data), TExtBlobs::CollectionLabel(PageCollection->Label()));
+                const auto status = cacheOp.AdmitCollection(std::move(blobs), *pseudo);
+                Y_ENSURE(status != ECacheResultStatus::NoResource);
+                return;
+            }
             auto page = AddWrittenPage(cacheOp, std::move(pageData), sticky);
             // Release this producer's owner under the same guard, including Sticky/Cold cleanup
             TOperationItemRef<TProdTraits> owner(cacheOp.SpaceOperation(), page.TakeItemRef());

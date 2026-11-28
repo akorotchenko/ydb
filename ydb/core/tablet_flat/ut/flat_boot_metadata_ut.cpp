@@ -262,6 +262,10 @@ Y_UNIT_TEST_SUITE(TBootCollectionMetadata) {
 
             void AddPart(const NTable::TPartStore&) override {}
 
+            ui64 CollectionCount() const noexcept override {
+                return Collections.size();
+            }
+
             THashSet<TLogoBlobID> Collections;
         };
 

@@ -125,6 +125,11 @@ namespace NTable {
         virtual void SetSkipBTreeIndexV1Shadow(ui32 slot, bool skip) = 0;
         virtual void PrepareCollection(ui32 slot, TPageCollectionComponents& components, bool outer) = 0;
         virtual void Initialize(TPartSlots slots) = 0;
+
+        virtual TIntrusiveConstPtr<NPage::TExtBlobs> GetBlobs(
+            const TSharedData& data, const TLogoBlobID& label) {
+            return MakeIntrusiveConst<NPage::TExtBlobs>(data, label);
+        }
         virtual TPartStore* CreatePart(TPart::TParams params, TPart::TStat stat) = 0;
         virtual void ProvidePart(const TPart* part) = 0;
         virtual const TSharedData* TryGetSlotPage(ui32 slot, const TPageLocation& location) = 0;
@@ -291,8 +296,11 @@ namespace NTable {
             void SetCollection(ui32 slot, TCacheCollectionRef collection);
             void PrepareCollection(ui32 slot, TPageCollectionComponents& components, bool outer) override;
             void Initialize(TPartSlots slots) override;
+            TIntrusiveConstPtr<NPage::TExtBlobs> GetBlobs(
+                const TSharedData& data, const TLogoBlobID& label) override;
             TPartStore* CreatePart(TPart::TParams params, TPart::TStat stat) override;
             void Save(NActors::IEventBase& event) override;
+            void SetPseudo(TCacheCollectionRef pseudo);
 
             void ProvidePart(const TPart* part) override {
                 Y_ENSURE(!Part || Part == part);
@@ -316,6 +324,9 @@ namespace NTable {
              */
             const TSharedData* TryGetSlotPage(ui32 slot, const TPageLocation& location) override {
                 Y_ENSURE(slot < Slots.SlotsCount(), "Unsupported page collection " << slot);
+                if (location.Type == EPage::Globs) {
+                    return TryGetGlobs(slot, location);
+                }
 
                 auto readScope = BeginOpBatch();
                 return OpBatch_->ProcessPage([&](auto& cacheOp) {
@@ -343,6 +354,13 @@ namespace NTable {
 
             TFetch GetFetch() override {
                 return BuildFetch([](TLoaderFetch& fetch) {
+                    for (const auto& page : fetch.Pages) {
+                        if (page.Type == EPage::Globs) {
+                            const auto globs = page;
+                            fetch.Pages.assign(1, globs);
+                            return;
+                        }
+                    }
                     fetch.Sticky.reserve(fetch.Pages.size());
                     for (const auto& page : fetch.Pages) {
                         fetch.Sticky.push_back(ShouldKeepSticky(page.Type));
@@ -357,12 +375,18 @@ namespace NTable {
                 auto& needPages = NeedPages.at(FetchSlot);
                 auto it = needPages.find(TPageLocation(loaded.Offset));
                 Y_ENSURE(it != needPages.end(), "Got unknown page at " << loaded.Offset << " of page collection " << FetchSlot);
+                if (it->Type == EPage::Globs) {
+                    Save(NPageCollection::TPageData{ *it, loaded.Page.GetData() });
+                    return;
+                }
                 needPages.erase(it);
 
                 AddSavedPage(FetchSlot, loaded.Offset, std::move(loaded.Page));
             }
 
         private:
+            const TSharedData* TryGetGlobs(ui32 slot, const TPageLocation& location);
+
             struct TMetadataSlot {
                 NPageCollection::TLargeGlobId Descriptor;
                 bool RawPresent = false;
@@ -395,6 +419,7 @@ namespace NTable {
             }
 
             TVector<TCacheCollectionRef> PageCollections;
+            TCacheCollectionRef Pseudo;
             EMetadataState MetadataState = EMetadataState::Idle;
             ui32 MetadataRemaining = 0;
             NSharedCache::ECollectionLoadKind LastCollectionKind =
@@ -537,19 +562,6 @@ namespace NTable {
             Y_TABLET_ERROR("Cannot locate part metadata in page collections of PartComponents");
         }
 
-        static TLogoBlobID BlobsLabelFor(const TLogoBlobID &base) noexcept
-        {
-            /* By convention IPageCollection blobs label for page collection has the same logo
-                as the meta logo but Cookie + 1. Blocks writer always make a
-                gap between two subsequent meta TLargeGlobIds thus this value does
-                not overlap any real TLargeGlobId leader blob.
-             */
-
-            return
-                TLogoBlobID(
-                    base.TabletID(), base.Generation(), base.Step(),
-                    base.Channel(), 0 /* size */, base.Cookie() + 1);
-        }
 
     private:
         TPartSlots GetSlots() const noexcept

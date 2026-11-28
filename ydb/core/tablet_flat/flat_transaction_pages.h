@@ -177,6 +177,7 @@ public:
     virtual void AddCollections(TConstArrayRef<NTable::TPageCollectionComponents> components) = 0;
     // Loaders account for completed parts when their Pseudo collections are known
     virtual void AddPart(const NTable::TPartStore& part) = 0;
+    virtual ui64 CollectionCount() const noexcept = 0;
 };
 
 enum class EPageResultStatus {

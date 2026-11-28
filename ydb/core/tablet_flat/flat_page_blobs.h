@@ -13,6 +13,12 @@ namespace NPage {
 
     class TExtBlobs : public NPageCollection::IPageCollection {
     public:
+        static TLogoBlobID CollectionLabel(const TLogoBlobID& source) noexcept {
+            // The writer leaves a cookie between consecutive collection metadata blobs
+            return TLogoBlobID(source.TabletID(), source.Generation(), source.Step(),
+                source.Channel(), 0, source.Cookie() + 1);
+        }
+
         using TEntry = NPageCollection::TGlobId;
 
         struct THeader {

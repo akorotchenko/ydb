@@ -380,7 +380,8 @@ TLoader::TFetch TLoader::StageCreatePartView(bool preloadIndex)
         Y_TABLET_ERROR("TPart has small blobs, " << LoaderEnv->GetCollectionCount() << " page collections");
     }
 
-    const auto extra = BlobsLabelFor(LoaderEnv->GetCollection(slots.DescriptorSlot())->Label());
+    const auto extra = NPage::TExtBlobs::CollectionLabel(
+        LoaderEnv->GetCollection(slots.DescriptorSlot())->Label());
 
     auto *stat = Root.HasStat() ? &Root.GetStat() : nullptr;
 
@@ -439,7 +440,7 @@ TLoader::TFetch TLoader::StageCreatePartView(bool preloadIndex)
             epoch,
             std::move(partScheme),
             { FlatGroupIndexes, FlatHistoricIndexes, BTreeGroupIndexes, BTreeHistoricIndexes },
-            blobs ? new NPage::TExtBlobs(*blobs, extra) : nullptr,
+            blobs ? LoaderEnv->GetBlobs(*blobs, extra) : nullptr,
             std::move(byKeyPrefixes),
             large ? new NPage::TFrames(*large) : nullptr,
             small ? new NPage::TFrames(*small) : nullptr,

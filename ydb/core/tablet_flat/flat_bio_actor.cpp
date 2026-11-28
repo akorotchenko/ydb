@@ -50,21 +50,32 @@ void TBlockIO::Inbox(TEventHandlePtr &eh)
         RequestCookie = ev->Cookie;
 
         PageCollection = std::move(ev->PageCollection);
-        Collection = std::move(ev->Collection);
-        Pages = std::move(ev->Pages);
-        Y_ENSURE(Pages, "Got TFetch request without pages list");
-        PagesToBlobsConverter = new TPagesToBlobsConverter(*PageCollection, Pages);
-        if (Collection) {
+        const size_t pageCount = ev->PageCount();
+        Y_ENSURE(pageCount, "Got TFetch request without pages list");
+        BlockStates.reserve(pageCount);
+        if (ev->PendingPages) {
+            PendingPages = std::move(ev->PendingPages);
             PendingBuffers = NSharedCache::TCache::Get().TrackPendingBuffers();
-        }
-        BlockStates.reserve(Pages.size());
-        for (auto& page: Pages) {
-            BlockStates.emplace_back(page.Size);
-            if (Collection) {
+            for (const auto& page : PendingPages) {
+                const auto location = page.Location();
+                auto& state = BlockStates.emplace_back(location.Size);
                 PendingBuffers.AccountBuffer(
-                    BlockStates.back().Data, page.Type == NTable::NPage::EPage::Globs);
+                    state.Data, location.Type == NTable::NPage::EPage::Globs);
+            }
+        } else {
+            Pages = std::move(ev->Pages);
+            if (ev->AccountMetadata) {
+                PendingBuffers = NSharedCache::TCache::Get().TrackMetadataBuffers();
+            }
+            for (const auto& location : Pages) {
+                auto& state = BlockStates.emplace_back(location.Size);
+                if (ev->AccountMetadata) {
+                    PendingBuffers.AccountBuffer(state.Data, true);
+                }
             }
         }
+        PagesToBlobsConverter =
+            new TPagesToBlobsConverter(*PageCollection, TPageLocations{ *this });
 
         Dispatch();
     } else if (eh->CastAsLocal<TEvents::TEvUndelivered>()) {
@@ -176,17 +187,19 @@ void TBlockIO::Handle(ui32 base, TArrayRef<TLoaded> items)
     if (--Pending > 0)
         return;
 
-    for (auto index : xrange(Pages.size())) {
-        auto& state = BlockStates.at(index);
+    const TPageLocations locations{ *this };
+    for (auto index : xrange(BlockStates.size())) {
+        const auto location = locations[index];
+        const auto& state = BlockStates[index];
         Y_ENSURE(state.Offset == state.Data.size());
-        if (PageCollection->Verify(Pages[index], state.Data)) {
+        if (PageCollection->Verify(location, state.Data)) {
             continue;
         } else if (auto logl = Logger->Log(ELnLev::Crit)) {
-            const auto bnd = PageCollection->Bounds(Pages[index]);
+            const auto bnd = PageCollection->Bounds(location);
 
             logl
                 << "NBlockIO pageCollection " << PageCollection->Label() << " verify failed"
-                << ", page " << Pages[index].Offset << " " << state.Data.size() << "b"
+                << ", page " << location.Offset << " " << state.Data.size() << "b"
                 << " spans over {";
 
             for (auto one: xrange(bnd.Lo.Blob, bnd.Up.Blob + 1)) {
@@ -214,21 +227,19 @@ void TBlockIO::Terminate(EStatus code)
     }
 
     auto *ev = new TEvData(code, PageCollection, RequestCookie);
-    // Transfer the canonical owner to the reply before this actor terminates
-    ev->Collection = std::move(Collection);
     if (code == NKikimrProto::OK) {
         ev->PendingBuffers = std::move(PendingBuffers);
     } else {
         PendingBuffers.Reset();
     }
 
-    ev->Pages.reserve(Pages.size());
-    for (auto index : xrange(Pages.size())) {
-        auto data = (code == NKikimrProto::OK)
-            ? std::move(BlockStates.at(index).Data)
-            : TSharedData{};
-        ev->Pages.emplace_back(Pages[index].Offset, std::move(data));
+    ev->Pages.reserve(BlockStates.size());
+    const TPageLocations locations{ *this };
+    for (auto index : xrange(BlockStates.size())) {
+        auto data = (code == NKikimrProto::OK) ? std::move(BlockStates[index].Data) : TSharedData{};
+        ev->Pages.emplace_back(locations[index].Offset, std::move(data));
     }
+    ev->PendingPages = std::move(PendingPages);
 
     if (StatActorId)
         Send(StatActorId, new TEvStat(EDir::Read, Priority, PagesToBlobsConverter->OnHold, TotalOps, std::move(GroupBytes), std::move(GroupOps)));

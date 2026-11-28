@@ -1602,7 +1602,8 @@ Y_UNIT_TEST(TryKeepInMemoryMode_BTreeIndex_V2_TinyInFlyLimit) {
         ui64 indexBytes = 0;
         ui32 indexPages = 0;
         TPageOffset previous;
-        for (const auto& page : ev->Get()->Pages) {
+        for (const auto& pendingPage : ev->Get()->PendingPages) {
+            const auto page = pendingPage.Location();
             if (page.Type != NTable::NPage::EPage::BTreeIndexV2) {
                 continue;
             }
@@ -1741,7 +1742,7 @@ Y_UNIT_TEST(TryKeepInMemoryMode_ReloadEvictedPage_Touched) {
         if (ev->GetTypeRewrite() == TEvKeepPageEvicted::EventType) {
             ++evictedPages;
         } else if (ev->GetTypeRewrite() == NBlockIO::TEvFetch::EventType) {
-            fetchedPages += ev->Get<NBlockIO::TEvFetch>()->Pages.size();
+            fetchedPages += ev->Get<NBlockIO::TEvFetch>()->PageCount();
         }
     });
 

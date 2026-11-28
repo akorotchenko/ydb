@@ -155,8 +155,7 @@ private:
         ECacheMode initialMode, ui64 metadataBytes) noexcept
         : PageCollection_(std::move(collection))
         , MetadataBytes_(metadataBytes)
-        , CacheMode_(initialMode)
-    {}
+        , CacheMode_(initialMode) {}
 
     template <class>
     friend class TCacheCollections;

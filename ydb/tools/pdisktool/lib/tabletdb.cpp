@@ -237,6 +237,32 @@ public:
         return GetPage(partStore->PageCollections[slot].Get(), location);
     }
 
+    NSharedCache::TCacheCollectionRef GetPseudo(
+        const NPageCollection::IPageCollection& source, const TPageLocation& location) {
+        using TExtBlobs = NTable::NPage::TExtBlobs;
+        const auto label = TExtBlobs::CollectionLabel(source.Label());
+        auto& cache = TCache::Get();
+        NSharedCache::TCacheCollectionRef pseudo;
+        if (cache.Find(label, pseudo) == NSharedCache::ECacheResultStatus::Hit) {
+            return pseudo;
+        }
+        TSharedData data;
+        if (!Read(source, source.Label(), location, data)) {
+            return {};
+        }
+        try {
+            auto blobs = MakeIntrusiveConst<TExtBlobs>(std::move(data), label);
+            auto cacheOp = cache.BeginOperation();
+            if (cacheOp.AdmitCollection(std::move(blobs), pseudo)
+                != NSharedCache::ECacheResultStatus::NoResource) {
+                ++Stats.PagesRead;
+            }
+        } catch (const yexception&) {
+            ++Stats.PagesCorrupt;
+        }
+        return pseudo;
+    }
+
     TCachePageRef GetPage(const TCollection* collection, const TPageLocation& location) {
         if (!collection || !collection->PageCollection()) {
             return {};
@@ -924,6 +950,19 @@ bool TTabletBoot::TImpl::LoadBundle(ui32 table, TSwitch::TBundle& bundle) {
         if (!fetch) {
             DatabaseImpl->Merge(table, loader.Result());
             return true;
+        }
+        if (fetch.Pages.size() == 1 && fetch.Pages.front().Type == NTable::NPage::EPage::Globs) {
+            auto pseudo = Env.GetPseudo(*fetch.PageCollection, fetch.Pages.front());
+            if (!pseudo) {
+                Repeated.Add(
+                    "A part cannot be read far enough to be usable, so it is dropped whole",
+                    bundle.LargeGlobIds[0].Lead.ToString());
+                return false;
+            }
+            NSharedCache::TEvResult result(fetch.PageCollection, NKikimrProto::OK, 0);
+            result.Pseudo = std::move(pseudo);
+            loader.Save(result);
+            continue;
         }
         TVector<NSharedCache::TEvResult::TLoaded> loaded;
         loaded.reserve(fetch.Pages.size());

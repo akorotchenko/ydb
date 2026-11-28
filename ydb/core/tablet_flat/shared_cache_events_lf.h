@@ -147,8 +147,8 @@ struct TEvSaveCompactedPages : public TEventLocal<TEvSaveCompactedPages, EvSaveC
     }
 
     // Prepare the collection before starting its page batch
-    void AddWrittenBatch(
-        TCache::TOpBatch& batch, TArrayRef<NPageCollection::TPageData> pages, bool sticky);
+    void AddWrittenBatch(TCache::TOpBatch& batch, TArrayRef<NPageCollection::TPageData> pages,
+        bool sticky, TCacheCollectionRef* pseudo = nullptr);
 
     void PrepareCollection(TCache& cache) {
         EnsureCollection(cache);
@@ -189,6 +189,8 @@ struct TEvRequest : public TEventLocal<TEvRequest, EvRequest> {
     TVector<TPageLocation> Pages;
     TVector<bool> Sticky; // Optional per-page admission hints supplied by the requester.
     bool ReadAhead = false;
+    bool LoadPseudo = false;
+    TIntrusivePtr<NTabletFlatExecutor::IPageMetadataWorkingSet> MetadataWorkingSet;
     TIntrusivePtr<NPageCollection::TPagesWaitPad> WaitPad;
     NWilson::TTraceId TraceId;
     const ui64 Cookie;
@@ -236,6 +238,7 @@ struct TEvResult : public TEventLocal<TEvResult, EvResult> {
     };
 
     bool ResourcePressure = false;
+    TCacheCollectionRef Pseudo;
     bool ResourcesReady = false;
     bool WorkingSetTooLarge = false;
 
