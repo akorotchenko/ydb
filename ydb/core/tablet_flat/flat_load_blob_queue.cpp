@@ -50,7 +50,7 @@ void TLoadBlobQueue::Enqueue(const TLogoBlobID& id, ui32 group, ILoadBlob* load,
     }
 }
 
-bool TLoadBlobQueue::SendRequests(const TActorId& sender) {
+bool TLoadBlobQueue::SendRequests(const TActorId& sender, ui64 eventCookie) {
     while (ActiveBytesInFly < Config.MaxBytesInFly && Queue) {
         TVector<TLogoBlobID> newBlobs;
         ui64 batchSize = 0;
@@ -107,8 +107,9 @@ bool TLoadBlobQueue::SendRequests(const TActorId& sender) {
                 query[i].Set(newBlobs[i]);
             }
             SendToBSProxy(sender, MakeBlobStorageProxyID(group),
-                new TEvBlobStorage::TEvGet(query, newBlobs.size(), TInstant::Max(),
-                    Config.ReadPrio));
+                new TEvBlobStorage::TEvGet(
+                    query, newBlobs.size(), TInstant::Max(), Config.ReadPrio),
+                eventCookie);
         }
     }
 
