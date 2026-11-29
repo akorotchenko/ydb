@@ -355,6 +355,8 @@ namespace NActors {
         bool DispatchEvents(const TDispatchOptions& options, TInstant simDeadline);
         void Send(const TActorId& recipient, const TActorId& sender, TAutoPtr<IEventBase> ev, ui32 senderNodeIndex = 0, bool viaActorSystem = false);
         void Send(TAutoPtr<IEventHandle> ev, ui32 senderNodeIndex = 0, bool viaActorSystem = false);
+        // Destroy an extracted event in the recipient node's cleanup context
+        void DiscardEvent(TAutoPtr<IEventHandle> event);
         void SendAsync(TAutoPtr<IEventHandle> ev, ui32 senderNodeIndex = 0);
         void Schedule(TAutoPtr<IEventHandle> ev, const TDuration& duration, ui32 nodeIndex = 0);
         void ClearCounters();

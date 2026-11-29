@@ -23,7 +23,15 @@ TBlockIO::TBlockIO(TActorId statActorId, ui64 eventCookie)
 
 TBlockIO::~TBlockIO()
 {
+    if (PendingBuffers) {
+        PendingBuffers.Reset(NSharedCache::GetCacheAccounting());
+    }
+}
 
+TEvData::~TEvData() {
+    if (PendingBuffers) {
+        PendingBuffers.Reset(NSharedCache::GetCacheAccounting());
+    }
 }
 
 void TBlockIO::Registered(TActorSystem *sys, const TActorId&)
@@ -55,21 +63,25 @@ void TBlockIO::Inbox(TEventHandlePtr &eh)
         BlockStates.reserve(pageCount);
         if (ev->PendingPages) {
             PendingPages = std::move(ev->PendingPages);
-            PendingBuffers = NSharedCache::TCache::Get().TrackPendingBuffers();
+            auto& cache = NSharedCache::TCache::Get();
+            const auto accounting = cache.Accounting();
+            PendingBuffers = cache.TrackPendingBuffers();
             for (const auto& page : PendingPages) {
                 const auto location = page.Location();
                 auto& state = BlockStates.emplace_back(location.Size);
-                PendingBuffers.AccountBuffer(state.Data);
+                PendingBuffers.AccountBuffer(accounting, state.Data);
             }
         } else {
             Pages = std::move(ev->Pages);
-            if (ev->AccountMetadata) {
-                PendingBuffers = NSharedCache::TCache::Get().TrackMetadataBuffers();
-            }
             for (const auto& location : Pages) {
-                auto& state = BlockStates.emplace_back(location.Size);
-                if (ev->AccountMetadata) {
-                    PendingBuffers.AccountBuffer(state.Data);
+                BlockStates.emplace_back(location.Size);
+            }
+            if (ev->AccountMetadata) {
+                auto& cache = NSharedCache::TCache::Get();
+                PendingBuffers = cache.TrackMetadataBuffers();
+                const auto accounting = cache.Accounting();
+                for (const auto& state : BlockStates) {
+                    PendingBuffers.AccountBuffer(accounting, state.Data);
                 }
             }
         }
@@ -228,8 +240,8 @@ void TBlockIO::Terminate(EStatus code)
     auto *ev = new TEvData(code, PageCollection, RequestCookie);
     if (code == NKikimrProto::OK) {
         ev->PendingBuffers = std::move(PendingBuffers);
-    } else {
-        PendingBuffers.Reset();
+    } else if (PendingBuffers) {
+        PendingBuffers.Reset(NSharedCache::TCache::Get().Accounting());
     }
 
     ev->Pages.reserve(BlockStates.size());

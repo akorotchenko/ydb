@@ -73,6 +73,7 @@ namespace NActors {
     }
 
     void TTestActorRuntimeBase::TNodeDataBase::Stop() {
+        TAppDataCleanupScope cleanup(GetAppData());
         if (Poller)
             Poller->Stop();
 
@@ -340,9 +341,11 @@ namespace NActors {
             DoSchedule(deadline, ev, cookie, workerId);
         }
 
-        void DoSchedule(TInstant deadline, TAutoPtr<IEventHandle> ev, ISchedulerCookie *cookie, TWorkerId workerId) {
+        void DoSchedule(TInstant deadline, TAutoPtr<IEventHandle> event, ISchedulerCookie *cookie, TWorkerId workerId) {
             Y_UNUSED(workerId);
 
+            TAppDataCleanupScope cleanup(Node->GetAppData());
+            TAutoPtr<IEventHandle> ev(event.Release());
             TGuard<TMutex> guard(Runtime->Mutex);
             bool verbose = (Runtime->CurrentDispatchContext ? !Runtime->CurrentDispatchContext->Options->Quiet : true) && VERBOSE;
             if (Runtime->BlockedOutput.find(ev->Sender) != Runtime->BlockedOutput.end()) {
@@ -382,6 +385,7 @@ namespace NActors {
         }
 
         bool Send(std::unique_ptr<IEventHandle>& evUniq) override {
+            TAppDataCleanupScope cleanup(Node->GetAppData());
             TAutoPtr<IEventHandle> ev = evUniq.release();
             TGuard<TMutex> guard(Runtime->Mutex);
             bool verbose = (Runtime->CurrentDispatchContext ? !Runtime->CurrentDispatchContext->Options->Quiet : true) && VERBOSE;
@@ -607,10 +611,10 @@ namespace NActors {
 
     void TTestActorRuntimeBase::CleanupNodes() {
         // Queued test events may hold references into node-owned services
-        TVector<std::shared_ptr<void>> appData;
+        THashMap<ui32, std::shared_ptr<void>> appData;
         appData.reserve(Nodes.size());
-        for (const auto& [_, node] : Nodes) {
-            appData.push_back(node->AppData0);
+        for (const auto& [id, node] : Nodes) {
+            appData.emplace(id, node->AppData0);
         }
 
         // Stop all producers before discarding their remaining events
@@ -618,7 +622,11 @@ namespace NActors {
         for (ui32 round = 0; !Mailboxes.empty(); ++round) {
             Y_ABORT_UNLESS(round < 10, "cyclic event creation while discarding test mailboxes");
             auto mailboxes = std::exchange(Mailboxes, {});
-            mailboxes.clear();
+            for (auto& [id, mailbox] : mailboxes) {
+                const auto* owner = appData.FindPtr(id.NodeId);
+                TAppDataCleanupScope cleanup(owner ? owner->get() : nullptr);
+                mailbox.Drop();
+            }
         }
     }
 
@@ -1261,6 +1269,8 @@ namespace NActors {
                     bool stopCondition = false;
                     while (!stopCondition) {
                         auto& mbox = *mboxIt;
+                        const auto* owner = Nodes.FindPtr(mbox.first.NodeId);
+                        TAppDataCleanupScope cleanup(owner ? (*owner)->GetAppData() : nullptr);
                         bool isIgnored = true;
                         if (!mbox.second->IsEmpty()) {
                             HandleNonEmptyMailboxesForEachContext(mbox.first);
@@ -1414,7 +1424,7 @@ namespace NActors {
                 inspectScheduledEventsAt = dispatchTime + scheduledEventsInspectInterval;
                 bool isEmpty = true;
                 TMaybe<TInstant> nearestMailboxDeadline;
-                TVector<TIntrusivePtr<TEventMailBox>> nextScheduleMboxes;
+                TVector<std::pair<ui32, TIntrusivePtr<TEventMailBox>>> nextScheduleMboxes;
                 TMaybe<TInstant> nextScheduleDeadline;
                 for (auto& mbox : currentMailboxes) {
                     if (!mbox.second->IsActive(TInstant::MicroSeconds(CurrentTimestamp))) {
@@ -1431,14 +1441,16 @@ namespace NActors {
                     auto firstScheduleDeadline = mbox.second->GetFirstScheduleDeadline();
                     if (!nextScheduleDeadline || firstScheduleDeadline < *nextScheduleDeadline) {
                         nextScheduleMboxes.clear();
-                        nextScheduleMboxes.emplace_back(mbox.second);
+                        nextScheduleMboxes.emplace_back(mbox.first.NodeId, mbox.second);
                         nextScheduleDeadline = firstScheduleDeadline;
                     } else if (firstScheduleDeadline == *nextScheduleDeadline) {
-                        nextScheduleMboxes.emplace_back(mbox.second);
+                        nextScheduleMboxes.emplace_back(mbox.first.NodeId, mbox.second);
                     }
                 }
 
-                for (const auto& nextScheduleMbox : nextScheduleMboxes) {
+                for (const auto& [nodeId, nextScheduleMbox] : nextScheduleMboxes) {
+                    const auto* owner = Nodes.FindPtr(nodeId);
+                    TAppDataCleanupScope cleanup(owner ? (*owner)->GetAppData() : nullptr);
                     TEventsList selectedEvents;
                     TScheduledEventsList capturedScheduledEvents;
                     nextScheduleMbox->CaptureScheduled(capturedScheduledEvents);
@@ -1536,6 +1548,21 @@ namespace NActors {
         SendInternal(ev, senderNodeIndex, viaActorSystem);
     }
 
+    void TTestActorRuntimeBase::DiscardEvent(TAutoPtr<IEventHandle> event) {
+        if (!event) {
+            return;
+        }
+        std::shared_ptr<void> appData;
+        {
+            TGuard<TMutex> guard(Mutex);
+            auto* node = Nodes.FindPtr(event->GetRecipientRewrite().NodeId());
+            Y_ABORT_UNLESS(node, "Discarding an extracted event requires its live recipient node");
+            appData = (*node)->AppData0;
+        }
+        TAppDataCleanupScope cleanup(appData.get());
+        event.Reset();
+    }
+
     void TTestActorRuntimeBase::SendAsync(TAutoPtr<IEventHandle> ev, ui32 senderNodeIndex) {
         Send(ev, senderNodeIndex, true);
     }
@@ -1584,6 +1611,8 @@ namespace NActors {
         TInstant deadline = TInstant::MicroSeconds(CurrentTimestamp) + simTimeout;
         for (;;) {
             for (auto edgeActor : edgeActors) {
+                const auto* owner = Nodes.FindPtr(edgeActor.NodeId());
+                TAppDataCleanupScope cleanup(owner ? (*owner)->GetAppData() : nullptr);
                 TEventsList events;
                 auto& mbox = GetMailbox(edgeActor.NodeId(), edgeActor.Hint());
                 bool foundEvent = false;
@@ -1687,10 +1716,13 @@ namespace NActors {
         MonitoringTypeAsync = monitoringTypeAsync;
     }
 
-    void TTestActorRuntimeBase::SendInternal(TAutoPtr<IEventHandle> ev, ui32 nodeIndex, bool viaActorSystem) {
+    void TTestActorRuntimeBase::SendInternal(
+        TAutoPtr<IEventHandle> event, ui32 nodeIndex, bool viaActorSystem) {
         Y_ABORT_UNLESS(nodeIndex < NodeCount);
         ui32 nodeId = FirstNodeId + nodeIndex;
         TNodeDataBase* node = Nodes[nodeId].Get();
+        TAppDataCleanupScope cleanup(node->GetAppData());
+        TAutoPtr<IEventHandle> ev(event.Release());
         ui32 targetNode = ev->GetRecipientRewrite().NodeId();
         ui32 targetNodeIndex;
         if (targetNode == 0) {
@@ -1979,6 +2011,8 @@ namespace NActors {
 
     void TTestActorRuntimeBase::ClearMailbox(ui32 nodeId, ui32 hint) {
         TGuard<TMutex> guard(Mutex);
+        const auto* owner = Nodes.FindPtr(nodeId);
+        TAppDataCleanupScope cleanup(owner ? (*owner)->GetAppData() : nullptr);
         auto mboxId = TEventMailboxId(nodeId, hint);
         Mailboxes.erase(mboxId);
     }

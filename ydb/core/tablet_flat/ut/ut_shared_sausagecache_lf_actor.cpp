@@ -35,10 +35,10 @@ using namespace NActors;
 using namespace NTabletFlatExecutor;
 using namespace NPageCollection;
 
-struct TRequestCompletionTestAccess {
+struct TPageRequestCompletionTestAccess {
     template <class TCallback>
     static void AfterPublish(
-        TRequestCompletion& completion, ui32 index, TCachePageRef page, TCallback&& callback)
+        TPageRequestCompletion& completion, ui32 index, TCachePageRef page, TCallback&& callback)
     {
         UNIT_ASSERT(completion.PublishPage(index, page));
         UNIT_ASSERT(!page);
@@ -48,7 +48,7 @@ struct TRequestCompletionTestAccess {
 
     template <class TCallback>
     static void AfterReplyClaim(
-        TRequestCompletion& completion, ui32 index, TCachePageRef page, TCallback&& callback)
+        TPageRequestCompletion& completion, ui32 index, TCachePageRef page, TCallback&& callback)
     {
         UNIT_ASSERT(completion.PublishPage(index, page));
         const auto action = completion.FinishPage({});
@@ -58,35 +58,36 @@ struct TRequestCompletionTestAccess {
         completion.Apply(action);
     }
 
-    static void PublishAfterCancel(TRequestCompletion& completion, ui32 index, TCachePageRef page) {
+    static void PublishAfterCancel(
+        TPageRequestCompletion& completion, ui32 index, TCachePageRef page) {
         const auto item = page.CacheItem();
         completion.Cancel();
         UNIT_ASSERT(!completion.PublishPage(index, page));
         UNIT_ASSERT(page && page.CacheItem() == item);
         completion.Apply(completion.FinishPage(completion.Update(
-            TRequestCompletion::EAction::Fail, TRequestCompletion::EReplyMode::Now)));
+            TPageRequestCompletion::EAction::Fail, TPageRequestCompletion::EReplyMode::Now)));
     }
 
-    static void CancelBeforeLastCallback(TRequestCompletion& completion, ui32 index) {
-        const auto action = completion.Update(
-            TRequestCompletion::EAction::Cancel, TRequestCompletion::EReplyMode::AfterPages);
+    static void CancelBeforeLastCallback(TPageRequestCompletion& completion, ui32 index) {
+        const auto action = completion.Update(TPageRequestCompletion::EAction::Cancel,
+            TPageRequestCompletion::EReplyMode::AfterPages);
         completion.Complete(index, {}, EPageFetchCompletion::Failed);
         completion.Apply(action);
     }
 
     template <class TCallback>
-    static void AfterCancelReplyClaim(TRequestCompletion& completion, TCallback&& callback) {
+    static void AfterCancelReplyClaim(TPageRequestCompletion& completion, TCallback&& callback) {
         const auto action = completion.Update(
-            TRequestCompletion::EAction::Cancel, TRequestCompletion::EReplyMode::Now);
+            TPageRequestCompletion::EAction::Cancel, TPageRequestCompletion::EReplyMode::Now);
         UNIT_ASSERT(action.Reply);
         callback();
         completion.Apply(action);
     }
 
     template <class TCallback>
-    static void AfterFailureClaim(TRequestCompletion& completion, TCallback&& callback) {
+    static void AfterFailureClaim(TPageRequestCompletion& completion, TCallback&& callback) {
         const auto action = completion.Update(
-            TRequestCompletion::EAction::Fail, TRequestCompletion::EReplyMode::Now);
+            TPageRequestCompletion::EAction::Fail, TPageRequestCompletion::EReplyMode::Now);
         UNIT_ASSERT(action.Reply);
         callback();
         completion.Apply(action);
@@ -2176,7 +2177,7 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
         auto reply = MakeHolder<NBlockIO::TEvData>(NKikimrProto::OK, source, location.Size);
         reply->Pages.emplace_back(location.Offset, raw);
         reply->PendingBuffers = cache.TrackMetadataBuffers();
-        reply->PendingBuffers.AccountBuffer(raw);
+        reply->PendingBuffers.AccountBuffer(cache.Accounting(), raw);
         constexpr ui64 pseudoFetchCookie = 6;
         sharedCache.Send(bio, reply.Release(), pseudoFetchCookie);
         sharedCache.Runtime.WaitFor(
@@ -2403,7 +2404,7 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
         auto& cache = TCache::Get();
         TIntrusiveConstPtr<TPageCollectionMock> seed =
             MakeIntrusive<TPageCollectionMock>(ui64{ 12 }, ui32{ 1 }, TSharedData{}, ui64{ 19 });
-        auto completion = MakeIntrusive<TRequestCompletion>(TRequestCompletionParams{
+        auto completion = MakeIntrusive<TPageRequestCompletion>(TPageRequestCompletionParams{
             .ActorSystem = sharedCache.Runtime.GetActorSystem(0),
             .ReplyTo = sharedCache.Sender1,
             .PageCollection = seed,
@@ -2427,7 +2428,7 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
                 MakeIntrusive<TPageCollectionMock>(ui64{ 13 }, ui32{ 1 })));
         UNIT_ASSERT(!completion->BindCollection(std::move(other)));
         UNIT_ASSERT(completion->Collection().CacheItem() == canonical.CacheItem());
-        completion->Cancel(TRequestCompletion::EReplyMode::Now);
+        completion->Cancel(TPageRequestCompletion::EReplyMode::Now);
         sharedCache.CheckResults({ TFetch{ 97, descriptor, {} } }, NKikimrProto::RACE);
     }
 
@@ -2872,8 +2873,8 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
         auto admitted =
             sharedCache.CheckResults({ TFetch{ 1, sharedCache.Collection1, expected } });
 
-        TIntrusivePtr<TRequestCompletion> completion =
-            new TRequestCompletion(TRequestCompletionParams{
+        TIntrusivePtr<TPageRequestCompletion> completion =
+            new TPageRequestCompletion(TPageRequestCompletionParams{
                 .ActorSystem = sharedCache.Runtime.GetActorSystem(0),
                 .ReplyTo = sharedCache.Sender1,
                 .EventCookie = 17,
@@ -2931,7 +2932,7 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
     void CheckCompletionSuccessClaim(ECompletionAction action) {
         TSharedPageCacheMock sharedCache;
         auto& cache = TCache::Get();
-        auto completion = MakeIntrusive<TRequestCompletion>(TRequestCompletionParams{
+        auto completion = MakeIntrusive<TPageRequestCompletion>(TPageRequestCompletionParams{
             .ActorSystem = sharedCache.Runtime.GetActorSystem(0),
             .ReplyTo = sharedCache.Sender1,
             .Collection = NTable::NTest::AdmitCollection(cache, sharedCache.Collection1),
@@ -2941,7 +2942,7 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
         auto page = NTable::NTest::AdmitPage(
             cache, sharedCache.Collection1, _P(0), TSharedData::Copy(TString(10, 'x')));
         const auto item = page.CacheItem();
-        TRequestCompletionTestAccess::AfterReplyClaim(*completion, 0, std::move(page), [&] {
+        TPageRequestCompletionTestAccess::AfterReplyClaim(*completion, 0, std::move(page), [&] {
             switch (action) {
                 case ECompletionAction::Fail:
                     completion->Fail();
@@ -2949,8 +2950,8 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
                 case ECompletionAction::Cancel:
                 case ECompletionAction::CancelImmediately:
                     completion->Cancel(action == ECompletionAction::CancelImmediately
-                            ? TRequestCompletion::EReplyMode::Now
-                            : TRequestCompletion::EReplyMode::AfterPages);
+                            ? TPageRequestCompletion::EReplyMode::Now
+                            : TPageRequestCompletion::EReplyMode::AfterPages);
                     break;
                 case ECompletionAction::Postpone:
                     completion->PostponeForResources();
@@ -2994,7 +2995,7 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
         TSharedPageCacheMock sharedCache;
         auto& cache = TCache::Get();
         auto waitPad = MakeIntrusive<TPagesWaitPad>();
-        auto completion = MakeIntrusive<TRequestCompletion>(TRequestCompletionParams{
+        auto completion = MakeIntrusive<TPageRequestCompletion>(TPageRequestCompletionParams{
             .ActorSystem = sharedCache.Runtime.GetActorSystem(0),
             .ReplyTo = sharedCache.Sender1,
             .Collection = NTable::NTest::AdmitCollection(cache, sharedCache.Collection1),
@@ -3005,12 +3006,12 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
         auto page = NTable::NTest::AdmitPage(
             cache, sharedCache.Collection1, _P(0), TSharedData::Copy(TString(10, 'x')));
         if (afterPublication) {
-            TRequestCompletionTestAccess::AfterPublish(*completion, 0, std::move(page), [&] {
+            TPageRequestCompletionTestAccess::AfterPublish(*completion, 0, std::move(page), [&] {
                 completion->Cancel();
                 UNIT_ASSERT(completion->IsCancelled());
             });
         } else {
-            TRequestCompletionTestAccess::PublishAfterCancel(*completion, 0, std::move(page));
+            TPageRequestCompletionTestAccess::PublishAfterCancel(*completion, 0, std::move(page));
         }
         UNIT_ASSERT_VALUES_EQUAL(
             waitPad->HasPinnedPages.load(std::memory_order_acquire), afterPublication);
@@ -3028,7 +3029,7 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
 
     Y_UNIT_TEST(RequestCompletionDeferredCancellationWaitsForLastCallback) {
         TSharedPageCacheMock sharedCache;
-        auto completion = MakeIntrusive<TRequestCompletion>(TRequestCompletionParams{
+        auto completion = MakeIntrusive<TPageRequestCompletion>(TPageRequestCompletionParams{
             .ActorSystem = sharedCache.Runtime.GetActorSystem(0),
             .ReplyTo = sharedCache.Sender1,
             .Collection = NTable::NTest::AdmitCollection(TCache::Get(), sharedCache.Collection1),
@@ -3045,7 +3046,7 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
 
     Y_UNIT_TEST(RequestCompletionExplicitFailurePreservesDeferredCancellation) {
         TSharedPageCacheMock sharedCache;
-        auto completion = MakeIntrusive<TRequestCompletion>(TRequestCompletionParams{
+        auto completion = MakeIntrusive<TPageRequestCompletion>(TPageRequestCompletionParams{
             .ActorSystem = sharedCache.Runtime.GetActorSystem(0),
             .ReplyTo = sharedCache.Sender1,
             .Collection = NTable::NTest::AdmitCollection(TCache::Get(), sharedCache.Collection1),
@@ -3064,7 +3065,7 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
 
     Y_UNIT_TEST(RequestCompletionImmediateCancellationAcceleratesDeferredReply) {
         TSharedPageCacheMock sharedCache;
-        auto completion = MakeIntrusive<TRequestCompletion>(TRequestCompletionParams{
+        auto completion = MakeIntrusive<TPageRequestCompletion>(TPageRequestCompletionParams{
             .ActorSystem = sharedCache.Runtime.GetActorSystem(0),
             .ReplyTo = sharedCache.Sender1,
             .Collection = NTable::NTest::AdmitCollection(TCache::Get(), sharedCache.Collection1),
@@ -3074,7 +3075,7 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
         completion->Cancel();
         completion->Complete(0, {}, EPageFetchCompletion::Failed);
         sharedCache.CheckResults({});
-        completion->Cancel(TRequestCompletion::EReplyMode::Now);
+        completion->Cancel(TPageRequestCompletion::EReplyMode::Now);
         sharedCache.CheckResults(
             { TFetch{ 101, sharedCache.Collection1, {} } }, NKikimrProto::RACE);
         completion->Complete(1, {}, EPageFetchCompletion::Failed);
@@ -3083,7 +3084,7 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
 
     Y_UNIT_TEST(RequestCompletionPostponementPreservesDeferredCancellationOutcome) {
         TSharedPageCacheMock sharedCache;
-        auto completion = MakeIntrusive<TRequestCompletion>(TRequestCompletionParams{
+        auto completion = MakeIntrusive<TPageRequestCompletion>(TPageRequestCompletionParams{
             .ActorSystem = sharedCache.Runtime.GetActorSystem(0),
             .ReplyTo = sharedCache.Sender1,
             .Collection = NTable::NTest::AdmitCollection(TCache::Get(), sharedCache.Collection1),
@@ -3106,15 +3107,15 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
 
     Y_UNIT_TEST(RequestCompletionFailureOutcomeSurvivesCancellationAndPostponement) {
         TSharedPageCacheMock sharedCache;
-        auto completion = MakeIntrusive<TRequestCompletion>(TRequestCompletionParams{
+        auto completion = MakeIntrusive<TPageRequestCompletion>(TPageRequestCompletionParams{
             .ActorSystem = sharedCache.Runtime.GetActorSystem(0),
             .ReplyTo = sharedCache.Sender1,
             .Collection = NTable::NTest::AdmitCollection(TCache::Get(), sharedCache.Collection1),
             .Pages = { _P(0) },
         });
-        TRequestCompletionTestAccess::AfterFailureClaim(*completion, [&] {
+        TPageRequestCompletionTestAccess::AfterFailureClaim(*completion, [&] {
             completion->Cancel();
-            completion->Cancel(TRequestCompletion::EReplyMode::Now);
+            completion->Cancel(TPageRequestCompletion::EReplyMode::Now);
             completion->PostponeForResources();
             UNIT_ASSERT(completion->HasFailed());
             UNIT_ASSERT(!completion->IsCancelled());
@@ -3135,7 +3136,7 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
     Y_UNIT_TEST(RequestCompletionRepeatedOffsetsTransferSeparateOwners) {
         TSharedPageCacheMock sharedCache;
         auto& cache = TCache::Get();
-        auto completion = MakeIntrusive<TRequestCompletion>(TRequestCompletionParams{
+        auto completion = MakeIntrusive<TPageRequestCompletion>(TPageRequestCompletionParams{
             .ActorSystem = sharedCache.Runtime.GetActorSystem(0),
             .ReplyTo = sharedCache.Sender1,
             .Collection = NTable::NTest::AdmitCollection(cache, sharedCache.Collection1),
@@ -3169,7 +3170,7 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
 
     Y_UNIT_TEST(RequestCompletionInitialErrorAndEmptySuccess) {
         TSharedPageCacheMock sharedCache;
-        auto failed = MakeIntrusive<TRequestCompletion>(TRequestCompletionParams{
+        auto failed = MakeIntrusive<TPageRequestCompletion>(TPageRequestCompletionParams{
             .ActorSystem = sharedCache.Runtime.GetActorSystem(0),
             .ReplyTo = sharedCache.Sender1,
             .PageCollection = sharedCache.Collection1,
@@ -3183,7 +3184,7 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
             failed->Complete(0, {}, EPageFetchCompletion::Failed);
         });
         late.join();
-        auto empty = MakeIntrusive<TRequestCompletion>(TRequestCompletionParams{
+        auto empty = MakeIntrusive<TPageRequestCompletion>(TPageRequestCompletionParams{
             .ActorSystem = sharedCache.Runtime.GetActorSystem(0),
             .ReplyTo = sharedCache.Sender1,
             .PageCollection = sharedCache.Collection1,
@@ -3198,7 +3199,7 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
         auto& cache = TCache::Get();
         UNIT_ASSERT(cache.UpdateSoftLimitOverride(0));
         const ui64 before = cache.BufferBytes();
-        auto completion = MakeIntrusive<TRequestCompletion>(TRequestCompletionParams{
+        auto completion = MakeIntrusive<TPageRequestCompletion>(TPageRequestCompletionParams{
             .ActorSystem = sharedCache.Runtime.GetActorSystem(0),
             .ReplyTo = sharedCache.Sender1,
             .Collection = NTable::NTest::AdmitCollection(cache, sharedCache.Collection1),
@@ -3217,7 +3218,7 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
     Y_UNIT_TEST(RequestCompletionFailureAndPostponementChooseOneCoherentReply) {
         TSharedPageCacheMock sharedCache;
         for (ui32 iteration = 0; iteration < 16; ++iteration) {
-            auto completion = MakeIntrusive<TRequestCompletion>(TRequestCompletionParams{
+            auto completion = MakeIntrusive<TPageRequestCompletion>(TPageRequestCompletionParams{
                 .ActorSystem = sharedCache.Runtime.GetActorSystem(0),
                 .ReplyTo = sharedCache.Sender1,
                 .Collection =
@@ -3245,7 +3246,7 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
             });
             std::thread cancel([&] {
                 wait();
-                completion->Cancel(TRequestCompletion::EReplyMode::Now);
+                completion->Cancel(TPageRequestCompletion::EReplyMode::Now);
             });
             start.store(true, std::memory_order_release);
             first.join();
@@ -3276,13 +3277,13 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
 
     Y_UNIT_TEST(RequestCompletionCancelReplySnapshotSurvivesPostponement) {
         TSharedPageCacheMock sharedCache;
-        auto completion = MakeIntrusive<TRequestCompletion>(TRequestCompletionParams{
+        auto completion = MakeIntrusive<TPageRequestCompletion>(TPageRequestCompletionParams{
             .ActorSystem = sharedCache.Runtime.GetActorSystem(0),
             .ReplyTo = sharedCache.Sender1,
             .Collection = NTable::NTest::AdmitCollection(TCache::Get(), sharedCache.Collection1),
             .Pages = { _P(0) },
         });
-        TRequestCompletionTestAccess::AfterCancelReplyClaim(*completion, [&] {
+        TPageRequestCompletionTestAccess::AfterCancelReplyClaim(*completion, [&] {
             completion->PostponeForResources();
             completion->Complete(0, {}, EPageFetchCompletion::Failed);
         });
@@ -3299,7 +3300,7 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
 
     Y_UNIT_TEST(RequestCompletionResourceMessagesDoNotClaimOrdinaryReply) {
         TSharedPageCacheMock sharedCache;
-        auto completion = MakeIntrusive<TRequestCompletion>(TRequestCompletionParams{
+        auto completion = MakeIntrusive<TPageRequestCompletion>(TPageRequestCompletionParams{
             .ActorSystem = sharedCache.Runtime.GetActorSystem(0),
             .ReplyTo = sharedCache.Sender1,
             .Collection = NTable::NTest::AdmitCollection(TCache::Get(), sharedCache.Collection1),
@@ -3339,7 +3340,7 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
             using THeader = TSharedData::THeader;
             using TPrivateHeader = TSharedData::TPrivateHeader;
 
-            TRequestCompletion* Completion = nullptr;
+            TPageRequestCompletion* Completion = nullptr;
             ui32 Releases = 0;
 
             TSharedData Allocate(size_t size) {
@@ -3379,7 +3380,7 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
         } probe;
 
         constexpr ui64 cookie = 93;
-        auto completion = MakeIntrusive<TRequestCompletion>(TRequestCompletionParams{
+        auto completion = MakeIntrusive<TPageRequestCompletion>(TPageRequestCompletionParams{
             .ActorSystem = sharedCache.Runtime.GetActorSystem(0),
             .ReplyTo = sharedCache.Sender1,
             .Collection = NTable::NTest::AdmitCollection(TCache::Get(), sharedCache.Collection1),
@@ -3406,10 +3407,10 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
                 completion->Complete(2, {}, EPageFetchCompletion::Failed);
                 break;
             case ECompletionAction::Cancel:
-                TRequestCompletionTestAccess::CancelBeforeLastCallback(*completion, 2);
+                TPageRequestCompletionTestAccess::CancelBeforeLastCallback(*completion, 2);
                 break;
             case ECompletionAction::CancelImmediately:
-                completion->Cancel(TRequestCompletion::EReplyMode::Now);
+                completion->Cancel(TPageRequestCompletion::EReplyMode::Now);
                 break;
             case ECompletionAction::Postpone:
                 completion->PostponeForResources();
@@ -3451,7 +3452,7 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
     Y_UNIT_TEST(RequestPageWaiterReportsFirstFailureWithoutCacheContext) {
         TSharedPageCacheMock sharedCache;
         auto canonical = NTable::NTest::AdmitCollection(TCache::Get(), sharedCache.Collection1);
-        auto completion = MakeIntrusive<TRequestCompletion>(TRequestCompletionParams{
+        auto completion = MakeIntrusive<TPageRequestCompletion>(TPageRequestCompletionParams{
             .ActorSystem = sharedCache.Runtime.GetActorSystem(0),
             .ReplyTo = sharedCache.Sender1,
             .Collection = std::move(canonical),
@@ -3474,8 +3475,8 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
 
     Y_UNIT_TEST(RequestPageWaiterPropagatesFailure) {
         TSharedPageCacheMock sharedCache;
-        TIntrusivePtr<TRequestCompletion> completion =
-            new TRequestCompletion(TRequestCompletionParams{
+        TIntrusivePtr<TPageRequestCompletion> completion =
+            new TPageRequestCompletion(TPageRequestCompletionParams{
                 .ActorSystem = sharedCache.Runtime.GetActorSystem(0),
                 .ReplyTo = sharedCache.Sender1,
                 .Collection =
@@ -3498,8 +3499,8 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
 
     Y_UNIT_TEST(ReviewR19CompletionReportsFailureBeforeRemainingPages) {
         TSharedPageCacheMock sharedCache;
-        TIntrusivePtr<TRequestCompletion> completion =
-            new TRequestCompletion(TRequestCompletionParams{
+        TIntrusivePtr<TPageRequestCompletion> completion =
+            new TPageRequestCompletion(TPageRequestCompletionParams{
                 .ActorSystem = sharedCache.Runtime.GetActorSystem(0),
                 .ReplyTo = sharedCache.Sender1,
                 .Collection =

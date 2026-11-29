@@ -104,6 +104,12 @@ do not unconditionally Send, access TActorContext, or touch executor-owned
 counters. Existing production cleanup commonly guards such optional work with
 if (TlsActivationContext), while always doing pure state/memory cleanup.
 
+During node teardown, the actor system supplies the owning node's application
+data through `TAppDataCleanupScope`. The scope supports synchronous cleanup of
+node-owned state, including queued local events. In tests, use the runtime's
+`DiscardEvent` for extracted events that need their node's application data
+during destruction.
+
 RAII cannot co_await. If cancellation requires an asynchronous unsubscribe or
 rollback, structure it as awaited work or use InterceptCancellation. Do not
 hide async cleanup in a destructor.

@@ -82,17 +82,17 @@ namespace {
                 new IEventHandle(CacheActor, sender ? sender : Client, event, 0, cookie), 0, true);
         }
 
-        TIntrusivePtr<TCollectionRequest> Load(const TMetadata& metadata,
+        TIntrusivePtr<TCacheMetadataRequest> Load(const TMetadata& metadata,
             ECollectionLoadKind kind = ECollectionLoadKind::Regular, ui64 cookie = 1,
             TActorId sender = {}, TIntrusivePtr<TCollectionLoadWorkingSet> workingSet = {})
         {
-            auto request =
-                MakeIntrusive<TCollectionRequest>(metadata.Descriptor, kind, std::move(workingSet));
+            auto request = MakeIntrusive<TCacheMetadataRequest>(
+                metadata.Descriptor, kind, std::move(workingSet));
             Send(new TEvCollectionRequest(request), cookie, sender);
             return request;
         }
 
-        void Update(const TIntrusivePtr<TCollectionRequest>& request, TActorId sender = {}) {
+        void Update(const TIntrusivePtr<TCacheMetadataRequest>& request, TActorId sender = {}) {
             Send(new TEvCollectionRequestUpdate(request), 0, sender);
         }
 
@@ -338,7 +338,8 @@ Y_UNIT_TEST_SUITE(TSharedCacheCollections) {
         TCollectionFixture fixture;
         NPageCollection::TLargeGlobId descriptor;
         descriptor.Bytes = 1;
-        auto request = MakeIntrusive<TCollectionRequest>(descriptor, ECollectionLoadKind::Regular);
+        auto request =
+            MakeIntrusive<TCacheMetadataRequest>(descriptor, ECollectionLoadKind::Regular);
         fixture.Send(new TEvCollectionRequest(request));
         auto result = fixture.Result(NKikimrProto::ERROR);
         UNIT_ASSERT(result->Get()->Request == request);
@@ -616,13 +617,13 @@ Y_UNIT_TEST_SUITE(TSharedCacheCollections) {
     Y_UNIT_TEST(ObservesCancellationAndRoleResolutionBeforeJoin) {
         TCollectionFixture fixture;
         const auto metadata = fixture.Metadata();
-        auto cancelled = MakeIntrusive<TCollectionRequest>(metadata.Descriptor);
+        auto cancelled = MakeIntrusive<TCacheMetadataRequest>(metadata.Descriptor);
         cancelled->Cancel();
         fixture.Update(cancelled);
         fixture.Send(new TEvCollectionRequest(cancelled));
         fixture.Drain();
         UNIT_ASSERT(fixture.ReadWorkers.empty());
-        auto outer = MakeIntrusive<TCollectionRequest>(metadata.Descriptor);
+        auto outer = MakeIntrusive<TCacheMetadataRequest>(metadata.Descriptor);
         UNIT_ASSERT(outer->Resolve(ECollectionLoadKind::Outer));
         fixture.Update(outer);
         fixture.Send(new TEvCollectionRequest(outer));
@@ -893,7 +894,7 @@ Y_UNIT_TEST_SUITE(TSharedCacheCollections) {
 
     Y_UNIT_TEST(UnresolvedJobsLeaveAReadSlotForRootProgress) {
         TCollectionFixture fixture;
-        TVector<TIntrusivePtr<TCollectionRequest>> unknown;
+        TVector<TIntrusivePtr<TCacheMetadataRequest>> unknown;
         const ui32 unknownCount = TCollectionLoadLimits{}.Count - 1;
         for (ui32 index = 0; index < unknownCount; ++index) {
             unknown.push_back(

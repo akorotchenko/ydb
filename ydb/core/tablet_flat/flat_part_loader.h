@@ -390,7 +390,7 @@ namespace NTable {
             struct TMetadataSlot {
                 NPageCollection::TLargeGlobId Descriptor;
                 bool RawPresent = false;
-                TIntrusivePtr<NSharedCache::TCollectionRequest> Request;
+                TIntrusivePtr<NSharedCache::TCacheMetadataRequest> Request;
             };
 
             bool TryReuseRawMetadata(ui32 slot, NSharedCache::ECollectionLoadKind kind);

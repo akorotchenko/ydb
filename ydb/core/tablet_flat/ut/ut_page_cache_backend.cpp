@@ -548,7 +548,7 @@ Y_UNIT_TEST_SUITE_F(TLFPageCacheBackend, ::NKikimr::NTable::NTest::TTableCacheTe
         UNIT_ASSERT(
             backend->MakeUnregisterRequest()->Type() == NSharedCache::TEvUnregister::EventType);
 
-        auto token = MakeIntrusive<NSharedCache::TCollectionRequest>(
+        auto token = MakeIntrusive<NSharedCache::TCacheMetadataRequest>(
             NPageCollection::TLargeGlobId(1, TLogoBlobID(1, 2, 3, 1, 1, 0)));
         NActors::IEventHandle metadataEvent({}, {},
             new NSharedCache::TEvCollectionResult(

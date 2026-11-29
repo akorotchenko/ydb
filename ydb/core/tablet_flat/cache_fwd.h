@@ -33,7 +33,7 @@ class TCacheCollectionsOperation;
 template <class TTraits>
 class TCacheEvictionOperation;
 template <class TTraits>
-class TCacheFetchesOperation;
+class TCachePageFetchesOperation;
 using TCache = TCacheImpl<TProdTraits>;
 
 template <class TTraits>

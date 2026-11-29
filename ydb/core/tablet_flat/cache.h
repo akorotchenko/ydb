@@ -22,6 +22,8 @@
 
 namespace NKikimr::NSharedCache {
 
+TCacheAccounting GetCacheAccounting() noexcept;
+
 inline constexpr ui32 CacheOperationBatchSize = 1024;
 
 struct TCacheHandleRequirement {
@@ -166,6 +168,10 @@ public:
     THolder<TCollection> PrepareCollection(
         TIntrusiveConstPtr<NPageCollection::IPageCollection> collection,
         ECacheMode mode = ECacheMode::Sticky);
+
+    TCacheAccounting Accounting() const noexcept {
+        return TCacheAccounting(Account_);
+    }
 
     TCachePendingBuffers TrackPendingBuffers() noexcept {
         return Accounting().TrackPendingBuffers();
@@ -551,7 +557,7 @@ private:
     friend class TCachePageConstRefImpl<TTraits>;
     friend class TPageFetchImpl<TTraits>;
     friend class TCacheCollectionRefImpl<TTraits>;
-    friend class TCacheFetches<TTraits>;
+    friend class TCachePageFetches<TTraits>;
     friend class TCacheCollections<TTraits>;
     friend class TCacheEviction<TTraits>;
     friend class TCacheHotPolicy<TTraits>;
@@ -562,7 +568,7 @@ private:
     friend class TCacheItemsOperation<TTraits>;
     friend class TCacheCollectionsOperation<TTraits>;
     friend class TCacheEvictionOperation<TTraits>;
-    friend class TCacheFetchesOperation<TTraits>;
+    friend class TCachePageFetchesOperation<TTraits>;
     friend class TRequestPageWaiter;
     friend class TCompactedPageWaiter;
     friend struct TEvSaveCompactedPages;
@@ -954,10 +960,6 @@ private:
     bool DemoteUnlinkedStickyPage(TSpaceOperation& spaceOp, ui32 index) noexcept;
     EShrinkCutStatus ReclaimShrinkHandle(TSpaceOperation& spaceOp, ui32 index) noexcept;
 
-    TCacheAccounting Accounting() const noexcept {
-        return TCacheAccounting(Account_);
-    }
-
 private:
     THolder<TCacheSpace> Space_;
     TCacheTableImpl<TTraits> Table_;
@@ -967,7 +969,7 @@ private:
     TCacheCollections<TTraits> Collections_;
     TCacheEviction<TTraits> Eviction_;
     TCacheCapacity<TTraits> Capacity_;
-    TCacheFetches<TTraits> Fetches_;
+    TCachePageFetches<TTraits> Fetches_;
     THotResize HotResize_;
 
     inline static constexpr TCachePolicy Policy_ = CachePolicyFor<TTraits>;
@@ -1128,7 +1130,7 @@ public: // Cache helpers
         Cache_.ReleaseCleanup(SpaceOp_, item);
     }
 
-    Y_FORCE_INLINE typename TCacheFetches<TTraits>::TOperation Fetches() noexcept {
+    Y_FORCE_INLINE typename TCachePageFetches<TTraits>::TOperation Fetches() noexcept {
         return { Cache_, SpaceOp_ };
     }
 

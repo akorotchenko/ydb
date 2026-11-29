@@ -50,7 +50,7 @@ void TEvSaveCompactedPages::AddWrittenBatch(TCache::TOpBatch& batch,
     }
 }
 
-TRequestCompletion::TRequestCompletion(TRequestCompletionParams&& params) noexcept
+TPageRequestCompletion::TPageRequestCompletion(TPageRequestCompletionParams&& params) noexcept
     : ActorSystem_(params.ActorSystem)
     , ReplyTo_(params.ReplyTo)
     , EventCookie_(params.EventCookie)
@@ -67,8 +67,7 @@ TRequestCompletion::TRequestCompletion(TRequestCompletionParams&& params) noexce
     , CoreRoute_(params.CoreRoute)
     , CompletionId_(params.CompletionId)
     , Control_(params.Status)
-    , RemainingPages_(static_cast<ui32>(Locations_.size()))
-{
+    , RemainingPages_(static_cast<ui32>(Locations_.size())) {
     Y_DEBUG_ABORT_UNLESS(Locations_.size() <= Max<ui32>());
     Y_DEBUG_ABORT_UNLESS(ActorSystem_ && ReplyTo_ && PageCollection_);
     for (ui32 index = 0; index < Locations_.size(); ++index) {
@@ -80,11 +79,11 @@ TRequestCompletion::TRequestCompletion(TRequestCompletionParams&& params) noexce
     }
 }
 
-TRequestCompletion::~TRequestCompletion() {
+TPageRequestCompletion::~TPageRequestCompletion() {
     ReleasePages();
 }
 
-bool TRequestCompletion::BindCollection(TCacheCollectionRef collection) noexcept {
+bool TPageRequestCompletion::BindCollection(TCacheCollectionRef collection) noexcept {
     Y_DEBUG_ABORT_UNLESS(collection);
     if (Collection_) {
         return Collection_.CacheItem() == collection.CacheItem();
@@ -99,11 +98,11 @@ bool TRequestCompletion::BindCollection(TCacheCollectionRef collection) noexcept
     return true;
 }
 
-void TRequestCompletion::Fail() noexcept {
+void TPageRequestCompletion::Fail() noexcept {
     Apply(Update(EAction::Fail, EReplyMode::Now));
 }
 
-void TRequestCompletion::Complete(
+void TPageRequestCompletion::Complete(
     ui32 index, TCachePageRef page, EPageFetchCompletion completion) noexcept
 {
     Y_DEBUG_ABORT_UNLESS(index < Locations_.size());
@@ -116,15 +115,15 @@ void TRequestCompletion::Complete(
     Apply(FinishPage(action));
 }
 
-void TRequestCompletion::Cancel(EReplyMode replyMode) noexcept {
+void TPageRequestCompletion::Cancel(EReplyMode replyMode) noexcept {
     Apply(Update(EAction::Cancel, replyMode));
 }
 
-void TRequestCompletion::PostponeForResources() noexcept {
+void TPageRequestCompletion::PostponeForResources() noexcept {
     Apply(Update(EAction::Postpone, EReplyMode::Now));
 }
 
-bool TRequestCompletion::PublishPage(ui32 index, TCachePageRef& page) noexcept {
+bool TPageRequestCompletion::PublishPage(ui32 index, TCachePageRef& page) noexcept {
     Y_DEBUG_ABORT_UNLESS(page);
     // Disarm before publication: a closer may take and destroy this owner as soon as CAS succeeds
     const TCacheItem item = page.TakeItemRef();
@@ -140,7 +139,7 @@ bool TRequestCompletion::PublishPage(ui32 index, TCachePageRef& page) noexcept {
     return true;
 }
 
-TRequestCompletion::TAction TRequestCompletion::Update(
+TPageRequestCompletion::TAction TPageRequestCompletion::Update(
     EAction action, EReplyMode replyMode) noexcept
 {
     ui64 expected = Control_.load(std::memory_order_acquire);
@@ -185,7 +184,7 @@ TRequestCompletion::TAction TRequestCompletion::Update(
     }
 }
 
-TRequestCompletion::TAction TRequestCompletion::FinishPage(TAction action) noexcept {
+TPageRequestCompletion::TAction TPageRequestCompletion::FinishPage(TAction action) noexcept {
     const ui32 remaining = RemainingPages_.fetch_sub(1, std::memory_order_acq_rel);
     Y_DEBUG_ABORT_UNLESS(remaining != 0);
     if (remaining == 1) {
@@ -199,7 +198,7 @@ TRequestCompletion::TAction TRequestCompletion::FinishPage(TAction action) noexc
     return action;
 }
 
-void TRequestCompletion::Apply(TAction action) noexcept {
+void TPageRequestCompletion::Apply(TAction action) noexcept {
     if (action.Reply) {
         SendResult(TakeResult(action.Reply));
     }
@@ -208,7 +207,7 @@ void TRequestCompletion::Apply(TAction action) noexcept {
     }
 }
 
-void TRequestCompletion::ReleasePages() noexcept {
+void TPageRequestCompletion::ReleasePages() noexcept {
     for (ui32 index = 0; index < Locations_.size(); ++index) {
         const TCacheItem item = TCacheItem::FromRaw(
             ReadyPages_[index].exchange(ClosedPageSlot, std::memory_order_acq_rel));
@@ -219,7 +218,7 @@ void TRequestCompletion::ReleasePages() noexcept {
     }
 }
 
-void TRequestCompletion::NotifyResourcesReady() noexcept {
+void TPageRequestCompletion::NotifyResourcesReady() noexcept {
     auto* result = new TEvResult(
         PageCollection(), NKikimrProto::OK, Cookie_, ExecutorGeneration_, RequestId_, CoreRoute_);
     result->WaitPad = WaitPad_;
@@ -227,7 +226,7 @@ void TRequestCompletion::NotifyResourcesReady() noexcept {
     ActorSystem_->Send(ReplyTo_, result, 0, EventCookie_);
 }
 
-void TRequestCompletion::NotifyWorkingSetTooLarge() noexcept {
+void TPageRequestCompletion::NotifyWorkingSetTooLarge() noexcept {
     auto* result = new TEvResult(PageCollection(), NKikimrProto::ERROR, Cookie_,
         ExecutorGeneration_, RequestId_, CoreRoute_);
     result->WaitPad = WaitPad_;
@@ -235,7 +234,7 @@ void TRequestCompletion::NotifyWorkingSetTooLarge() noexcept {
     ActorSystem_->Send(ReplyTo_, result, 0, EventCookie_);
 }
 
-THolder<TEvResult> TRequestCompletion::TakeResult(ui64 reply) noexcept {
+THolder<TEvResult> TPageRequestCompletion::TakeResult(ui64 reply) noexcept {
     const TEvResult::EStatus status = Status(reply);
     auto result = MakeHolder<TEvResult>(
         PageCollection(), status, Cookie_, ExecutorGeneration_, RequestId_, CoreRoute_);
@@ -255,7 +254,7 @@ THolder<TEvResult> TRequestCompletion::TakeResult(ui64 reply) noexcept {
     return result;
 }
 
-void TRequestCompletion::SendResult(THolder<TEvResult> result) noexcept {
+void TPageRequestCompletion::SendResult(THolder<TEvResult> result) noexcept {
     if (!result) {
         return;
     }

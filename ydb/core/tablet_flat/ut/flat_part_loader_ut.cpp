@@ -234,8 +234,8 @@ namespace {
         NActors::TActorSystem* System;
         TActorId ReplyTo{ 1, "metadata" };
         NTabletFlatExecutor::IPageMetadataWorkingSet* MetadataWorkingSet = nullptr;
-        THashMap<ui32, TIntrusivePtr<NSharedCache::TCollectionRequest>> Requests;
-        TVector<TIntrusivePtr<NSharedCache::TCollectionRequest>> Updates;
+        THashMap<ui32, TIntrusivePtr<NSharedCache::TCacheMetadataRequest>> Requests;
+        TVector<TIntrusivePtr<NSharedCache::TCacheMetadataRequest>> Updates;
         bool SendAllowed = true;
 
         TMetadataLoadContext Context() {
@@ -1095,7 +1095,7 @@ Y_UNIT_TEST_SUITE_F(TPartLoaderMetadata, NTest::TTableCacheTest) {
         UNIT_ASSERT(host.Requests.at(2)->Kind() == NSharedCache::ECollectionLoadKind::Unknown);
 
         auto wrong =
-            MakeIntrusive<NSharedCache::TCollectionRequest>(host.Requests.at(2)->Descriptor);
+            MakeIntrusive<NSharedCache::TCacheMetadataRequest>(host.Requests.at(2)->Descriptor);
         NSharedCache::TEvCollectionResult stale(
             wrong, NKikimrProto::OK, AdmitCollection(written, 2));
         NTabletFlatExecutor::TPageCacheMetadataResult metadata{ .Request = wrong.Get() };

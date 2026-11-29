@@ -60,7 +60,7 @@ TCacheItem TCache::PreparePageReplacement(
     cacheOp.InitializePage(
         replacementItem, collection, offset, size, type, crc32, EStickyState::None, true, true);
     THandle& replacement = spaceOp.Handles()[replacementItem.Index()];
-    TCacheFetches<TTraits>::DeletePendingFetch(replacement);
+    Fetches_.DeletePendingFetch(replacement);
     replacement.Payload.InitializePage(std::move(data));
     const THandleState initialized =
         THandleState::FromRaw(replacement.State.load(std::memory_order_relaxed));

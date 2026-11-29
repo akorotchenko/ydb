@@ -58,6 +58,8 @@ namespace NBlockIO {
     struct TEvData: public TEventLocal<TEvData, ui32(EEv::Data)> {
         using EStatus = NKikimrProto::EReplyStatus;
 
+        ~TEvData() override;
+
         TEvData(EStatus status, TIntrusiveConstPtr<NPageCollection::IPageCollection> pageCollection, ui64 cookie)
             : Status(status)
             , PageCollection(std::move(pageCollection))

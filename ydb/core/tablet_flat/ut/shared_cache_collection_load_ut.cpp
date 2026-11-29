@@ -1,4 +1,6 @@
 #include <ydb/core/tablet_flat/shared_cache_collection_load.h>
+#include <ydb/core/tablet_flat/cache_thread_test.h>
+#include <ydb/core/tablet_flat/shared_sausagecache.h>
 #include <ydb/core/tablet_flat/flat_sausage_packet.h>
 #include <ydb/core/tablet_flat/flat_sausage_record.h>
 #include <ydb/core/base/blobstorage.h>
@@ -7,6 +9,8 @@
 #include <ydb/core/testlib/actors/test_runtime.h>
 
 #include <library/cpp/testing/unittest/registar.h>
+
+#include <array>
 
 namespace NKikimr::NSharedCache {
 namespace {
@@ -20,9 +24,17 @@ namespace {
         explicit TCollectionLoadFixture(ui32 chunkSize = Max<ui32>())
             : Runtime(1)
         {
+            TCacheThreadTestAccess::Setup(Runtime);
             TAutoPtr<TAppPrepare> app = new TAppPrepare;
+            app->SetEnableLockFreePageCache(true);
             Runtime.Initialize(app->Unwrap());
             Owner = Runtime.AllocateEdgeActor();
+            TSharedCacheConfig config;
+            config.SetMemoryLimit(8_MB);
+            const auto cache =
+                Runtime.Register(CreateSharedPageCache(config, Runtime.GetDynamicCounters()));
+            Runtime.Send(new IEventHandle(cache, Owner, new TEvCacheReadyRequest), 0, true);
+            Runtime.GrabEdgeEvent<TEvCacheReady>(Owner, TDuration::Seconds(5));
             Proxy = Runtime.AllocateEdgeActor();
             Runtime.RegisterService(MakeBlobStorageProxyID(Group), Proxy);
             NPageCollection::TRecord record(Group);
@@ -60,12 +72,7 @@ namespace {
         }
 
         void Start() {
-            Start(Accounting.TrackMetadataBuffers());
-        }
-
-        void Start(TCachePendingBuffers buffers) {
-            Worker = Runtime.Register(
-                CreateCollectionLoadActor(Owner, LoadId, Descriptor, std::move(buffers)));
+            Worker = Runtime.Register(CreateCacheMetadataLoadActor(Owner, LoadId, Descriptor));
         }
 
         TEvBlobStorage::TEvGet::TPtr ReadRequest() {
@@ -131,8 +138,6 @@ namespace {
             UNIT_ASSERT_VALUES_EQUAL(FailedEvents, 0);
         }
 
-        TCacheAccount Account;
-        TCacheAccounting Accounting{ Account };
         TTestBasicRuntime Runtime;
         TActorId Owner;
         TActorId Proxy;
@@ -149,37 +154,135 @@ namespace {
 } // anonymous namespace
 
 Y_UNIT_TEST_SUITE(TSharedCacheCollectionLoad) {
+    Y_UNIT_TEST(DiscardedRepliesRefundTheirOwnNode) {
+        std::array<TIntrusivePtr<TCache>, 2> caches;
+        const auto raw = TSharedData::Uninitialized(64);
+        const ui64 bytes = raw.GetAllocationSize();
+        {
+            TTestBasicRuntime runtime(2);
+            TCacheThreadTestAccess::Setup(runtime);
+            TAutoPtr<TAppPrepare> app = new TAppPrepare;
+            app->SetEnableLockFreePageCache(true);
+            runtime.Initialize(app->Unwrap());
+            std::array<TActorId, 2> edges;
+            std::array<TActorId, 2> actors;
+            TSharedCacheConfig config;
+            config.SetMemoryLimit(8_MB);
+            for (ui32 node = 0; node < caches.size(); ++node) {
+                edges[node] = runtime.AllocateEdgeActor(node);
+                actors[node] = runtime.Register(
+                    CreateSharedPageCache(config, runtime.GetDynamicCounters(node)), node);
+                runtime.Send(new IEventHandle(actors[node], edges[node], new TEvCacheReadyRequest),
+                    node, true);
+                runtime.GrabEdgeEvent<TEvCacheReady>(edges[node], TDuration::Seconds(5));
+                caches[node] = AppData(runtime.GetActorSystem(node))->SharedCache;
+            }
+            const auto firstNode = runtime.GetNodeId(0);
+            bool observerDropped = false;
+            auto observer = runtime.AddObserver([&](TAutoPtr<IEventHandle>& ev) {
+                if (ev->GetTypeRewrite() == TEvCollectionData::EventType
+                    && ev->GetRecipientRewrite().NodeId() == firstNode) {
+                    ev.Reset();
+                    observerDropped = true;
+                }
+            });
+            const auto queueReply = [&](ui32 node, bool scheduled = false) {
+                auto pending = caches[node]->TrackMetadataBuffers();
+                pending.AccountBuffer(caches[node]->Accounting(), raw);
+                const auto recipient = node == 0 || scheduled ? actors[node] : edges[node];
+                TAutoPtr<IEventHandle> reply = new IEventHandle(recipient, actors[node],
+                    new TEvCollectionData(NKikimrProto::OK, {}, 1, {}, std::move(pending)));
+                if (scheduled) {
+                    runtime.Schedule(reply, TDuration::MilliSeconds(1), node);
+                } else {
+                    runtime.Send(reply, node, true);
+                }
+            };
+            queueReply(0);
+            queueReply(1);
+            {
+                TAppDataCleanupScope otherNode(AppData(runtime.GetActorSystem(1)));
+                runtime.WaitFor(
+                    "first node's discarded metadata reply",
+                    [&] {
+                        return observerDropped;
+                    },
+                    TDuration::Seconds(5));
+            }
+            UNIT_ASSERT_VALUES_EQUAL(caches[0]->StorageBytes(), 0);
+            UNIT_ASSERT_VALUES_EQUAL(caches[1]->StorageBytes(), bytes);
+            auto extracted = runtime.GrabEdgeEvent<TEvCollectionData>(
+                edges[1], TDuration::Seconds(5));
+            {
+                TAppDataCleanupScope otherNode(AppData(runtime.GetActorSystem(0)));
+                runtime.DiscardEvent(extracted.Release());
+            }
+            UNIT_ASSERT_VALUES_EQUAL(caches[0]->StorageBytes(), 0);
+            UNIT_ASSERT_VALUES_EQUAL(caches[1]->StorageBytes(), 0);
+            bool scheduledDropped = false;
+            TTestActorRuntimeBase::TScheduledEventsSelector select;
+            select = runtime.SetScheduledEventsSelectorFunc(
+                [&](TTestActorRuntimeBase& runtime, TScheduledEventsList& events, TEventsList& queue) {
+                    for (auto it = events.begin(); it != events.end();) {
+                        if (it->Event->GetTypeRewrite() == TEvCollectionData::EventType) {
+                            events.erase(it++);
+                            scheduledDropped = true;
+                        } else {
+                            ++it;
+                        }
+                    }
+                    select(runtime, events, queue);
+                });
+            queueReply(1, true);
+            {
+                TAppDataCleanupScope otherNode(AppData(runtime.GetActorSystem(0)));
+                runtime.WaitFor(
+                    "scheduled metadata reply discarded",
+                    [&] {
+                        return scheduledDropped;
+                    },
+                    TDuration::Seconds(5));
+            }
+            runtime.SetScheduledEventsSelectorFunc(std::move(select));
+            UNIT_ASSERT_VALUES_EQUAL(caches[0]->StorageBytes(), 0);
+            UNIT_ASSERT_VALUES_EQUAL(caches[1]->StorageBytes(), 0);
+            queueReply(1);
+        }
+        UNIT_ASSERT_VALUES_EQUAL(caches[0]->StorageBytes(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(caches[1]->StorageBytes(), 0);
+    }
+
     Y_UNIT_TEST(AccountsRawWaitAndQueuedParsedOutcomeUntilRelease) {
         TCollectionLoadFixture fixture;
         fixture.Start();
         fixture.Read();
         const ui64 rawBytes = fixture.Meta.size() + TSharedData::OverheadSize;
-        UNIT_ASSERT_VALUES_EQUAL(fixture.Accounting.GetMemoryUsage(), rawBytes);
+        UNIT_ASSERT_VALUES_EQUAL(TCache::Get().StorageBytes(), rawBytes);
         fixture.Runtime.SimulateSleep(TDuration::MilliSeconds(1));
-        UNIT_ASSERT_VALUES_EQUAL(fixture.Accounting.GetMemoryUsage(), rawBytes);
+        UNIT_ASSERT_VALUES_EQUAL(TCache::Get().StorageBytes(), rawBytes);
         fixture.Grant(ECollectionLoadKind::Regular);
         TIntrusiveConstPtr<NPageCollection::IPageCollection> external;
         {
             auto event = fixture.Data();
             external = event->Get()->PageCollection;
-            UNIT_ASSERT_VALUES_EQUAL(fixture.Accounting.GetMemoryUsage(), rawBytes);
+            UNIT_ASSERT_VALUES_EQUAL(TCache::Get().StorageBytes(), rawBytes);
         }
         UNIT_ASSERT(external);
-        UNIT_ASSERT_VALUES_EQUAL(fixture.Accounting.GetMemoryUsage(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(TCache::Get().StorageBytes(), 0);
         external.Reset();
-        UNIT_ASSERT_VALUES_EQUAL(fixture.Accounting.GetMemoryUsage(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(TCache::Get().StorageBytes(), 0);
     }
 
     Y_UNIT_TEST(WorkerDestructionRefundsRawWithoutAStopMessage) {
-        TCacheAccount account;
-        TCacheAccounting accounting(account);
+        TIntrusivePtr<TCache> cache;
         {
             TCollectionLoadFixture fixture;
-            fixture.Start(accounting.TrackMetadataBuffers());
+            cache = &TCache::Get();
+            fixture.Start();
             fixture.Read();
-            UNIT_ASSERT(accounting.GetMemoryUsage() > 0);
+            UNIT_ASSERT(cache->StorageBytes() > 0);
         }
-        UNIT_ASSERT_VALUES_EQUAL(accounting.GetMemoryUsage(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(cache->StorageBytes(), 0);
     }
 
     Y_UNIT_TEST(ReadsChunkedMetadataBeforeRegularConstruction) {
@@ -239,9 +342,9 @@ Y_UNIT_TEST_SUITE(TSharedCacheCollectionLoad) {
         TCollectionLoadFixture fixture;
         fixture.Start();
         fixture.Read();
-        UNIT_ASSERT(fixture.Accounting.GetMemoryUsage() > 0);
+        UNIT_ASSERT(TCache::Get().StorageBytes() > 0);
         fixture.Stop();
-        UNIT_ASSERT_VALUES_EQUAL(fixture.Accounting.GetMemoryUsage(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(TCache::Get().StorageBytes(), 0);
     }
 
     Y_UNIT_TEST(PropagatesBlobFailureBeforeRawCompletion) {
@@ -256,7 +359,7 @@ Y_UNIT_TEST_SUITE(TSharedCacheCollectionLoad) {
         UNIT_ASSERT_VALUES_EQUAL(fixture.RawEvents, 0);
         UNIT_ASSERT_VALUES_EQUAL(fixture.DataEvents, 0);
         UNIT_ASSERT_VALUES_EQUAL(fixture.FailedEvents, 1);
-        UNIT_ASSERT_VALUES_EQUAL(fixture.Accounting.GetMemoryUsage(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(TCache::Get().StorageBytes(), 0);
     }
 
     Y_UNIT_TEST(ReportsCorruptMetadataAfterGrant) {
@@ -271,7 +374,7 @@ Y_UNIT_TEST_SUITE(TSharedCacheCollectionLoad) {
         UNIT_ASSERT(!event->Get()->PageCollection);
         UNIT_ASSERT_VALUES_EQUAL(fixture.FailedEvents, 1);
         UNIT_ASSERT_VALUES_EQUAL(fixture.DataEvents, 0);
-        UNIT_ASSERT_VALUES_EQUAL(fixture.Accounting.GetMemoryUsage(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(TCache::Get().StorageBytes(), 0);
     }
 
     Y_UNIT_TEST(IgnoresParseGrantFromAnotherActor) {

@@ -675,7 +675,7 @@ bool TLoader::TLoaderEnv::BeginMetadata(TArrayRef<TPageCollectionComponents> com
         } else {
             Y_ENSURE(MetadataSystem,
                 "Asynchronous collection metadata loading requires an actor system");
-            metadata.Request = MakeIntrusive<NSharedCache::TCollectionRequest>(
+            metadata.Request = MakeIntrusive<NSharedCache::TCacheMetadataRequest>(
                 metadata.Descriptor, kind, metadataWorkingSet.WorkingSet);
             ++MetadataRemaining;
         }

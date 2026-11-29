@@ -29,7 +29,7 @@ public:
     }
 
     static bool Load(TExecutorBootLogic& logic, NBoot::IStep* step, ui32 slot,
-        const TIntrusivePtr<NSharedCache::TCollectionRequest>& request)
+        const TIntrusivePtr<NSharedCache::TCacheMetadataRequest>& request)
     {
         return logic.LoadMetadata(step, slot, request->Descriptor, request.Get(),
             MakeHolder<NSharedCache::TEvCollectionRequest>(request));
@@ -40,7 +40,7 @@ public:
     }
 
     static void Queue(TExecutorBootLogic& logic, TBootMetadataState& state,
-        TVector<TIntrusivePtr<NSharedCache::TCollectionRequest>> requests, bool fail);
+        TVector<TIntrusivePtr<NSharedCache::TCacheMetadataRequest>> requests, bool fail);
 
     static void Execute(TExecutorBootLogic& logic) {
         logic.Steps->Execute();
@@ -50,7 +50,7 @@ public:
 namespace {
 
     using namespace NActors;
-    using NSharedCache::TCollectionRequest;
+    using NSharedCache::TCacheMetadataRequest;
     using NSharedCache::TEvCollectionRequest;
     using NSharedCache::TEvCollectionRequestUpdate;
     using NSharedCache::TEvCollectionResult;
@@ -58,12 +58,11 @@ namespace {
     class TMetadataStep final : public NBoot::IStep {
     public:
         TMetadataStep(IStep* owner, TBootMetadataState& state,
-            TVector<TIntrusivePtr<TCollectionRequest>> requests, bool fail)
+            TVector<TIntrusivePtr<TCacheMetadataRequest>> requests, bool fail)
             : IStep(owner, NBoot::EStep::None)
             , State(state)
             , Requests(std::move(requests))
-            , Fail(fail)
-        {}
+            , Fail(fail) {}
 
         ~TMetadataStep() override {
             ++State.Destroyed;
@@ -101,14 +100,14 @@ namespace {
 
     private:
         TBootMetadataState& State;
-        TVector<TIntrusivePtr<TCollectionRequest>> Requests;
+        TVector<TIntrusivePtr<TCacheMetadataRequest>> Requests;
         const bool Fail;
     };
 
 } // anonymous namespace
 
 void TBootMetadataTestAccess::Queue(TExecutorBootLogic& logic, TBootMetadataState& state,
-    TVector<TIntrusivePtr<NSharedCache::TCollectionRequest>> requests, bool fail)
+    TVector<TIntrusivePtr<NSharedCache::TCacheMetadataRequest>> requests, bool fail)
 {
     logic.Steps->Spawn<TMetadataStep>(state, std::move(requests), fail);
 }
@@ -118,16 +117,15 @@ namespace {
     class TBootMetadataActor final : public TActorBootstrapped<TBootMetadataActor> {
     public:
         TBootMetadataActor(TBootMetadataState& first, TBootMetadataState& second,
-            TVector<TIntrusivePtr<TCollectionRequest>> initial,
-            TVector<TIntrusivePtr<TCollectionRequest>> restart, bool queued, bool fail)
+            TVector<TIntrusivePtr<TCacheMetadataRequest>> initial,
+            TVector<TIntrusivePtr<TCacheMetadataRequest>> restart, bool queued, bool fail)
             : First(first)
             , Second(second)
             , Initial(std::move(initial))
             , Restart(std::move(restart))
             , Queued(queued)
             , Fail(fail)
-            , Info(CreateTestTabletInfo(1, TTabletTypes::DataShard))
-        {}
+            , Info(CreateTestTabletInfo(1, TTabletTypes::DataShard)) {}
 
         void Bootstrap() {
             Become(&TThis::StateWork);
@@ -138,9 +136,8 @@ namespace {
         }
 
     private:
-        void Start(
-            TBootMetadataState& state, const TVector<TIntrusivePtr<TCollectionRequest>>& requests)
-        {
+        void Start(TBootMetadataState& state,
+            const TVector<TIntrusivePtr<TCacheMetadataRequest>>& requests) {
             Current = &state;
             Logic.Reset(
                 new TExecutorBootLogic(this, *PageCache, SelfId(), Attempt, Info.Get(), 1_MB));
@@ -180,8 +177,8 @@ namespace {
         TBootMetadataState& First;
         TBootMetadataState& Second;
         TBootMetadataState* Current = nullptr;
-        TVector<TIntrusivePtr<TCollectionRequest>> Initial;
-        TVector<TIntrusivePtr<TCollectionRequest>> Restart;
+        TVector<TIntrusivePtr<TCacheMetadataRequest>> Initial;
+        TVector<TIntrusivePtr<TCacheMetadataRequest>> Restart;
         const bool Queued;
         const bool Fail;
         ui64 Attempt = 1;
@@ -190,15 +187,15 @@ namespace {
         THolder<TExecutorBootLogic> Logic;
     };
 
-    TIntrusivePtr<TCollectionRequest> Request(ui32 step) {
-        return MakeIntrusive<TCollectionRequest>(
+    TIntrusivePtr<TCacheMetadataRequest> Request(ui32 step) {
+        return MakeIntrusive<TCacheMetadataRequest>(
             NPageCollection::TLargeGlobId{ 1, TLogoBlobID(1, 1, step, 0, 64, 1), 64 },
             NSharedCache::ECollectionLoadKind::Regular);
     }
 
     struct TFixture {
-        TFixture(TVector<TIntrusivePtr<TCollectionRequest>> initial,
-            TVector<TIntrusivePtr<TCollectionRequest>> restart = {}, bool queued = false,
+        TFixture(TVector<TIntrusivePtr<TCacheMetadataRequest>> initial,
+            TVector<TIntrusivePtr<TCacheMetadataRequest>> restart = {}, bool queued = false,
             bool fail = false)
         {
             TAutoPtr<TAppPrepare> app = new TAppPrepare;
@@ -221,7 +218,7 @@ namespace {
             return request;
         }
 
-        void Reply(const TIntrusivePtr<TCollectionRequest>& request, ui64 attempt,
+        void Reply(const TIntrusivePtr<TCacheMetadataRequest>& request, ui64 attempt,
             NKikimrProto::EReplyStatus status = NKikimrProto::RACE)
         {
             // The simulated terminal reply leaves the request inactive, as the real cache does

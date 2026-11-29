@@ -53,6 +53,19 @@ bool TProdTraits::InstallCache(void* cache) noexcept {
     return true;
 }
 
+TCacheAccounting GetCacheAccounting() noexcept {
+    TCache* cache = nullptr;
+    if (auto* data = NActors::TAppDataCleanupScope::GetAppData()) {
+        auto* appData = static_cast<TAppData*>(data);
+        Y_ABORT_UNLESS(CheckAppData(appData));
+        cache = appData->SharedCache.Get();
+    } else {
+        cache = TCache::TryGet();
+    }
+    Y_ABORT_UNLESS(cache, "Discarding a pending charge requires its owning cache");
+    return cache->Accounting();
+}
+
 void TProdTraits::NotifyKeepPageEviction(const TLogoBlobID& collectionId,
     TCollectionCacheItem cacheItem, ui64 generation,
     NTable::NPage::TPageLocation location) const noexcept
@@ -182,7 +195,7 @@ TCache::~TCacheImpl() {
             if (TPageFetchState* fetch = handle.Payload.PendingPage.Fetch) {
                 fetch->AbandonWaiters();
             }
-            TCacheFetches<TTraits>::DeletePendingFetch(handle);
+            Fetches_.DeletePendingFetch(handle);
         } else if (state.IsReady() || state.IsTombstone()) {
             Items_.DeletePayload(handle, state.Kind(), state.State());
         }
@@ -463,7 +476,7 @@ void TCache::MakeReadyState(TSpaceOperation& spaceOp, TCacheItem item, EHandleSt
     // Count the installed payload before budget checks so its prepaid bytes are not treated as extra storage
     Memory_.AddResident(bytes);
     if (pendingBuffers) {
-        pendingBuffers->Publish();
+        pendingBuffers->Publish(Accounting());
     }
     for (;;) {
         const auto before = THandleState::FromRaw(raw);

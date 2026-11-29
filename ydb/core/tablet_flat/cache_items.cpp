@@ -320,7 +320,7 @@ void TCacheItems<TTraits>::RecycleCandidate(
                 Cache_.Memory_.ReleaseStickyOwnedBytes(
                     EItemKind::Page, PendingPayloadBytes(handle, EItemKind::Page));
             }
-            TCacheFetches<TTraits>::DeletePendingFetch(handle);
+            Cache_.Fetches_.DeletePendingFetch(handle);
         }
         if (reserved) {
             Cache_.ReleaseReservation(reservedBytes, page ? 1 : 0);
@@ -387,7 +387,7 @@ void TCacheItems<TTraits>::DiscardCandidate(
     if (expected.IsReady()) {
         DeletePayload(handle, expected.Kind(), expected.State(), owner);
     } else if (expected.IsPageKind() && expected.IsPending()) {
-        TCacheFetches<TTraits>::DeletePendingFetch(handle);
+        Cache_.Fetches_.DeletePendingFetch(handle);
     }
     if (owner) {
         collectionsOp.DropPageReference(*owner);

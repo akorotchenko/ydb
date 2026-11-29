@@ -10,7 +10,7 @@
 namespace NKikimr::NSharedCache {
 
 template <class TTraits>
-THandle* TCacheFetches<TTraits>::TryGetPendingHandle(
+THandle* TCachePageFetches<TTraits>::TryGetPendingHandle(
     TOperationItemRef<TTraits>& owner, TPageFetchState& fetch) noexcept
 {
     Y_DEBUG_ABORT_UNLESS(owner);
@@ -28,8 +28,8 @@ THandle* TCacheFetches<TTraits>::TryGetPendingHandle(
 }
 
 template <class TTraits>
-bool TCacheFetches<TTraits>::Complete(TOperationItemRef<TTraits>& owner, TPageFetchState& fetch,
-    NActors::TSharedData&& data, TCachePendingBuffers&& pendingBuffers) noexcept
+bool TCachePageFetches<TTraits>::Complete(TOperationItemRef<TTraits>& owner, TPageFetchState& fetch,
+    NActors::TSharedData&& data, TCachePendingBuffers* pendingBuffers) noexcept
 {
     Y_DEBUG_ABORT_UNLESS(data);
     THandle* handle = TryGetPendingHandle(owner, fetch);
@@ -40,18 +40,19 @@ bool TCacheFetches<TTraits>::Complete(TOperationItemRef<TTraits>& owner, TPageFe
     }
     Y_DEBUG_ABORT_UNLESS(
         handle->Payload.PendingPage.Size.load(std::memory_order_relaxed) == data.size());
-    if (!pendingBuffers) {
-        pendingBuffers = Cache_.TrackPendingBuffers();
-        pendingBuffers.AccountBuffer(data);
+    auto pending = pendingBuffers ? pendingBuffers->Take(data) : TCachePendingBuffers{};
+    if (!pending) {
+        pending = Cache_.TrackPendingBuffers();
+        pending.AccountBuffer(Cache_.Accounting(), data);
     }
-    fetch.SetReady(std::move(data), std::move(pendingBuffers));
+    fetch.SetReady(std::move(data), std::move(pending));
     // Drop the I/O-owner ref; the last pending releaser performs MakeReadyState.
     Release(owner, fetch);
     return true;
 }
 
 template <class TTraits>
-bool TCacheFetches<TTraits>::Fail(
+bool TCachePageFetches<TTraits>::Fail(
     TOperationItemRef<TTraits>& owner, TPageFetchState& fetch) noexcept
 {
     if (!TryGetPendingHandle(owner, fetch)) {
@@ -63,7 +64,7 @@ bool TCacheFetches<TTraits>::Fail(
 }
 
 template <class TTraits>
-void TCacheFetches<TTraits>::Release(
+void TCachePageFetches<TTraits>::Release(
     TOperationItemRef<TTraits>& owner, TPageFetchState& fetch) noexcept
 {
     Y_DEBUG_ABORT_UNLESS(owner);
@@ -109,7 +110,7 @@ void TCacheFetches<TTraits>::Release(
 }
 
 template <class TTraits>
-void TCacheFetches<TTraits>::FinishFailed(TOperationItemRef<TTraits>& finalizerRef,
+void TCachePageFetches<TTraits>::FinishFailed(TOperationItemRef<TTraits>& finalizerRef,
     TPageFetchState& fetch, TPageFetchWaiter* waiters, bool reserved) noexcept
 {
     TSpaceOperation& spaceOp = finalizerRef.SpaceOperation();
@@ -141,7 +142,7 @@ void TCacheFetches<TTraits>::FinishFailed(TOperationItemRef<TTraits>& finalizerR
 }
 
 template <class TTraits>
-void TCacheFetches<TTraits>::Finish(
+void TCachePageFetches<TTraits>::Finish(
     TOperationItemRef<TTraits>& finalizerRef, TPageFetchState& fetch, bool reserved) noexcept
 {
     TSpaceOperation& spaceOp = finalizerRef.SpaceOperation();
@@ -196,7 +197,7 @@ void TCacheFetches<TTraits>::Finish(
 }
 
 template <class TTraits>
-bool TCacheFetches<TTraits>::TryReserveBatch(
+bool TCachePageFetches<TTraits>::TryReserveBatch(
     TSpaceOperation& spaceOp, TArrayRef<TPageFetchImpl<TTraits>> pages, bool readAhead) noexcept
 {
     TVector<TPageFetchState*> waiting;
@@ -238,7 +239,7 @@ bool TCacheFetches<TTraits>::TryReserveBatch(
 }
 
 template <class TTraits>
-bool TCacheFetches<TTraits>::Dispatch(
+bool TCachePageFetches<TTraits>::Dispatch(
     TSpaceOperation& spaceOp, TCacheItem cacheItem, TPageFetchState& fetch) noexcept
 {
     Y_DEBUG_ABORT_UNLESS(spaceOp.Contains(cacheItem));
@@ -265,7 +266,7 @@ bool TCacheFetches<TTraits>::Dispatch(
     }
 }
 
-template class TCacheFetches<TProdTraits>;
-template class TCacheFetches<TTestTraits>;
+template class TCachePageFetches<TProdTraits>;
+template class TCachePageFetches<TTestTraits>;
 
 } // namespace NKikimr::NSharedCache

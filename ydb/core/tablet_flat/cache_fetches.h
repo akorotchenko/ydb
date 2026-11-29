@@ -17,30 +17,29 @@ class TOperationItemRef;
 class TCollection;
 
 template <class TTraits>
-class TCacheFetches {
+class TCachePageFetches {
 public:
-    using TOperation = TCacheFetchesOperation<TTraits>;
+    using TOperation = TCachePageFetchesOperation<TTraits>;
 
-    explicit TCacheFetches(TCacheImpl<TTraits>& cache) noexcept
-        : Cache_(cache)
-    {}
+    explicit TCachePageFetches(TCacheImpl<TTraits>& cache) noexcept
+        : Cache_(cache) {}
 
     Y_FORCE_INLINE TOperation BindOperation(TSpaceOperation& spaceOp) noexcept {
         return { Cache_, spaceOp };
     }
 
-    static Y_FORCE_INLINE void DeletePendingFetch(THandle& handle) noexcept {
+    Y_FORCE_INLINE void DeletePendingFetch(THandle& handle) noexcept {
         TPageFetchState* fetch = handle.Payload.PendingPage.Fetch;
         handle.Payload.PendingPage.Fetch = nullptr;
         if (fetch) {
             fetch->KeepReservation_.Reset();
-            fetch->PendingBuffers_.Reset();
+            fetch->PendingBuffers_.Reset(Cache_.Accounting());
             fetch->UnRef();
         }
     }
 
 private:
-    friend class TCacheFetchesOperation<TTraits>;
+    friend class TCachePageFetchesOperation<TTraits>;
 
     static Y_FORCE_INLINE bool MatchesPendingFetch(const THandle& handle, THandleState state,
         TCacheItem cacheItem, const TPageFetchState& fetch) noexcept
@@ -55,7 +54,7 @@ private:
     THandle* TryGetPendingHandle(
         TOperationItemRef<TTraits>& owner, TPageFetchState& fetch) noexcept;
     bool Complete(TOperationItemRef<TTraits>& owner, TPageFetchState& fetch,
-        NActors::TSharedData&& data, TCachePendingBuffers&& pendingBuffers) noexcept;
+        NActors::TSharedData&& data, TCachePendingBuffers* pendingBuffers) noexcept;
     bool Fail(TOperationItemRef<TTraits>& owner, TPageFetchState& fetch) noexcept;
     void Release(TOperationItemRef<TTraits>& owner, TPageFetchState& fetch) noexcept;
 
@@ -74,12 +73,12 @@ private:
 
 // Leave operation constructors implicitly instantiated
 template <class TTraits>
-class TCacheFetchesOperation {
+class TCachePageFetchesOperation {
 public:
     Y_FORCE_INLINE bool Complete(TOperationItemRef<TTraits>& owner, TPageFetchState& fetch,
-        NActors::TSharedData&& data, TCachePendingBuffers&& pendingBuffers) noexcept
+        NActors::TSharedData&& data, TCachePendingBuffers* pendingBuffers) noexcept
     {
-        return Cache_.Fetches_.Complete(owner, fetch, std::move(data), std::move(pendingBuffers));
+        return Cache_.Fetches_.Complete(owner, fetch, std::move(data), pendingBuffers);
     }
 
     Y_FORCE_INLINE bool Fail(TOperationItemRef<TTraits>& owner, TPageFetchState& fetch) noexcept {
@@ -103,15 +102,14 @@ public:
     }
 
 private:
-    friend class TCacheFetches<TTraits>;
+    friend class TCachePageFetches<TTraits>;
     friend class TCacheImpl<TTraits>;
     friend class TCacheOperationView<TTraits>;
 
-    Y_FORCE_INLINE TCacheFetchesOperation(
+    Y_FORCE_INLINE TCachePageFetchesOperation(
         TCacheImpl<TTraits>& cache, TSpaceOperation& spaceOp) noexcept
         : Cache_(cache)
-        , SpaceOp_(spaceOp)
-    {}
+        , SpaceOp_(spaceOp) {}
 
 private:
     TCacheImpl<TTraits>& Cache_;
@@ -163,12 +161,12 @@ public:
     Y_FORCE_INLINE bool Dispatch(TCacheOperationView<TTraits>& cacheOp) noexcept;
 
     Y_FORCE_INLINE bool MakeReady(TCacheOperationView<TTraits>& cacheOp,
-        NActors::TSharedData&& data, TCachePendingBuffers pendingBuffers = {}) noexcept;
+        NActors::TSharedData&& data, TCachePendingBuffers* pendingBuffers = nullptr) noexcept;
     Y_FORCE_INLINE bool FailReady(TCacheOperationView<TTraits>& cacheOp) noexcept;
 
 private:
     friend class TCacheImpl<TTraits>;
-    friend class TCacheFetches<TTraits>;
+    friend class TCachePageFetches<TTraits>;
 
     Y_FORCE_INLINE void Drop() noexcept;
 
@@ -225,7 +223,7 @@ Y_FORCE_INLINE bool TPageFetchImpl<TTraits>::Dispatch(
 
 template <class TTraits>
 Y_FORCE_INLINE bool TPageFetchImpl<TTraits>::MakeReady(TCacheOperationView<TTraits>& cacheOp,
-    NActors::TSharedData&& data, TCachePendingBuffers pendingBuffers) noexcept
+    NActors::TSharedData&& data, TCachePendingBuffers* pendingBuffers) noexcept
 {
     if (!FetchState_) {
         return false;
@@ -234,8 +232,7 @@ Y_FORCE_INLINE bool TPageFetchImpl<TTraits>::MakeReady(TCacheOperationView<TTrai
     {
         // The fetch owns the insertion ref represented by FetchState_, without storing a second item identity.
         TOperationItemRef<TTraits> owner(cacheOp.SpaceOperation(), FetchState_->Page().CacheItem());
-        ready = cacheOp.Fetches().Complete(
-            owner, *FetchState_, std::move(data), std::move(pendingBuffers));
+        ready = cacheOp.Fetches().Complete(owner, *FetchState_, std::move(data), pendingBuffers);
     }
     FetchState_.Drop();
     return ready;

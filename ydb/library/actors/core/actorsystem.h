@@ -28,6 +28,21 @@ namespace NActors {
     class TCpuManager;
     struct TWorkerContext;
 
+    // Supplies the node's application data when disposing of actors or their events
+    class TAppDataCleanupScope {
+    public:
+        explicit TAppDataCleanupScope(void* appData) noexcept;
+        ~TAppDataCleanupScope();
+
+        TAppDataCleanupScope(const TAppDataCleanupScope&) = delete;
+        TAppDataCleanupScope& operator=(const TAppDataCleanupScope&) = delete;
+
+        static void* GetAppData() noexcept;
+
+    private:
+        void* Previous_;
+    };
+
     inline TActorId MakeInterconnectProxyId(ui32 destNodeId) {
         char data[12];
         memcpy(data, "ICProxy@", 8);

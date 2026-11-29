@@ -338,7 +338,7 @@ public:
 
 private:
     friend class TCacheItems<TTraits>;
-    friend class TRequestCompletion;
+    friend class TPageRequestCompletion;
     friend struct TEvSaveCompactedPages;
 
     // Transfer an existing owner without acquiring another reference

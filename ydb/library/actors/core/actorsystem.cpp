@@ -29,6 +29,21 @@
 
 namespace NActors {
 
+    namespace {
+        thread_local void* CleanupAppData = nullptr;
+    }
+
+    TAppDataCleanupScope::TAppDataCleanupScope(void* appData) noexcept
+        : Previous_(std::exchange(CleanupAppData, appData))
+    {}
+
+    TAppDataCleanupScope::~TAppDataCleanupScope() {
+        CleanupAppData = Previous_;
+    }
+
+    void* TAppDataCleanupScope::GetAppData() noexcept {
+        return CleanupAppData;
+    }
 
     namespace {
         template<class TCallback>
@@ -578,6 +593,7 @@ namespace NActors {
     }
 
     void TActorSystem::Stop() {
+        TAppDataCleanupScope cleanup(AppData0);
         ACTORLIB_DEBUG(EDebugLevel::ActorSystem, "TActorSystem::Stop");
         if (!StartExecuted.load() || StopExecuted.exchange(true)) {
             ACTORLIB_DEBUG(EDebugLevel::ActorSystem, "TActorSystem::Stop: already stopped");
@@ -604,6 +620,7 @@ namespace NActors {
     }
 
     void TActorSystem::Cleanup() {
+        TAppDataCleanupScope cleanup(AppData0);
         ACTORLIB_DEBUG(EDebugLevel::ActorSystem, "TActorSystem::Cleanup");
         Stop();
         if (!StartExecuted.load() || CleanupExecuted.exchange(true)) {

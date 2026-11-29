@@ -15,13 +15,13 @@ struct TCollectionLoadLimits {
     ui32 Count = 64;
 };
 
-class TCollectionLoadController {
+class TCacheMetadataFetches {
 public:
-    TCollectionLoadController(
-        TCache& cache, const TActorId& owner, TCollectionLoadLimits limits = {});
+    TCacheMetadataFetches(TCache& cache, const TActorId& owner, TCollectionLoadLimits limits = {});
+    ~TCacheMetadataFetches();
 
     void Request(const TActorId& sender, ui64 cookie, const TEvCollectionRequest& message);
-    void Update(const TCollectionRequest& request);
+    void Update(const TCacheMetadataRequest& request);
     void CancelRequests(const TActorId& owner, const TLogoBlobID& collectionId = {});
     void Ready(const TLogoBlobID& id);
     void RawReady(const TActorId& sender, const TEvCollectionRawReady& result);
@@ -37,7 +37,7 @@ public:
 
 private:
     struct TWaiter {
-        TIntrusivePtr<TCollectionRequest> Request;
+        TIntrusivePtr<TCacheMetadataRequest> Request;
         TActorId Sender;
         ui64 Cookie;
     };
@@ -101,7 +101,7 @@ private:
     THashMap<TLogoBlobID, TLoad> Loads_;
     // Completed snapshots awaiting role confirmation cannot accept new requests
     THashMap<ui64, TLoad> Retained_;
-    THashMap<const TCollectionRequest*, ui64> RetainedRequests_;
+    THashMap<const TCacheMetadataRequest*, ui64> RetainedRequests_;
     // Revoked workers remain here until their physical terminal outcome arrives
     THashMap<TActorId, TJob> Jobs_;
     TDeque<TQueuedLoad> Runnable_;

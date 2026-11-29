@@ -1122,13 +1122,13 @@ namespace {
     }
 
     bool MakeFetchReady(TTestPageFetch& fetch, NActors::TSharedData&& data,
-        TCachePendingBuffers pendingBuffers = {})
+        TCachePendingBuffers* pendingBuffers = nullptr)
     {
         if (!fetch) {
             return false;
         }
         auto cacheOp = TTestCache::Get().BeginOperation();
-        return fetch.MakeReady(cacheOp, std::move(data), std::move(pendingBuffers));
+        return fetch.MakeReady(cacheOp, std::move(data), pendingBuffers);
     }
 
     bool FailFetch(TTestPageFetch& fetch) {
@@ -6327,7 +6327,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
                                       : TTestCacheItemRef{};
             auto data = TSharedData::Copy(TString(size, 'p'));
             auto pending = cache.TrackPendingBuffers();
-            pending.AccountBuffer(data);
+            pending.AccountBuffer(cache.Accounting(), data);
             UNIT_ASSERT_VALUES_EQUAL(cache.PendingBufferBytes(), bytes);
             UNIT_ASSERT_VALUES_EQUAL(cache.KeepLimit(), 4 * bytes);
             UNIT_ASSERT_VALUES_EQUAL(cache.KeepOwnedBytes(), 4 * bytes);
@@ -6339,9 +6339,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
                 const auto state = TCacheTestAccess::HandleState(cache, kept.Index());
                 UNIT_ASSERT(kept.Matches(state) && state.IsKeepCold());
             }
-            auto loaded = pending.Take(data);
-            UNIT_ASSERT(
-                MakeFetchReady(request.Fetch(), std::move(loaded.Data), std::move(loaded.Pending)));
+            UNIT_ASSERT(MakeFetchReady(request.Fetch(), std::move(data), &pending));
             if (delayed) {
                 UNIT_ASSERT(!waiter->Ready());
                 UNIT_ASSERT(TCacheTestAccess::HandleState(cache, page.Index()).IsPending());
@@ -6366,7 +6364,10 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         UNIT_ASSERT(cache.UpdateSoftLimitOverride(10 * bytes + cache.MetadataBytes()));
         auto external = TSharedData::Uninitialized(4096);
         auto charge = cache.TrackMetadataBuffers();
-        charge.AccountBuffer(external);
+        charge.AccountBuffer(cache.Accounting(), external);
+        Y_DEFER {
+            charge.Reset(cache.Accounting());
+        };
         UNIT_ASSERT_VALUES_EQUAL(cache.RetentionLimit(), 9 * bytes);
         TTestCachePageRequest request(MakePageLocation(0), MakeIntrusive<TPageFetchWaiter>());
         UNIT_ASSERT(cache.FindOrInsertBatch(collection, { &request, 1 }));

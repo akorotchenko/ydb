@@ -73,7 +73,7 @@ namespace {
         TActorId Sender;
         ui64 EventCookie = 0;
         ui64 Cookie = 0;
-        TIntrusivePtr<TRequestCompletion> Completion;
+        TIntrusivePtr<TPageRequestCompletion> Completion;
         bool Cancelled = false;
         bool CollectionTracked = false;
     };
@@ -116,7 +116,7 @@ namespace {
 
     struct TQueuedRequest {
         TActorId Sender;
-        TIntrusivePtr<TRequestCompletion> Completion;
+        TIntrusivePtr<TPageRequestCompletion> Completion;
 
         const TIntrusiveConstPtr<NPageCollection::IPageCollection>& PageCollection()
             const noexcept
@@ -130,7 +130,7 @@ namespace {
         TCollectionCacheItem CollectionItem;
         TVector<ui32> AdmissionIndices;
         TVector<bool> Sticky;
-        TVector<TIntrusivePtr<TRequestCompletion>> HandleRequirements;
+        TVector<TIntrusivePtr<TPageRequestCompletion>> HandleRequirements;
         bool WaitingTransaction = false;
         bool ReadAhead = false;
     };
@@ -165,7 +165,7 @@ namespace {
         TCacheCounters Counters;
         const ui64 ExpectedPageSize_;
         TIntrusivePtr<TCache> Cache;
-        THolder<TCollectionLoadController> CollectionLoads;
+        THolder<TCacheMetadataFetches> CollectionLoads;
         TCacheBTreeWalkController Walks{ *this };
         TPendingInMemoryPages PendingInMemoryPages;
         THashMap<ui64, TLogoBlobID> WalkRequests;
@@ -389,10 +389,10 @@ namespace {
             return bool(Cache);
         }
 
-        TCollectionLoadController& EnsureCollectionLoads() {
+        TCacheMetadataFetches& EnsureCollectionLoads() {
             if (!CollectionLoads) {
                 Y_ENSURE(InitializeCache(), "Cannot initialize shared cache");
-                CollectionLoads = MakeHolder<TCollectionLoadController>(*Cache, SelfId());
+                CollectionLoads = MakeHolder<TCacheMetadataFetches>(*Cache, SelfId());
             }
             return *CollectionLoads;
         }
@@ -608,7 +608,7 @@ namespace {
                 CollectionLoads.Reset();
             }
             for (auto& [_, request] : Requests) {
-                request.Completion->Cancel(TRequestCompletion::EReplyMode::Now);
+                request.Completion->Cancel(TPageRequestCompletion::EReplyMode::Now);
             }
             PruneQueues();
             AsyncRequests.Requests.clear();
@@ -803,8 +803,8 @@ namespace {
                     && (!owner || request.Sender == owner)) {
                     request.Cancelled = true;
                     request.Completion->Cancel(request.Sender != SelfId()
-                            ? TRequestCompletion::EReplyMode::Now
-                            : TRequestCompletion::EReplyMode::AfterPages);
+                            ? TPageRequestCompletion::EReplyMode::Now
+                            : TPageRequestCompletion::EReplyMode::AfterPages);
                 }
             }
             for (auto it = ResourceWaits.begin(); it != ResourceWaits.end();) {
@@ -949,7 +949,7 @@ namespace {
             if (owner) {
                 ++owner->GetActorState()->PendingRequests;
             }
-            auto completion = MakeIntrusive<TRequestCompletion>(TRequestCompletionParams{
+            auto completion = MakeIntrusive<TPageRequestCompletion>(TPageRequestCompletionParams{
                 .ActorSystem = TActivationContext::ActorSystem(),
                 .ReplyTo = sender,
                 .EventCookie = eventCookie,
@@ -995,7 +995,7 @@ namespace {
             if (!TryAdmitPages(*admission)) {
                 if (eventCookie == KeepPreloadResultCookie) {
                     requestIt->second.Cancelled = true;
-                    completion->Cancel(TRequestCompletion::EReplyMode::Now);
+                    completion->Cancel(TPageRequestCompletion::EReplyMode::Now);
                     ActualizeCacheSizeLimit();
                     return false;
                 } else if (RestartBlockedWalk(*admission)) {
@@ -1056,7 +1056,7 @@ namespace {
             TCollection* owner = FindCollection(admission.PageCollection()->Label());
             if (admission.CollectionItem) {
                 if (!owner || owner->CacheItem != admission.CollectionItem) {
-                    admission.Completion->Cancel(TRequestCompletion::EReplyMode::Now);
+                    admission.Completion->Cancel(TPageRequestCompletion::EReplyMode::Now);
                     return nullptr;
                 }
             } else {
@@ -1071,7 +1071,7 @@ namespace {
             }
             const auto& bound = admission.Completion->Collection();
             if (bound && bound.CacheItem() != owner->CacheItem) {
-                admission.Completion->Cancel(TRequestCompletion::EReplyMode::Now);
+                admission.Completion->Cancel(TPageRequestCompletion::EReplyMode::Now);
                 return nullptr;
             }
             if (!bound) {
@@ -1099,7 +1099,7 @@ namespace {
             });
             if (retryPreload) {
                 request.Cancelled = true;
-                admission.Completion->Cancel(TRequestCompletion::EReplyMode::Now);
+                admission.Completion->Cancel(TPageRequestCompletion::EReplyMode::Now);
             }
 
             TVector<ui32> unresolved;
@@ -1176,7 +1176,7 @@ namespace {
 
         void QueueFetch(TVector<TPageFetch>&& pages, NBlockIO::EPriority priority,
             const TActorId& sender, NWilson::TTraceId traceId,
-            TIntrusivePtr<TRequestCompletion> completion, bool readAhead)
+            TIntrusivePtr<TPageRequestCompletion> completion, bool readAhead)
         {
             Y_DEBUG_ABORT_UNLESS(completion->Collection());
             if (readAhead) {
@@ -2010,6 +2010,7 @@ namespace {
                         Send(fetch.Actor, new TEvents::TEvPoison);
                         EndPseudoRead(fetch);
                     }
+                    fetch.RawBuffers.Reset(Cache->Accounting());
                     PseudoFetches.erase(it++);
                 } else {
                     ++it;
@@ -2083,7 +2084,7 @@ namespace {
             const TCacheCollectionRef& pseudo = {}) {
             auto fetch = std::move(it->second);
             PseudoFetches.erase(it);
-            fetch.RawBuffers.Reset();
+            fetch.RawBuffers.Reset(Cache->Accounting());
             for (const auto& request : fetch.Requests) {
                 ReplyPseudo(request, status, pseudo);
             }
@@ -2156,7 +2157,7 @@ namespace {
             } else {
                 FinishPseudo(it, status);
             }
-            data.PendingBuffers.Reset();
+            data.PendingBuffers.Reset(Cache->Accounting());
             RequestFromQueue(queue);
             ActualizeCacheSizeLimit();
         }
@@ -2211,9 +2212,8 @@ namespace {
                     if (valid
                         && data.Pages[index].Offset == page.Location().Offset
                         && data.Pages[index].Data.size() == page.Size()) {
-                        auto loaded = data.PendingBuffers.Take(data.Pages[index].Data);
                         if (!page.MakeReady(
-                                cacheOp, std::move(loaded.Data), std::move(loaded.Pending))) {
+                                cacheOp, std::move(data.Pages[index].Data), &data.PendingBuffers)) {
                             failed = true;
                         }
                     } else {
@@ -2511,6 +2511,12 @@ namespace {
             AsyncRequests.Limit = Config.GetAsyncQueueInFlyLimit();
             ScanRequests.Limit = Config.GetScanQueueInFlyLimit();
             FastPseudoRequests.Limit = Config.GetInMemoryInFlyLimit();
+        }
+
+        ~TSharedPageCache() override {
+            for (auto& [_, fetch] : PseudoFetches) {
+                fetch.RawBuffers.Reset(Cache->Accounting());
+            }
         }
 
         void Bootstrap(const TActorContext& ctx) {
