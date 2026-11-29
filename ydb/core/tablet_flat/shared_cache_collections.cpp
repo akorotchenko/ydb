@@ -286,10 +286,10 @@ void TCacheMetadataFetches::Advance(TLoad& load) {
     if (!CheckWaiters(load)) {
         return;
     }
-    if (!load.Worker && !StartJob(load)) {
+    if (!load.Working && !StartJob(load)) {
         return;
     }
-    auto& job = Jobs_.at(load.Worker);
+    auto& job = Jobs_.at(load.Id);
     if (!job.Terminal) {
         GrantParser(load, job);
         return;
@@ -306,8 +306,8 @@ void TCacheMetadataFetches::Advance(TLoad& load) {
         case ECacheResultStatus::Inserted: {
             // The holder was allocated before inserting the short-lived publisher
             Y_ENSURE(Cache_.MakeReady(inserted, std::move(job.Candidate), load.Canonical));
-            const auto worker = std::exchange(load.Worker, {});
-            ReleaseJob(worker);
+            load.Working = false;
+            ReleaseJob(load.Id);
             Queue(load);
             return;
         }
@@ -379,7 +379,7 @@ void TCacheMetadataFetches::Deliver(TLoad& load) {
 }
 
 void TCacheMetadataFetches::Retain(TLoad& load) {
-    Y_DEBUG_ABORT_UNLESS(load.Canonical && !load.Worker);
+    Y_DEBUG_ABORT_UNLESS(load.Canonical && !load.Working);
     const auto key = load.CollectionId.Label();
     const ui64 id = load.Id;
     auto [it, inserted] = Retained_.emplace(id, std::move(load));
@@ -446,11 +446,16 @@ bool TCacheMetadataFetches::StartJob(TLoad& load) {
         return false;
     }
     // Unresolved tails cannot consume the known/root slot or its single oversized-job allowance
-    const auto worker = NActors::TActivationContext::Register(
-        CreateCacheMetadataLoadActor(Owner_, load.Id, load.CollectionId, load.Priority), Owner_);
-    Jobs_.emplace(worker,
-        TJob{ .LoadId = load.Id, .Key = load.CollectionId.Label(), .Bytes = bytes, .Known = known });
-    load.Worker = worker;
+    if (!Loader_) {
+        Loader_ =
+            NActors::TActivationContext::Register(CreateCacheMetadataLoadActor(Owner_), Owner_);
+    }
+    Y_ENSURE(
+        Jobs_
+            .emplace(
+                load.Id, TJob{ .Key = load.CollectionId.Label(), .Bytes = bytes, .Known = known })
+            .second);
+    load.Working = true;
     ChargedBytes_ += bytes;
     if (known) {
         ++KnownJobs_;
@@ -458,6 +463,7 @@ bool TCacheMetadataFetches::StartJob(TLoad& load) {
         UnknownBytes_ += bytes;
     }
     WorkWaits_.erase(load.CollectionId.Label());
+    Send(Owner_, Loader_, new TEvCollectionLoad(load.Id, load.CollectionId, load.Priority));
     return true;
 }
 
@@ -472,20 +478,16 @@ void TCacheMetadataFetches::GrantParser(TLoad& load, TJob& job) {
     job.Parsing = true;
     ++Parsers_;
     ParserWaits_.erase(load.CollectionId.Label());
-    Send(Owner_, load.Worker, new TEvCollectionParse(load.Kind));
+    Send(Owner_, Loader_, new TEvCollectionParse(load.Id, load.Kind));
 }
 
 TCacheMetadataFetches::TJob* TCacheMetadataFetches::Job(const TActorId& worker, ui64 loadId) {
-    auto* job = Jobs_.FindPtr(worker);
-    return job && job->LoadId == loadId ? job : nullptr;
+    return worker == Loader_ ? Jobs_.FindPtr(loadId) : nullptr;
 }
 
-TCacheMetadataFetches::TLoad* TCacheMetadataFetches::Current(
-    const TActorId& worker, const TJob& job)
-{
+TCacheMetadataFetches::TLoad* TCacheMetadataFetches::Current(ui64 loadId, const TJob& job) {
     auto* load = Loads_.FindPtr(job.Key);
-    return load && load->Id == job.LoadId && load->Worker == worker && !job.Revoked ? load
-                                                                                    : nullptr;
+    return load && load->Id == loadId && load->Working && !job.Revoked ? load : nullptr;
 }
 
 void TCacheMetadataFetches::RawReady(const TActorId& sender, const TEvCollectionRawReady& result) {
@@ -493,7 +495,7 @@ void TCacheMetadataFetches::RawReady(const TActorId& sender, const TEvCollection
     if (!job || job->Terminal) {
         return;
     }
-    if (auto* load = Current(sender, *job)) {
+    if (auto* load = Current(result.LoadId, *job)) {
         Y_ENSURE(result.Bytes == job->Bytes);
         job->Raw = true;
         Queue(*load);
@@ -507,7 +509,7 @@ void TCacheMetadataFetches::Data(const TActorId& sender, TEvCollectionData& resu
     }
     job->Terminal = true;
     FinishParsing(*job);
-    if (auto* load = Current(sender, *job)) {
+    if (auto* load = Current(result.LoadId, *job)) {
         if (result.Status != NKikimrProto::OK) {
             // Existing metadata readers treat storage failures as terminal for this load
             Fail(*load, result.Status, result.Error);
@@ -521,7 +523,7 @@ void TCacheMetadataFetches::Data(const TActorId& sender, TEvCollectionData& resu
     } else {
         result.RawBuffers.Reset(Cache_.Accounting());
         result.PageCollection.Reset();
-        ReleaseJob(sender);
+        ReleaseJob(result.LoadId);
     }
 }
 
@@ -533,8 +535,8 @@ void TCacheMetadataFetches::FinishParsing(TJob& job) {
     }
 }
 
-void TCacheMetadataFetches::ReleaseJob(const TActorId& worker) {
-    auto it = Jobs_.find(worker);
+void TCacheMetadataFetches::ReleaseJob(ui64 loadId) {
+    auto it = Jobs_.find(loadId);
     Y_DEBUG_ABORT_UNLESS(it != Jobs_.end() && it->second.Terminal);
     auto& job = it->second;
     FinishParsing(job);
@@ -550,16 +552,15 @@ void TCacheMetadataFetches::ReleaseJob(const TActorId& worker) {
 }
 
 void TCacheMetadataFetches::StopJob(TLoad& load) {
-    const auto worker = std::exchange(load.Worker, {});
-    if (!worker) {
+    if (!std::exchange(load.Working, false)) {
         return;
     }
-    auto& job = Jobs_.at(worker);
+    auto& job = Jobs_.at(load.Id);
     if (job.Terminal) {
-        ReleaseJob(worker);
+        ReleaseJob(load.Id);
     } else {
         job.Revoked = true;
-        Send(Owner_, worker, new NActors::TEvents::TEvPoison);
+        Send(Owner_, Loader_, new TEvCollectionCancel(load.Id));
     }
 }
 
@@ -569,6 +570,9 @@ void TCacheMetadataFetches::Stop() {
     }
     while (!Retained_.empty()) {
         Fail(Retained_.begin()->second, NKikimrProto::RACE, "Shared cache stopped");
+    }
+    if (const auto loader = std::exchange(Loader_, {})) {
+        Send(Owner_, loader, new NActors::TEvents::TEvPoison);
     }
 }
 

@@ -124,6 +124,29 @@ struct TEvCollectionResult : public TEventLocal<TEvCollectionResult, EvCollectio
     {}
 };
 
+struct TEvCollectionLoad : public TEventLocal<TEvCollectionLoad, EvCollectionLoad> {
+    const ui64 LoadId;
+    const NPageCollection::TPageCollectionId CollectionId;
+    const EPriority Priority;
+
+    TEvCollectionLoad(
+            ui64 loadId,
+            const NPageCollection::TPageCollectionId& collectionId,
+            EPriority priority = EPriority::Fast) noexcept
+        : LoadId(loadId)
+        , CollectionId(collectionId)
+        , Priority(priority)
+    {}
+};
+
+struct TEvCollectionCancel : public TEventLocal<TEvCollectionCancel, EvCollectionCancel> {
+    const ui64 LoadId;
+
+    explicit TEvCollectionCancel(ui64 loadId) noexcept
+        : LoadId(loadId)
+    {}
+};
+
 struct TEvCollectionRawReady : public TEventLocal<TEvCollectionRawReady, EvCollectionRawReady> {
     const ui64 LoadId;
     const ui64 Bytes;
@@ -136,10 +159,12 @@ struct TEvCollectionRawReady : public TEventLocal<TEvCollectionRawReady, EvColle
 
 // The owner grants parsing only after the representation and parser slot are available
 struct TEvCollectionParse : public TEventLocal<TEvCollectionParse, EvCollectionParse> {
+    const ui64 LoadId;
     const ECollectionLoadKind Kind;
 
-    explicit TEvCollectionParse(ECollectionLoadKind kind) noexcept
-        : Kind(kind)
+    TEvCollectionParse(ui64 loadId, ECollectionLoadKind kind) noexcept
+        : LoadId(loadId)
+        , Kind(kind)
     {}
 };
 
@@ -167,11 +192,6 @@ struct TEvCollectionData : public TEventLocal<TEvCollectionData, EvCollectionDat
     {}
 };
 
-// Worker identity is the attempt identity; outcomes carry the stable load identity
-NActors::IActor* CreateCacheMetadataLoadActor(
-    const TActorId& owner,
-    ui64 loadId,
-    const NPageCollection::TPageCollectionId& id,
-    EPriority priority = EPriority::Fast);
+NActors::IActor* CreateCacheMetadataLoadActor(const TActorId& owner);
 
 } // namespace NKikimr::NSharedCache
