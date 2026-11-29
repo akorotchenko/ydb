@@ -533,8 +533,7 @@ void TCacheItems<TTraits>::DeletePayload(
             }
         }
         if (hasPayload) {
-            Cache_.Accounting().ReleaseBuffer(
-                handle.Payload.Page, handle.Metadata.Page.Type == NTable::NPage::EPage::Globs);
+            Cache_.Accounting().ReleaseBuffer(handle.Payload.Page);
         }
         handle.Payload.Page.~TSharedData();
     } else {

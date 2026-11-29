@@ -2211,8 +2211,7 @@ namespace {
                     if (valid
                         && data.Pages[index].Offset == page.Location().Offset
                         && data.Pages[index].Data.size() == page.Size()) {
-                        auto loaded = data.PendingBuffers.Take(data.Pages[index].Data,
-                            page.Location().Type == NTable::NPage::EPage::Globs);
+                        auto loaded = data.PendingBuffers.Take(data.Pages[index].Data);
                         if (!page.MakeReady(
                                 cacheOp, std::move(loaded.Data), std::move(loaded.Pending))) {
                             failed = true;

@@ -59,8 +59,7 @@ void TBlockIO::Inbox(TEventHandlePtr &eh)
             for (const auto& page : PendingPages) {
                 const auto location = page.Location();
                 auto& state = BlockStates.emplace_back(location.Size);
-                PendingBuffers.AccountBuffer(
-                    state.Data, location.Type == NTable::NPage::EPage::Globs);
+                PendingBuffers.AccountBuffer(state.Data);
             }
         } else {
             Pages = std::move(ev->Pages);
@@ -70,7 +69,7 @@ void TBlockIO::Inbox(TEventHandlePtr &eh)
             for (const auto& location : Pages) {
                 auto& state = BlockStates.emplace_back(location.Size);
                 if (ev->AccountMetadata) {
-                    PendingBuffers.AccountBuffer(state.Data, true);
+                    PendingBuffers.AccountBuffer(state.Data);
                 }
             }
         }

@@ -2176,7 +2176,7 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
         auto reply = MakeHolder<NBlockIO::TEvData>(NKikimrProto::OK, source, location.Size);
         reply->Pages.emplace_back(location.Offset, raw);
         reply->PendingBuffers = cache.TrackMetadataBuffers();
-        reply->PendingBuffers.AccountBuffer(raw, true);
+        reply->PendingBuffers.AccountBuffer(raw);
         constexpr ui64 pseudoFetchCookie = 6;
         sharedCache.Send(bio, reply.Release(), pseudoFetchCookie);
         sharedCache.Runtime.WaitFor(
@@ -2240,8 +2240,8 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
         const ui64 footprint = fixedBytes + raw.GetAllocationSize();
         const ui64 resident = footprint + raw.GetAllocationSize();
         UNIT_ASSERT_VALUES_EQUAL(cache.StorageBytes(), resident);
-        UNIT_ASSERT_VALUES_EQUAL(cache.MetadataBytes(), resident);
-        UNIT_ASSERT_VALUES_EQUAL(cache.BufferBytes(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(cache.MetadataBytes(), footprint);
+        UNIT_ASSERT_VALUES_EQUAL(cache.BufferBytes(), raw.GetAllocationSize());
         UNIT_ASSERT_VALUES_EQUAL(cache.PayloadUsage(), PAGE_TOTAL_SIZE);
         UNIT_ASSERT_VALUES_EQUAL(cache.OverallUsage(), cache.StaticBytes() + resident);
         sharedCache.Wakeup();

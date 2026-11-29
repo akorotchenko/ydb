@@ -125,7 +125,7 @@ namespace {
                 return;
             }
             Raw_ = Restore_->ExtractSharedData();
-            RawBuffers_.AccountBuffer(Raw_, true);
+            RawBuffers_.AccountBuffer(Raw_);
             Restore_.Destroy();
             Queue_.Clear();
         } catch (const yexception&) {

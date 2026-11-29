@@ -42,8 +42,7 @@ bool TCacheFetches<TTraits>::Complete(TOperationItemRef<TTraits>& owner, TPageFe
         handle->Payload.PendingPage.Size.load(std::memory_order_relaxed) == data.size());
     if (!pendingBuffers) {
         pendingBuffers = Cache_.TrackPendingBuffers();
-        pendingBuffers.AccountBuffer(
-            data, handle->Metadata.Page.Type == NTable::NPage::EPage::Globs);
+        pendingBuffers.AccountBuffer(data);
     }
     fetch.SetReady(std::move(data), std::move(pendingBuffers));
     // Drop the I/O-owner ref; the last pending releaser performs MakeReadyState.
