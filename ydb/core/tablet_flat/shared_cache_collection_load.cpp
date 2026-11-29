@@ -10,205 +10,222 @@
 namespace NKikimr::NSharedCache {
 namespace {
 
+    struct TMetadataLoadJob final : NTabletFlatExecutor::ILoadBlob {
+        const NPageCollection::TLargeGlobId Descriptor;
+        NTabletFlatExecutor::TLoadBlobQueue Queue;
+        THolder<NPageCollection::TLargeGlobIdRestoreState> Restore;
+        TSharedData Raw;
+        TCachePendingBuffers RawBuffers;
+        ECollectionLoadKind Kind = ECollectionLoadKind::Unknown;
+
+        TMetadataLoadJob(const NPageCollection::TLargeGlobId& descriptor, EPriority priority)
+            : Descriptor(descriptor)
+            , Restore(MakeHolder<NPageCollection::TLargeGlobIdRestoreState>(descriptor)) {
+            Queue.Config.TabletID = descriptor.Lead.TabletID();
+            Queue.Config.Generation = descriptor.Lead.Generation();
+            switch (priority) {
+                case EPriority::None:
+                case EPriority::Fast:
+                    Queue.Config.ReadPrio = NKikimrBlobStorage::FastRead;
+                    break;
+                case EPriority::Bulk:
+                case EPriority::Bkgr:
+                    Queue.Config.ReadPrio = NKikimrBlobStorage::AsyncRead;
+                    break;
+                case EPriority::Low:
+                    Queue.Config.ReadPrio = NKikimrBlobStorage::LowRead;
+                    break;
+            }
+        }
+
+        void OnBlobLoaded(const TLogoBlobID& id, TString body, uintptr_t) override {
+            Restore->Apply(id, std::move(body));
+        }
+    };
+
     class TCacheMetadataLoadActor final
-        : public NActors::TActorBootstrapped<TCacheMetadataLoadActor>,
-          private NTabletFlatExecutor::ILoadBlob {
+        : public NActors::TActorBootstrapped<TCacheMetadataLoadActor>
+    {
         using TThis = TCacheMetadataLoadActor;
 
     public:
-        TCacheMetadataLoadActor(const TActorId& owner, ui64 loadId,
-            const NPageCollection::TLargeGlobId& descriptor, EPriority priority);
+        explicit TCacheMetadataLoadActor(const TActorId& owner)
+            : Owner_(owner) {}
 
         ~TCacheMetadataLoadActor() override {
-            if (RawBuffers_) {
-                RawBuffers_.Reset(GetCacheAccounting());
-            }
-        }
-
-        void Bootstrap();
-
-    private:
-        void StateWork(TAutoPtr<NActors::IEventHandle>& ev);
-        void Handle(TEvBlobStorage::TEvGetResult::TPtr& ev);
-        void Handle(TEvCollectionParse::TPtr& ev);
-        void OnBlobLoaded(const TLogoBlobID& id, TString body, uintptr_t cookie) override;
-        void TryParse();
-        void ClearBuffers();
-        void Fail(NKikimrProto::EReplyStatus status, TString error);
-        void Stop();
-
-    private:
-        const TActorId Owner_;
-        const ui64 LoadId_;
-        const NPageCollection::TLargeGlobId Descriptor_;
-        NTabletFlatExecutor::TLoadBlobQueue Queue_;
-        THolder<NPageCollection::TLargeGlobIdRestoreState> Restore_;
-        NActors::TSharedData Raw_;
-        TCachePendingBuffers RawBuffers_;
-        ECollectionLoadKind Kind_ = ECollectionLoadKind::Unknown;
-        bool ParseRequested_ = false;
-    };
-
-    TCacheMetadataLoadActor::TCacheMetadataLoadActor(const TActorId& owner, ui64 loadId,
-        const NPageCollection::TLargeGlobId& descriptor, EPriority priority)
-        : Owner_(owner)
-        , LoadId_(loadId)
-        , Descriptor_(descriptor)
-    {
-        Queue_.Config.TabletID = descriptor.Lead.TabletID();
-        Queue_.Config.Generation = descriptor.Lead.Generation();
-        switch (priority) {
-            case EPriority::None:
-            case EPriority::Fast:
-                Queue_.Config.ReadPrio = NKikimrBlobStorage::FastRead;
-                break;
-            case EPriority::Bulk:
-            case EPriority::Bkgr:
-                Queue_.Config.ReadPrio = NKikimrBlobStorage::AsyncRead;
-                break;
-            case EPriority::Low:
-                Queue_.Config.ReadPrio = NKikimrBlobStorage::LowRead;
-                break;
-        }
-    }
-
-    void TCacheMetadataLoadActor::Bootstrap() {
-        if (!Descriptor_
-            || !Descriptor_.Lead
-            || !Descriptor_.Lead.BlobSize()
-            || Descriptor_.Bytes < Descriptor_.Lead.BlobSize()
-            || Descriptor_.Bytes > Max<ui32>()
-            || Descriptor_.Group == NPageCollection::TLargeGlobId::InvalidGroup) {
-            Fail(NKikimrProto::ERROR, "Invalid collection metadata descriptor");
-            return;
-        }
-        Restore_ = MakeHolder<NPageCollection::TLargeGlobIdRestoreState>(Descriptor_);
-        for (const auto& id : Restore_->GetBlobs()) {
-            Queue_.Enqueue(id, Descriptor_.Group, this);
-        }
-        Become(&TThis::StateWork);
-        Queue_.SendRequests(SelfId());
-    }
-
-    STFUNC(TCacheMetadataLoadActor::StateWork) {
-        switch (ev->GetTypeRewrite()) {
-            hFunc(TEvBlobStorage::TEvGetResult, Handle);
-            hFunc(TEvCollectionParse, Handle);
-            cFunc(NActors::TEvents::TSystem::PoisonPill, Stop);
-            case NActors::TEvents::TEvUndelivered::EventType:
-                Fail(NKikimrProto::UNKNOWN, "Collection metadata read was not delivered");
-                break;
-        }
-    }
-
-    void TCacheMetadataLoadActor::OnBlobLoaded(const TLogoBlobID& id, TString body, uintptr_t) {
-        Restore_->Apply(id, std::move(body));
-    }
-
-    void TCacheMetadataLoadActor::Handle(TEvBlobStorage::TEvGetResult::TPtr& ev) {
-        if (!Restore_) {
-            return;
-        }
-        auto* msg = ev->Get();
-        auto status = msg->Status;
-        if (status == NKikimrProto::OK) {
-            for (ui32 index = 0; index < msg->ResponseSz; ++index) {
-                if (msg->Responses[index].Status != NKikimrProto::OK) {
-                    status = msg->Responses[index].Status;
-                    break;
+            for (auto& [_, job] : Jobs_) {
+                if (job.RawBuffers) {
+                    job.RawBuffers.Reset(GetCacheAccounting());
                 }
             }
         }
-        try {
-            // ProcessResult owns callback iteration; advance only after it returns
-            if (!Queue_.ProcessResult(msg)) {
-                Fail(status, "Collection metadata blob read failed");
+
+        void Bootstrap() {
+            Become(&TThis::StateWork);
+        }
+
+    private:
+        STFUNC(StateWork) {
+            switch (ev->GetTypeRewrite()) {
+                hFunc(TEvCollectionLoad, Handle);
+                hFunc(TEvCollectionCancel, Handle);
+                hFunc(TEvCollectionParse, Handle);
+                hFunc(TEvBlobStorage::TEvGetResult, Handle);
+                hFunc(NActors::TEvents::TEvUndelivered, Handle);
+                case NActors::TEvents::TSystem::PoisonPill:
+                    if (ev->Sender == Owner_) {
+                        PassAway();
+                    }
+                    break;
+            }
+        }
+
+        void Handle(TEvCollectionLoad::TPtr& ev) {
+            if (ev->Sender != Owner_) {
                 return;
             }
-            Queue_.SendRequests(SelfId());
-            if (!*Restore_) {
+            const auto& request = *ev->Get();
+            const auto& descriptor = request.Descriptor;
+            if (!descriptor
+                || !descriptor.Lead
+                || !descriptor.Lead.BlobSize()
+                || descriptor.Bytes < descriptor.Lead.BlobSize()
+                || descriptor.Bytes > Max<ui32>()
+                || descriptor.Group == NPageCollection::TLargeGlobId::InvalidGroup) {
+                Send(Owner_,
+                    new TEvCollectionData(NKikimrProto::ERROR, {}, request.LoadId,
+                        "Invalid collection metadata descriptor"));
                 return;
             }
-            Raw_ = Restore_->ExtractSharedData();
-            auto& cache = TCache::Get();
-            RawBuffers_ = cache.TrackMetadataBuffers();
-            RawBuffers_.AccountBuffer(cache.Accounting(), Raw_);
-            Restore_.Destroy();
-            Queue_.Clear();
-        } catch (const yexception&) {
-            Fail(NKikimrProto::CORRUPTED, CurrentExceptionMessage());
-            return;
-        }
-        Send(Owner_, new TEvCollectionRawReady(LoadId_, Raw_.size()));
-        TryParse();
-    }
-
-    void TCacheMetadataLoadActor::Handle(TEvCollectionParse::TPtr& ev) {
-        if (ev->Sender != Owner_) {
-            return;
-        }
-        const auto kind = ev->Get()->Kind;
-        if ((kind != ECollectionLoadKind::Regular && kind != ECollectionLoadKind::Outer)
-            || (ParseRequested_ && kind != Kind_)) {
-            Fail(NKikimrProto::ERROR, "Invalid collection metadata parse grant");
-            return;
-        }
-        Kind_ = kind;
-        ParseRequested_ = true;
-        TryParse();
-    }
-
-    void TCacheMetadataLoadActor::TryParse() {
-        if (!ParseRequested_ || !Raw_) {
-            return;
-        }
-        TIntrusiveConstPtr<NPageCollection::IPageCollection> candidate;
-        try {
-            switch (Kind_) {
-                case ECollectionLoadKind::Regular:
-                    candidate = MakeIntrusiveConst<NPageCollection::TPageCollection>(
-                        Descriptor_, std::move(Raw_));
-                    break;
-                case ECollectionLoadKind::Outer:
-                    candidate = MakeIntrusiveConst<NPageCollection::TOuterPageCollection>(
-                        Descriptor_, std::move(Raw_));
-                    break;
-                case ECollectionLoadKind::Unknown:
-                    Y_UNREACHABLE();
+            auto [it, inserted] = Jobs_.try_emplace(request.LoadId, descriptor, request.Priority);
+            if (!inserted) {
+                return;
             }
-        } catch (const yexception&) {
-            Fail(NKikimrProto::CORRUPTED, CurrentExceptionMessage());
-            return;
+            auto& job = it->second;
+            for (const auto& id : job.Restore->GetBlobs()) {
+                job.Queue.Enqueue(id, descriptor.Group, &job);
+            }
+            job.Queue.SendRequests(SelfId(), request.LoadId);
         }
-        // The outcome owns the parsed buffer until the coordinator publishes or discards it
-        Send(Owner_,
-            new TEvCollectionData(
-                NKikimrProto::OK, std::move(candidate), LoadId_, {}, std::move(RawBuffers_)));
-        PassAway();
-    }
 
-    void TCacheMetadataLoadActor::ClearBuffers() {
-        Queue_.Clear();
-        Restore_.Destroy();
-        if (RawBuffers_) {
-            RawBuffers_.Reset(GetCacheAccounting());
+        void Handle(TEvCollectionCancel::TPtr& ev) {
+            if (ev->Sender == Owner_) {
+                Finish(ev->Get()->LoadId, NKikimrProto::RACE, "Collection metadata load cancelled");
+            }
         }
-        Raw_ = {};
-    }
 
-    void TCacheMetadataLoadActor::Fail(NKikimrProto::EReplyStatus status, TString error) {
-        ClearBuffers();
-        Send(Owner_, new TEvCollectionData(status, {}, LoadId_, std::move(error)));
-        PassAway();
-    }
+        void Handle(NActors::TEvents::TEvUndelivered::TPtr& ev) {
+            if (ev->Get()->SourceType == TEvBlobStorage::TEvGet::EventType) {
+                Finish(ev->Cookie, NKikimrProto::UNKNOWN,
+                    "Collection metadata read was not delivered");
+            }
+        }
 
-    void TCacheMetadataLoadActor::Stop() {
-        ClearBuffers();
-        Send(Owner_,
-            new TEvCollectionData(
-                NKikimrProto::RACE, {}, LoadId_, "Collection metadata worker stopped"));
-        PassAway();
-    }
+        void Handle(TEvBlobStorage::TEvGetResult::TPtr& ev) {
+            const ui64 loadId = ev->Cookie;
+            auto* job = Jobs_.FindPtr(loadId);
+            if (!job || !job->Restore) {
+                return;
+            }
+            auto* msg = ev->Get();
+            auto status = msg->Status;
+            if (status == NKikimrProto::OK) {
+                for (ui32 index = 0; index < msg->ResponseSz; ++index) {
+                    if (msg->Responses[index].Status != NKikimrProto::OK) {
+                        status = msg->Responses[index].Status;
+                        break;
+                    }
+                }
+            }
+            try {
+                // ProcessResult owns callback iteration; advance only after it returns
+                if (!job->Queue.ProcessResult(msg)) {
+                    Finish(loadId, status, "Collection metadata blob read failed");
+                    return;
+                }
+                job->Queue.SendRequests(SelfId(), loadId);
+                if (!*job->Restore) {
+                    return;
+                }
+                job->Raw = job->Restore->ExtractSharedData();
+                auto& cache = TCache::Get();
+                job->RawBuffers = cache.TrackMetadataBuffers();
+                job->RawBuffers.AccountBuffer(cache.Accounting(), job->Raw);
+                job->Restore.Destroy();
+                job->Queue.Clear();
+            } catch (const yexception&) {
+                Finish(loadId, NKikimrProto::CORRUPTED, CurrentExceptionMessage());
+                return;
+            }
+            Send(Owner_, new TEvCollectionRawReady(loadId, job->Raw.size()));
+            TryParse(loadId, *job);
+        }
+
+        void Handle(TEvCollectionParse::TPtr& ev) {
+            if (ev->Sender != Owner_) {
+                return;
+            }
+            const auto& grant = *ev->Get();
+            auto* job = Jobs_.FindPtr(grant.LoadId);
+            if (!job) {
+                return;
+            }
+            if ((grant.Kind != ECollectionLoadKind::Regular
+                    && grant.Kind != ECollectionLoadKind::Outer)
+                || (job->Kind != ECollectionLoadKind::Unknown && job->Kind != grant.Kind)) {
+                Finish(
+                    grant.LoadId, NKikimrProto::ERROR, "Invalid collection metadata parse grant");
+                return;
+            }
+            job->Kind = grant.Kind;
+            TryParse(grant.LoadId, *job);
+        }
+
+        void TryParse(ui64 loadId, TMetadataLoadJob& job) {
+            if (job.Kind == ECollectionLoadKind::Unknown || !job.Raw) {
+                return;
+            }
+            TIntrusiveConstPtr<NPageCollection::IPageCollection> candidate;
+            try {
+                switch (job.Kind) {
+                    case ECollectionLoadKind::Regular:
+                        candidate = MakeIntrusiveConst<NPageCollection::TPageCollection>(
+                            job.Descriptor, std::move(job.Raw));
+                        break;
+                    case ECollectionLoadKind::Outer:
+                        candidate = MakeIntrusiveConst<NPageCollection::TOuterPageCollection>(
+                            job.Descriptor, std::move(job.Raw));
+                        break;
+                    case ECollectionLoadKind::Unknown:
+                        Y_UNREACHABLE();
+                }
+            } catch (const yexception&) {
+                Finish(loadId, NKikimrProto::CORRUPTED, CurrentExceptionMessage());
+                return;
+            }
+            Finish(loadId, NKikimrProto::OK, {}, std::move(candidate));
+        }
+
+        void Finish(ui64 loadId, NKikimrProto::EReplyStatus status, TString error,
+            TIntrusiveConstPtr<NPageCollection::IPageCollection> candidate = {})
+        {
+            auto it = Jobs_.find(loadId);
+            if (it == Jobs_.end()) {
+                return;
+            }
+            auto& pending = it->second.RawBuffers;
+            if (status != NKikimrProto::OK && pending) {
+                pending.Reset(GetCacheAccounting());
+            }
+            auto result = MakeHolder<TEvCollectionData>(
+                status, std::move(candidate), loadId, std::move(error), std::move(pending));
+            Jobs_.erase(it);
+            Send(Owner_, result.Release());
+        }
+
+        const TActorId Owner_;
+        THashMap<ui64, TMetadataLoadJob> Jobs_;
+    };
 
 } // anonymous namespace
 
@@ -218,10 +235,8 @@ TEvCollectionData::~TEvCollectionData() {
     }
 }
 
-NActors::IActor* CreateCacheMetadataLoadActor(const TActorId& owner, ui64 loadId,
-    const NPageCollection::TLargeGlobId& descriptor, EPriority priority)
-{
-    return new TCacheMetadataLoadActor(owner, loadId, descriptor, priority);
+NActors::IActor* CreateCacheMetadataLoadActor(const TActorId& owner) {
+    return new TCacheMetadataLoadActor(owner);
 }
 
 } // namespace NKikimr::NSharedCache

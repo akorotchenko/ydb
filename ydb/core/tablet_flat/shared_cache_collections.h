@@ -48,14 +48,13 @@ private:
         EPriority Priority = EPriority::Fast;
         ECollectionLoadKind Kind = ECollectionLoadKind::Unknown;
         TVector<TWaiter> Waiters;
-        TActorId Worker;
+        bool Working = false;
         TCacheCollectionRef Canonical;
         bool Queued = false;
         bool Retained = false;
     };
 
     struct TJob {
-        ui64 LoadId;
         TLogoBlobID Key;
         ui64 Bytes;
         bool Known;
@@ -89,9 +88,9 @@ private:
     bool StartJob(TLoad& load);
     void GrantParser(TLoad& load, TJob& job);
     void StopJob(TLoad& load);
-    void ReleaseJob(const TActorId& worker);
+    void ReleaseJob(ui64 loadId);
     void FinishParsing(TJob& job);
-    TLoad* Current(const TActorId& worker, const TJob& job);
+    TLoad* Current(ui64 loadId, const TJob& job);
     TJob* Job(const TActorId& worker, ui64 loadId);
 
 private:
@@ -102,8 +101,9 @@ private:
     // Completed snapshots awaiting role confirmation cannot accept new requests
     THashMap<ui64, TLoad> Retained_;
     THashMap<const TCacheMetadataRequest*, ui64> RetainedRequests_;
-    // Revoked workers remain here until their physical terminal outcome arrives
-    THashMap<TActorId, TJob> Jobs_;
+    TActorId Loader_;
+    // Revoked jobs remain here until their terminal outcome arrives
+    THashMap<ui64, TJob> Jobs_;
     TDeque<TQueuedLoad> Runnable_;
     THashSet<TLogoBlobID> ResourceWaits_;
     THashSet<TLogoBlobID> WorkWaits_;

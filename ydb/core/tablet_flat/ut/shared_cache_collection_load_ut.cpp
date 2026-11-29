@@ -72,7 +72,11 @@ namespace {
         }
 
         void Start() {
-            Worker = Runtime.Register(CreateCacheMetadataLoadActor(Owner, LoadId, Descriptor));
+            if (!Worker) {
+                Worker = Runtime.Register(CreateCacheMetadataLoadActor(Owner));
+            }
+            Runtime.Send(new IEventHandle(Worker, Owner, new TEvCollectionLoad(LoadId, Descriptor)),
+                0, true);
         }
 
         TEvBlobStorage::TEvGet::TPtr ReadRequest() {
@@ -94,7 +98,8 @@ namespace {
                     item.Buffer = TRope(TString(Meta.data() + offset, item.Id.BlobSize()));
                 }
             }
-            Runtime.Send(new IEventHandle(Worker, Proxy, response.Release()), 0, true);
+            Runtime.Send(
+                new IEventHandle(Worker, Proxy, response.Release(), 0, request->Cookie), 0, true);
         }
 
         void Read() {
@@ -108,9 +113,9 @@ namespace {
         }
 
         void Grant(ECollectionLoadKind kind, TActorId sender = {}) {
-            Runtime.Send(
-                new IEventHandle(Worker, sender ? sender : Owner, new TEvCollectionParse(kind)), 0,
-                true);
+            Runtime.Send(new IEventHandle(
+                             Worker, sender ? sender : Owner, new TEvCollectionParse(LoadId, kind)),
+                0, true);
         }
 
         TEvCollectionData::TPtr Data() {
@@ -127,7 +132,7 @@ namespace {
         }
 
         void Stop() {
-            Runtime.Send(new IEventHandle(Worker, Owner, new TEvents::TEvPoison), 0, true);
+            Runtime.Send(new IEventHandle(Worker, Owner, new TEvCollectionCancel(LoadId)), 0, true);
             auto stopped = Runtime.GrabEdgeEvent<TEvCollectionData>(Owner, TDuration::Seconds(5));
             UNIT_ASSERT(stopped->Sender == Worker);
             UNIT_ASSERT_VALUES_EQUAL(stopped->Get()->LoadId, LoadId);

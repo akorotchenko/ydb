@@ -44,13 +44,13 @@ namespace {
                 [this](TTestActorRuntimeBase& runtime, TAutoPtr<IEventHandle>& event) {
                     switch (event->GetTypeRewrite()) {
                         case TEvBlobStorage::TEvGet::EventType:
-                            ReadWorkers.insert(event->Sender);
+                            ReadJobs.insert(event->Cookie);
                             break;
                         case TEvCollectionRawReady::EventType:
-                            RawWorkers.insert(event->Sender);
+                            RawJobs.insert(event->Get<TEvCollectionRawReady>()->LoadId);
                             break;
                         case TEvCollectionParse::EventType:
-                            ParseWorkers.insert(event->GetRecipientRewrite());
+                            ParseJobs.insert(event->Get<TEvCollectionParse>()->LoadId);
                             break;
                         case TEvCollectionResult::EventType:
                             ++Results;
@@ -128,7 +128,9 @@ namespace {
                     item.Buffer = TRope(TString(metadata.Raw.data() + offset, item.Id.BlobSize()));
                 }
             }
-            Runtime.Send(new IEventHandle(request->Sender, Proxy, response.Release()), 0, true);
+            Runtime.Send(
+                new IEventHandle(request->Sender, Proxy, response.Release(), 0, request->Cookie), 0,
+                true);
         }
 
         TEvCollectionResult::TPtr Result(
@@ -159,9 +161,9 @@ namespace {
         TActorId Proxy;
         TActorId CacheActor;
         TTestActorRuntimeBase::TEventFilter PreviousFilter;
-        THashSet<TActorId> ReadWorkers;
-        THashSet<TActorId> RawWorkers;
-        THashSet<TActorId> ParseWorkers;
+        THashSet<ui64> ReadJobs;
+        THashSet<ui64> RawJobs;
+        THashSet<ui64> ParseJobs;
         THashMap<TLogoBlobID, TEvBlobStorage::TEvGet::TPtr> DeferredReads;
         ui32 Results = 0;
     };
@@ -243,14 +245,14 @@ Y_UNIT_TEST_SUITE(TSharedCacheCollections) {
         fixture.Update(cancelled, cancelledPeer);
         const ui32 results = fixture.Results;
         fixture.Reply(fixture.Read(metadata), metadata);
-        const ui32 workers = fixture.ReadWorkers.size();
+        const ui32 workers = fixture.ReadJobs.size();
         auto error = fixture.Result(NKikimrProto::ERROR);
         UNIT_ASSERT(error->Get()->Request == bad);
         UNIT_ASSERT(good->IsActive());
         held.pop_back();
         auto result = fixture.Result(NKikimrProto::OK, peer);
         UNIT_ASSERT(result->Get()->Request == good);
-        UNIT_ASSERT_VALUES_EQUAL(fixture.ReadWorkers.size(), workers);
+        UNIT_ASSERT_VALUES_EQUAL(fixture.ReadJobs.size(), workers);
         fixture.Drain();
         UNIT_ASSERT_VALUES_EQUAL(fixture.Results, results + 2);
     }
@@ -289,13 +291,13 @@ Y_UNIT_TEST_SUITE(TSharedCacheCollections) {
         for (ui32 index = 0; index < TCache::Get().TargetHandleCount(); ++index) {
             workingSet->AddCollection(fixture.Metadata(index + 1).Descriptor.Lead);
         }
-        const auto workers = fixture.ReadWorkers.size();
+        const auto workers = fixture.ReadJobs.size();
         auto request = fixture.Load(metadata, ECollectionLoadKind::Regular, 100, {}, workingSet);
         auto result = fixture.Result();
         UNIT_ASSERT(result->Get()->Request == request);
         UNIT_ASSERT(
             result->Get()->Collection.CacheItem() == retained->Get()->Collection.CacheItem());
-        UNIT_ASSERT_VALUES_EQUAL(fixture.ReadWorkers.size(), workers);
+        UNIT_ASSERT_VALUES_EQUAL(fixture.ReadJobs.size(), workers);
     }
 
     Y_UNIT_TEST(SmallerCapacityRechecksAResourceBlockedWorkingSet) {
@@ -343,7 +345,7 @@ Y_UNIT_TEST_SUITE(TSharedCacheCollections) {
         fixture.Send(new TEvCollectionRequest(request));
         auto result = fixture.Result(NKikimrProto::ERROR);
         UNIT_ASSERT(result->Get()->Request == request);
-        UNIT_ASSERT(fixture.ReadWorkers.empty() && fixture.ParseWorkers.empty());
+        UNIT_ASSERT(fixture.ReadJobs.empty() && fixture.ParseJobs.empty());
     }
 
     Y_UNIT_TEST(CoalescesReadersAndBypassesConstructionOnReadyHit) {
@@ -362,8 +364,8 @@ Y_UNIT_TEST_SUITE(TSharedCacheCollections) {
         auto hit = fixture.Result();
         UNIT_ASSERT(hit->Get()->Request == third);
         UNIT_ASSERT(hit->Get()->Collection.Get() == a->Get()->Collection.Get());
-        UNIT_ASSERT_VALUES_EQUAL(fixture.ReadWorkers.size(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(fixture.ParseWorkers.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(fixture.ReadJobs.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(fixture.ParseJobs.size(), 1);
     }
 
     Y_UNIT_TEST(MetadataOnlyCollectionReleasesItsRegistryHold) {
@@ -438,7 +440,7 @@ Y_UNIT_TEST_SUITE(TSharedCacheCollections) {
         auto waiting = fixture.Load(waitingMetadata);
         fixture.Reply(fixture.Read(waitingMetadata), waitingMetadata);
         fixture.Drain();
-        UNIT_ASSERT_VALUES_EQUAL(fixture.ParseWorkers.size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(fixture.ParseJobs.size(), 2);
         UNIT_ASSERT_VALUES_EQUAL(fixture.Results, 1);
 
         retained.Drop();
@@ -542,8 +544,8 @@ Y_UNIT_TEST_SUITE(TSharedCacheCollections) {
         auto resolved = fixture.Result();
         UNIT_ASSERT(resolved->Get()->Request == newUnknown);
         UNIT_ASSERT(resolved->Get()->Collection.Get() == replacement.Get());
-        UNIT_ASSERT_VALUES_EQUAL(fixture.ReadWorkers.size(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(fixture.ParseWorkers.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(fixture.ReadJobs.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(fixture.ParseJobs.size(), 1);
     }
 
     Y_UNIT_TEST(RetainedCleanupPreservesANewLoadsResourceWait) {
@@ -581,7 +583,7 @@ Y_UNIT_TEST_SUITE(TSharedCacheCollections) {
         auto result = fixture.Result();
         UNIT_ASSERT(result->Get()->Request == fresh);
         UNIT_ASSERT(result->Get()->Collection.CacheItem() == replacement);
-        UNIT_ASSERT_VALUES_EQUAL(fixture.ReadWorkers.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(fixture.ReadJobs.size(), 1);
         UNIT_ASSERT(!hints.empty());
         hintObserver.Remove();
         for (auto& hint : hints) {
@@ -622,7 +624,7 @@ Y_UNIT_TEST_SUITE(TSharedCacheCollections) {
         fixture.Update(cancelled);
         fixture.Send(new TEvCollectionRequest(cancelled));
         fixture.Drain();
-        UNIT_ASSERT(fixture.ReadWorkers.empty());
+        UNIT_ASSERT(fixture.ReadJobs.empty());
         auto outer = MakeIntrusive<TCacheMetadataRequest>(metadata.Descriptor);
         UNIT_ASSERT(outer->Resolve(ECollectionLoadKind::Outer));
         fixture.Update(outer);
@@ -643,17 +645,17 @@ Y_UNIT_TEST_SUITE(TSharedCacheCollections) {
         fixture.Runtime.WaitFor(
             "raw metadata",
             [&] {
-                return fixture.RawWorkers.size() == 1;
+                return fixture.RawJobs.size() == 1;
             },
             TDuration::Seconds(5));
-        UNIT_ASSERT(fixture.ParseWorkers.empty());
+        UNIT_ASSERT(fixture.ParseJobs.empty());
         UNIT_ASSERT_VALUES_EQUAL(fixture.Results, 0);
         UNIT_ASSERT(request->Resolve(ECollectionLoadKind::Outer));
         fixture.Update(request);
         auto result = fixture.Result();
         UNIT_ASSERT(dynamic_cast<const NPageCollection::TOuterPageCollection*>(
             result->Get()->Collection->PageCollection().Get()));
-        UNIT_ASSERT_VALUES_EQUAL(fixture.ParseWorkers.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(fixture.ParseJobs.size(), 1);
     }
 
     Y_UNIT_TEST(RejectsConflictingSubscriptionsWithoutFailingTheLoad) {
@@ -673,8 +675,8 @@ Y_UNIT_TEST_SUITE(TSharedCacheCollections) {
         fixture.Reply(request, metadata);
         auto result = fixture.Result();
         UNIT_ASSERT(result->Get()->Request == valid);
-        UNIT_ASSERT_VALUES_EQUAL(fixture.ReadWorkers.size(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(fixture.ParseWorkers.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(fixture.ReadJobs.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(fixture.ParseJobs.size(), 1);
     }
 
     Y_UNIT_TEST(FansOutStorageFailureAndAllowsAFreshLoad) {
@@ -689,12 +691,13 @@ Y_UNIT_TEST_SUITE(TSharedCacheCollections) {
         UNIT_ASSERT(a->Get()->Request != b->Get()->Request);
         auto fresh = fixture.Load(metadata, ECollectionLoadKind::Regular, 3);
         auto retry = fixture.Read(metadata);
-        UNIT_ASSERT(retry->Sender != request->Sender);
+        UNIT_ASSERT(retry->Sender == request->Sender);
+        UNIT_ASSERT_VALUES_UNEQUAL(retry->Cookie, request->Cookie);
         fixture.Reply(retry, metadata);
         auto result = fixture.Result();
         UNIT_ASSERT(result->Get()->Request == fresh);
-        UNIT_ASSERT_VALUES_EQUAL(fixture.ReadWorkers.size(), 2);
-        UNIT_ASSERT_VALUES_EQUAL(fixture.ParseWorkers.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(fixture.ReadJobs.size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(fixture.ParseJobs.size(), 1);
     }
 
     Y_UNIT_TEST(CancellingOneSubscriberPreservesSharedWork) {
@@ -710,7 +713,7 @@ Y_UNIT_TEST_SUITE(TSharedCacheCollections) {
         UNIT_ASSERT(result->Get()->Request == live);
         fixture.Drain();
         UNIT_ASSERT_VALUES_EQUAL(fixture.Results, 1);
-        UNIT_ASSERT_VALUES_EQUAL(fixture.ReadWorkers.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(fixture.ReadJobs.size(), 1);
     }
 
     Y_UNIT_TEST(LateStopAcknowledgmentCannotChangeARecreatedLoad) {
@@ -731,12 +734,15 @@ Y_UNIT_TEST_SUITE(TSharedCacheCollections) {
             TDuration::Seconds(5));
         auto fresh = fixture.Load(metadata, ECollectionLoadKind::Regular, 2);
         auto request = fixture.Read(metadata);
-        UNIT_ASSERT(request->Sender != oldRequest->Sender);
+        UNIT_ASSERT(request->Sender == oldRequest->Sender);
+        UNIT_ASSERT_VALUES_UNEQUAL(request->Cookie, oldRequest->Cookie);
+        fixture.Reply(oldRequest, metadata, NKikimrProto::NODATA);
+        fixture.Drain();
+        UNIT_ASSERT_VALUES_EQUAL(fixture.Results, 0);
         fixture.Reply(request, metadata);
         auto result = fixture.Result();
         UNIT_ASSERT(result->Get()->Request == fresh);
         stopped.Unblock();
-        fixture.Reply(oldRequest, metadata);
         fixture.Drain();
         UNIT_ASSERT_VALUES_EQUAL(fixture.Results, 1);
         TCacheCollectionRef found;
@@ -785,8 +791,8 @@ Y_UNIT_TEST_SUITE(TSharedCacheCollections) {
         UNIT_ASSERT_VALUES_EQUAL(TCache::Get().StorageBytes(), canonicalBytes);
         UNIT_ASSERT_VALUES_EQUAL(fixture.Results, 1);
         UNIT_ASSERT(result->Get()->Collection->PageCollection()->SkipBTreeIndexV1Shadow());
-        UNIT_ASSERT_VALUES_EQUAL(fixture.ReadWorkers.size(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(fixture.ParseWorkers.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(fixture.ReadJobs.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(fixture.ParseJobs.size(), 1);
     }
 
     Y_UNIT_TEST(CollectionPublicationWakesMetadataWhenThePageWaitQueueIsEmpty) {
@@ -810,7 +816,7 @@ Y_UNIT_TEST_SUITE(TSharedCacheCollections) {
         auto result = fixture.Result();
         UNIT_ASSERT(result->Get()->Request == request);
         UNIT_ASSERT(result->Get()->Collection.CacheItem() == item);
-        UNIT_ASSERT(fixture.ReadWorkers.empty() && fixture.ParseWorkers.empty());
+        UNIT_ASSERT(fixture.ReadJobs.empty() && fixture.ParseJobs.empty());
         UNIT_ASSERT(!hints.empty());
         hintObserver.Remove();
         for (auto& hint : hints) {
@@ -829,15 +835,17 @@ Y_UNIT_TEST_SUITE(TSharedCacheCollections) {
         auto second = fixture.Load(b, ECollectionLoadKind::Regular, 2);
         auto requestA = fixture.Read(a);
         auto requestB = fixture.Read(b);
+        UNIT_ASSERT(requestA->Sender == requestB->Sender);
+        UNIT_ASSERT_VALUES_UNEQUAL(requestA->Cookie, requestB->Cookie);
         fixture.Reply(requestA, a);
         fixture.Reply(requestB, b);
         fixture.Runtime.WaitFor(
             "both raw collections",
             [&] {
-                return fixture.RawWorkers.size() == 2 && grants.size() == 1;
+                return fixture.RawJobs.size() == 2 && grants.size() == 1;
             },
             TDuration::Seconds(5));
-        UNIT_ASSERT_VALUES_EQUAL(fixture.ParseWorkers.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(fixture.ParseJobs.size(), 1);
         grants.Unblock(1);
         auto resultA = fixture.Result();
         fixture.Runtime.WaitFor(
@@ -849,7 +857,7 @@ Y_UNIT_TEST_SUITE(TSharedCacheCollections) {
         grants.Unblock();
         auto resultB = fixture.Result();
         UNIT_ASSERT(resultA->Get()->Request != resultB->Get()->Request);
-        UNIT_ASSERT_VALUES_EQUAL(fixture.ParseWorkers.size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(fixture.ParseJobs.size(), 2);
     }
 
     Y_UNIT_TEST(ParserFailureReleasesTheNextQueuedGrant) {
@@ -873,10 +881,10 @@ Y_UNIT_TEST_SUITE(TSharedCacheCollections) {
         fixture.Runtime.WaitFor(
             "both raw collections",
             [&] {
-                return fixture.RawWorkers.size() == 2;
+                return fixture.RawJobs.size() == 2;
             },
             TDuration::Seconds(5));
-        UNIT_ASSERT_VALUES_EQUAL(fixture.ParseWorkers.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(fixture.ParseJobs.size(), 1);
         grants.Unblock(1);
         auto error = fixture.Result(NKikimrProto::CORRUPTED);
         UNIT_ASSERT(error->Get()->Request == failed);
@@ -889,7 +897,7 @@ Y_UNIT_TEST_SUITE(TSharedCacheCollections) {
         grants.Unblock();
         auto result = fixture.Result();
         UNIT_ASSERT(result->Get()->Request == live);
-        UNIT_ASSERT_VALUES_EQUAL(fixture.ParseWorkers.size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(fixture.ParseJobs.size(), 2);
     }
 
     Y_UNIT_TEST(UnresolvedJobsLeaveAReadSlotForRootProgress) {
@@ -903,7 +911,7 @@ Y_UNIT_TEST_SUITE(TSharedCacheCollections) {
         fixture.Runtime.WaitFor(
             "unresolved read capacity",
             [&] {
-                return fixture.ReadWorkers.size() == unknownCount;
+                return fixture.ReadJobs.size() == unknownCount;
             },
             TDuration::Seconds(5));
         auto waiting =
@@ -913,13 +921,13 @@ Y_UNIT_TEST_SUITE(TSharedCacheCollections) {
         fixture.Reply(fixture.Read(root), root);
         auto result = fixture.Result();
         UNIT_ASSERT(result->Get()->Request == known);
-        UNIT_ASSERT_VALUES_EQUAL(fixture.ReadWorkers.size(), unknownCount + 1);
+        UNIT_ASSERT_VALUES_EQUAL(fixture.ReadJobs.size(), unknownCount + 1);
         unknown.front()->Cancel();
         fixture.Update(unknown.front());
         fixture.Runtime.WaitFor(
             "next unresolved read",
             [&] {
-                return fixture.ReadWorkers.size() == unknownCount + 2;
+                return fixture.ReadJobs.size() == unknownCount + 2;
             },
             TDuration::Seconds(5));
     }
@@ -948,12 +956,12 @@ Y_UNIT_TEST_SUITE(TSharedCacheCollections) {
         fixture.Reply(fixture.Read(root), root);
         auto result = fixture.Result();
         UNIT_ASSERT(result->Get()->Request == known);
-        UNIT_ASSERT_VALUES_EQUAL(fixture.ReadWorkers.size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(fixture.ReadJobs.size(), 2);
         stopped.Unblock();
         fixture.Runtime.WaitFor(
             "byte credit after acknowledgment",
             [&] {
-                return fixture.ReadWorkers.size() == 3;
+                return fixture.ReadJobs.size() == 3;
             },
             TDuration::Seconds(5));
     }
@@ -984,12 +992,13 @@ Y_UNIT_TEST_SUITE(TSharedCacheCollections) {
         fixture.Drain();
         auto fresh = fixture.Load(a, ECollectionLoadKind::Regular, 3);
         auto read = fixture.Read(a);
-        UNIT_ASSERT(read->Sender != oldRead->Sender);
+        UNIT_ASSERT(read->Sender == oldRead->Sender);
+        UNIT_ASSERT_VALUES_UNEQUAL(read->Cookie, oldRead->Cookie);
         fixture.Reply(read, a);
         auto result = fixture.Result();
         UNIT_ASSERT(result->Get()->Request == fresh);
-        UNIT_ASSERT_VALUES_EQUAL(fixture.ReadWorkers.size(), 3);
-        UNIT_ASSERT_VALUES_EQUAL(fixture.ParseWorkers.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(fixture.ReadJobs.size(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(fixture.ParseJobs.size(), 1);
     }
 
     Y_UNIT_TEST(UnregisterPreservesAnotherOwnersSharedLoad) {
@@ -1006,8 +1015,8 @@ Y_UNIT_TEST_SUITE(TSharedCacheCollections) {
         fixture.Reply(read, metadata);
         auto result = fixture.Result(NKikimrProto::OK, other);
         UNIT_ASSERT(result->Get()->Request == kept);
-        UNIT_ASSERT_VALUES_EQUAL(fixture.ReadWorkers.size(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(fixture.ParseWorkers.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(fixture.ReadJobs.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(fixture.ParseJobs.size(), 1);
     }
 
     Y_UNIT_TEST(DetachCancelsOnlyTheOwnersMatchingCollection) {
@@ -1030,8 +1039,8 @@ Y_UNIT_TEST_SUITE(TSharedCacheCollections) {
         auto resultB = fixture.Result();
         UNIT_ASSERT(resultA->Get()->Request == shared);
         UNIT_ASSERT(resultB->Get()->Request == independent);
-        UNIT_ASSERT_VALUES_EQUAL(fixture.ReadWorkers.size(), 2);
-        UNIT_ASSERT_VALUES_EQUAL(fixture.ParseWorkers.size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(fixture.ReadJobs.size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(fixture.ParseJobs.size(), 2);
     }
 
     Y_UNIT_TEST(UnregisterRetainedOwnerPreservesANewLoadsWait) {
@@ -1069,7 +1078,7 @@ Y_UNIT_TEST_SUITE(TSharedCacheCollections) {
         auto result = fixture.Result(NKikimrProto::OK, other);
         UNIT_ASSERT(result->Get()->Request == fresh);
         UNIT_ASSERT(result->Get()->Collection.CacheItem() == replacement);
-        UNIT_ASSERT_VALUES_EQUAL(fixture.ReadWorkers.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(fixture.ReadJobs.size(), 1);
         UNIT_ASSERT(!hints.empty());
         hintObserver.Remove();
         for (auto& hint : hints) {
@@ -1109,8 +1118,8 @@ Y_UNIT_TEST_SUITE(TSharedCacheCollections) {
         auto request = fixture.Load(metadata);
         auto read = fixture.Read(metadata);
         UNIT_ASSERT_VALUES_EQUAL(read->Get()->Queries[0].Id, metadata.Descriptor.Lead);
-        UNIT_ASSERT_VALUES_EQUAL(fixture.ReadWorkers.size(), 1);
-        UNIT_ASSERT(fixture.ParseWorkers.empty());
+        UNIT_ASSERT_VALUES_EQUAL(fixture.ReadJobs.size(), 1);
+        UNIT_ASSERT(fixture.ParseJobs.empty());
     }
 }
 

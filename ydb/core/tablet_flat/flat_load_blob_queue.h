@@ -26,7 +26,7 @@ namespace NTabletFlatExecutor {
 
         void Enqueue(const TLogoBlobID& id, ui32 group, ILoadBlob* load, uintptr_t cookie = 0);
 
-        bool SendRequests(const TActorId& sender);
+        bool SendRequests(const TActorId& sender, ui64 eventCookie = 0);
 
         bool ProcessResult(TEvBlobStorage::TEvGetResult* msg);
 

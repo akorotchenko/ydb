@@ -328,7 +328,7 @@ namespace {
                         ++Failures;
                         break;
                     case TEvBlobStorage::TEvGet::EventType:
-                        ReadWorkers.insert(event->Sender);
+                        ReadJobs.insert(event->Cookie);
                         break;
                 }
                 return PreviousFilter(runtime, event);
@@ -390,8 +390,9 @@ namespace {
         }
 
         void NoData(const TEvBlobStorage::TEvGet::TPtr& read) {
-            Runtime.Send(new NActors::IEventHandle(read->Sender, Proxy,
-                             new TEvBlobStorage::TEvGetResult(NKikimrProto::NODATA, 0, 0)),
+            Runtime.Send(
+                new NActors::IEventHandle(read->Sender, Proxy,
+                    new TEvBlobStorage::TEvGetResult(NKikimrProto::NODATA, 0, 0), 0, read->Cookie),
                 0, true);
         }
 
@@ -405,7 +406,7 @@ namespace {
         TActorId Proxy;
         TActorId Cache;
         NActors::TTestActorRuntimeBase::TEventFilter PreviousFilter;
-        THashSet<TActorId> ReadWorkers;
+        THashSet<ui64> ReadJobs;
         ui32 Requests = 0;
         ui32 Failures = 0;
     };
@@ -660,7 +661,7 @@ Y_UNIT_TEST_SUITE(TColdPartCollectionMetadata) {
             first->PageCollections.back()->PageCollection().Get()));
         UNIT_ASSERT(first->PageCollections.back().Get() == second->PageCollections.back().Get());
         UNIT_ASSERT_VALUES_EQUAL(fixture.Requests, 4);
-        UNIT_ASSERT(fixture.ReadWorkers.empty());
+        UNIT_ASSERT(fixture.ReadJobs.empty());
     }
 
     Y_UNIT_TEST(MetadataFailureReportsPartFailure) {
@@ -693,7 +694,7 @@ Y_UNIT_TEST_SUITE(TColdPartCollectionMetadata) {
             true);
         fixture.Drain();
         UNIT_ASSERT_VALUES_EQUAL(fixture.Failures, 0);
-        UNIT_ASSERT_VALUES_EQUAL(fixture.ReadWorkers.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(fixture.ReadJobs.size(), 1);
         fixture.NoData(read);
         auto failed = fixture.Runtime.GrabEdgeEvent<TColdAccess::TEvFailed>(
             fixture.Second, TDuration::Seconds(5));

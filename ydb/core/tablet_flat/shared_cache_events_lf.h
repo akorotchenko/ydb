@@ -55,6 +55,8 @@ enum EEv {
     EvCollectionRequest,
     EvCollectionRequestUpdate,
     EvCollectionResult,
+    EvCollectionLoad,
+    EvCollectionCancel,
 
     EvEnd
 
