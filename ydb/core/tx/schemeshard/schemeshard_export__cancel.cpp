@@ -84,9 +84,13 @@ struct TSchemeShard::TExport::TTxCancel: public TSchemeShard::TXxport::TTxBase {
         }
         for (ui32 itemIdx : xrange(exportInfo->Items.size())) {
             auto& item = exportInfo->Items[itemIdx];
-            if (auto uploader = std::exchange(item.SchemeUploader, {})) {
+            const auto* table = FindExportBackupPublication(Self, *exportInfo, itemIdx);
+            auto uploader = std::exchange(item.SchemeUploader, {});
+            if (uploader) {
                 Send(uploader, new TEvents::TEvPoisonPill());
                 Self->RunningExportSchemeUploaders.erase(uploader);
+            }
+            if (uploader || (table && table->BackupHistory.contains(item.WaitTxId))) {
                 // A retained tx id belongs to an already completed backup whose
                 // marker was being published; there is no backup left to cancel.
                 Self->TxIdToExport.erase(item.WaitTxId);

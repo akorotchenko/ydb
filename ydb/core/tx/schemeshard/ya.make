@@ -302,6 +302,7 @@ SRCS(
     schemeshard_impl.cpp
     schemeshard_impl.h
     schemeshard_import.cpp
+    schemeshard_import_checksum.cpp
     schemeshard_import_helpers.cpp
     schemeshard_import__cancel.cpp
     schemeshard_import__create.cpp
@@ -378,6 +379,7 @@ PEERDIR(
     ydb/core/audit
     ydb/core/base
     ydb/core/backup/common
+    ydb/library/table_digest
     ydb/core/backup/regexp
     ydb/core/blob_depot
     ydb/core/blobstorage/base

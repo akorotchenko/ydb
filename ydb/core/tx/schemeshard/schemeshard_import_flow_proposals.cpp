@@ -514,6 +514,12 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> RestoreTableDataPropose(
         task.SetValidateChecksums(!importInfo.GetSkipChecksumValidation());
     }
 
+    if (item.ParentIdx == Max<ui32>()) {
+        if (const auto& checksum = metadata->GetTableChecksum(); checksum && !checksum->Error) {
+            task.SetTableChecksumAlgorithm(checksum->Algorithm);
+        }
+    }
+
     return propose;
 }
 

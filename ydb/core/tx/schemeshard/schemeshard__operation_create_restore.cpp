@@ -109,10 +109,43 @@ struct TRestore {
         restoreInfo.SuccessShardCount = CountIf(txState.ShardStatuses, [](const auto& kv) {
             return kv.second.Success;
         });
-        restoreInfo.ShardStatuses = std::move(txState.ShardStatuses);
         restoreInfo.DataTotalSize = txState.DataTotalSize;
 
         NIceDb::TNiceDb db(context.GetDB());
+        if (const auto route = context.SS->TxIdToImport.find(opId.GetTxId());
+            route != context.SS->TxIdToImport.end()
+            && restoreInfo.SuccessShardCount == restoreInfo.TotalShardCount) {
+            const auto info = context.SS->Imports.Value(route->second.first, nullptr);
+            if (info) {
+                auto& item = info->Items.at(route->second.second);
+                const auto& expected = item.Metadata.GetTableChecksum();
+                if (item.DstPathId == txState.TargetPathId
+                    && item.ParentIdx == Max<ui32>()
+                    && expected
+                    && !expected->Error) {
+                    TString error;
+                    try {
+                        const auto actual = GetMergedTableChecksum(
+                            txState, NYql::NDigest::ParseAlgorithm(expected->Algorithm));
+                        if (actual != *expected) {
+                            error = TStringBuilder()
+                                << "table checksum mismatch (version "
+                                << NBackup::TTableChecksum::Version
+                                << "): expected "
+                                << expected->ToString()
+                                << "; actual "
+                                << actual.ToString();
+                        }
+                    } catch (const std::exception& e) {
+                        error =
+                            TStringBuilder() << "table checksum validation failed: " << e.what();
+                    }
+                    item.ChecksumValidationResult = std::move(error);
+                    context.SS->PersistImportChecksumResult(db, *info, route->second.second);
+                }
+            }
+        }
+        restoreInfo.ShardStatuses = std::move(txState.ShardStatuses);
         context.SS->PersistCompletedRestore(db, opId.GetTxId(), txState, restoreInfo);
 
         table->IsRestore = false;
@@ -138,6 +171,19 @@ struct TRestore {
         table->RestoreSettings = restore;
 
         NIceDb::TNiceDb db(context.GetDB());
+        const auto restoreTxId = context.SS->PathsById.at(pathId)->LastTxId;
+        if (const auto route = context.SS->TxIdToImport.find(restoreTxId);
+            route != context.SS->TxIdToImport.end()) {
+            const auto info = context.SS->Imports.Value(route->second.first, nullptr);
+            if (info) {
+                auto& item = info->Items.at(route->second.second);
+                if (item.DstPathId == pathId && item.Metadata.GetTableChecksum()) {
+                    item.WaitTxId = restoreTxId;
+                    context.SS->PersistImportItemState(db, *info, route->second.second);
+                }
+            }
+        }
+
         db.Table<Schema::RestoreTasks>()
             .Key(pathId.OwnerId, pathId.LocalPathId)
             .Update(NIceDb::TUpdate<Schema::RestoreTasks::Task>(restore.SerializeAsString()));

@@ -922,7 +922,8 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
         return true;
     }
 
-    typedef std::tuple<TPathId, TTxId, ui64, ui32, ui32, ui64, ui64, ui8> TCompletedBackupRestoreRec;
+    typedef std::tuple<TPathId, TTxId, ui64, ui32, ui32, ui64, ui64, ui8, TString>
+        TCompletedBackupRestoreRec;
     typedef TDeque<TCompletedBackupRestoreRec> TCompletedBackupRestoreRows;
 
     template <typename SchemaTable, typename TRowSet>
@@ -934,7 +935,8 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
             rowSet.template GetValue<typename SchemaTable::TotalShardCount>(),
             rowSet.template GetValue<typename SchemaTable::StartTime>(),
             rowSet.template GetValue<typename SchemaTable::DataTotalSize>(),
-            rowSet.template GetValueOrDefault<typename SchemaTable::Kind>(0)
+            rowSet.template GetValueOrDefault<typename SchemaTable::Kind>(0),
+            rowSet.template GetValueOrDefault<typename SchemaTable::TableDigest>()
         );
     }
 
@@ -4785,6 +4787,7 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
                 info.SuccessShardCount = successShardsCount;
                 info.StartDateTime = startTime;
                 info.DataTotalSize = dataSize;
+                info.TableDigest = std::move(std::get<8>(rec));
 
                 if (!Self->Tables.FindPtr(pathId) && !Self->ColumnTables.contains(pathId)) {
                     YDB_LOG_DEBUG_CTX(ctx, "Skip record in CompletedBackups",
@@ -5151,6 +5154,8 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
                         exportInfo->CancelRequestedBy = rowset.GetValue<Schema::Exports::CancelRequestedBy>();
                     }
                     exportInfo->EnableChecksums = rowset.GetValueOrDefault<Schema::Exports::EnableChecksums>(false);
+                    exportInfo->EnableBackupTableChecksum =
+                        rowset.GetValueOrDefault<Schema::Exports::EnableTableChecksum>(false);
                     exportInfo->EnablePermissions = rowset.GetValueOrDefault<Schema::Exports::EnablePermissions>(false);
                     exportInfo->IncludeIndexData = rowset.GetValueOrDefault<Schema::Exports::IncludeIndexData>(false);
 
@@ -5237,6 +5242,8 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
 
                     TString settings = rowset.GetValue<Schema::Imports::Settings>();
                     TImportInfo::TPtr importInfo = new TImportInfo(id, uid, kind, settings, domainPathId, peerName);
+                    importInfo->EnableBackupTableChecksum =
+                        AppData()->FeatureFlags.GetEnableBackupTableChecksum();
 
                     if (rowset.HaveValue<Schema::Imports::UserSID>()) {
                         importInfo->UserSID = rowset.GetValue<Schema::Imports::UserSID>();
@@ -5326,8 +5333,13 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
                         item.Permissions = permissions;
                     }
 
+                    item.State = static_cast<TImportInfo::EState>(
+                        rowset.GetValue<Schema::ImportItems::State>());
+                    item.WaitTxId =
+                        rowset.GetValueOrDefault<Schema::ImportItems::WaitTxId>(InvalidTxId);
                     if (rowset.HaveValue<Schema::ImportItems::Metadata>()) {
-                        item.Metadata = ::NKikimr::NBackup::TMetadata::Deserialize(rowset.GetValue<Schema::ImportItems::Metadata>());
+                        RestoreImportItemMetadata(
+                            *importInfo, itemIdx, rowset.GetValue<Schema::ImportItems::Metadata>());
                     }
 
                     if (rowset.HaveValue<Schema::ImportItems::Changefeeds>()) {
@@ -5346,13 +5358,11 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
                         item.SysView = sysView;
                     }
 
-                    item.State = static_cast<TImportInfo::EState>(rowset.GetValue<Schema::ImportItems::State>());
                     if (rowset.HaveValue<Schema::ImportItems::Kesus>()) {
                         NKikimrSchemeOp::TImportKesus kesus;
                         Y_ABORT_UNLESS(ParseFromStringNoSizeLimit(kesus, rowset.GetValue<Schema::ImportItems::Kesus>()));
                         item.Kesus = std::move(kesus);
                     }
-                    item.WaitTxId = rowset.GetValueOrDefault<Schema::ImportItems::WaitTxId>(InvalidTxId);
                     item.NextIndexIdx = rowset.GetValueOrDefault<Schema::ImportItems::NextIndexIdx>(0);
                     item.NextChangefeedIdx = rowset.GetValueOrDefault<Schema::ImportItems::NextChangefeedIdx>(0);
                     item.Issue = rowset.GetValueOrDefault<Schema::ImportItems::Issue>(TString());

@@ -1865,6 +1865,8 @@ public:
     void Handle(TEvPrivate::TEvImportSchemaMappingReady::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvPrivate::TEvImportSchemeQueryResult::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvPrivate::TEvImportKesusResult::TPtr& ev, const TActorContext& ctx);
+    void PersistImportChecksumResult(NIceDb::TNiceDb& db, const TImportInfo& info, ui32 itemIdx);
+    static void RestoreImportItemMetadata(TImportInfo& info, ui32 itemIdx, const TString& metadata);
 
     void ResumeImports(const TVector<ui64>& ids, const TActorContext& ctx);
     // } // NImport

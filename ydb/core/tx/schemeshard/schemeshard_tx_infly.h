@@ -10,6 +10,7 @@
 #include <ydb/core/protos/replication.pb.h>
 #include <ydb/core/scheme/scheme_pathid.h>
 #include <ydb/core/tx/message_seqno.h>
+#include <ydb/library/table_digest/aggregate.h>
 
 #include "schemeshard_identificators.h"  // for TStepId, TTxId, TShardIdx
 #include "schemeshard_path_db_ref.h"  // for TPathDbRef
@@ -44,6 +45,8 @@ struct TTxState {
 
     struct TShardStatus {
         bool Success = false;
+        // In-memory only, just like the running table digest
+        bool DigestMerged = false;
         TString Error;
         ui64 BytesProcessed = 0;
         ui64 RowsProcessed = 0;
@@ -62,6 +65,12 @@ struct TTxState {
             : TShardStatus(false, error, 0, 0)
         {
         }
+    };
+
+    struct TTableDigestProgress {
+        TMaybe<NYql::NDigest::TState> State;
+        size_t ShardCount = 0;
+        TString Error;
     };
 
     using ETxType = NKikimr::NSchemeShard::ETxType;
@@ -116,6 +125,8 @@ struct TTxState {
     // fields below used for backup/restore
     bool Cancel = false;
     THashMap<TShardIdx, TShardStatus> ShardStatuses;
+    // Rebuilt from unacknowledged shard replies after a SchemeShard restart
+    TMaybe<TTableDigestProgress> TableDigestProgress;
     ui64 DataTotalSize = 0;
 
     TMessageSeqNo SchemeOpSeqNo;       // For SS -> DS propose events

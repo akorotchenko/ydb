@@ -121,6 +121,9 @@ message ImportFromS3Settings {
     // - Patterns are matched against the database object names stored in the backup listing.
     // - Object is excluded from import operation if it matches any of the specified exclude regexps.
     repeated string exclude_regexps = 17;
+
+    // Skip table checksum validation while still validating file checksums.
+    bool skip_table_checksum_validation = 18;
 }
 
 message ImportFromS3Result {
@@ -207,6 +210,9 @@ message ImportFromFsSettings {
     // Index population mode.
     // If not specified, indexes will be built.
     ImportFromS3Settings.IndexPopulationMode index_population_mode = 10;
+
+    // Skip table checksum validation while still validating file checksums.
+    bool skip_table_checksum_validation = 11;
 }
 
 message ImportFromFsResult {

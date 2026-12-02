@@ -175,6 +175,53 @@ TString ExportItemDestinationPrefix(TSchemeShard* ss, const TExportInfo& exportI
     return ComputeIndexItemPath(ss, exportInfo.Items.at(itemIdx), itemIdx, exportInfo, settings);
 }
 
+TTableInfo* FindExportBackupPublication(
+    TSchemeShard* ss,
+    const TExportInfo& exportInfo,
+    ui32 itemIdx)
+{
+    if (!exportInfo.ShouldComputeTableChecksum(itemIdx)
+        || exportInfo.Items.at(itemIdx).WaitTxId == InvalidTxId) {
+        return nullptr;
+    }
+    const auto path = TPath::Resolve(ExportItemPathName(ss, exportInfo, itemIdx), ss);
+    if (!path.IsResolved()) {
+        return nullptr;
+    }
+    return ss->Tables.Value(path.Base()->PathId, nullptr).Get();
+}
+
+template <typename TSettings>
+bool RestoreExportBackupEncoding(const TExportInfo& exportInfo, ui32 itemIdx, NKikimrSchemeOp::TBackupTask& task) {
+    TSettings settings;
+    if (!settings.ParseFromString(exportInfo.Settings)) {
+        return false;
+    }
+    if (const auto& compression = settings.compression(); compression && !FillCompression(*task.MutableCompression(), compression)) {
+        return false;
+    }
+    if (settings.has_encryption_settings()) {
+        if (!settings.encryption_settings().has_symmetric_key() || itemIdx >= ui32(exportInfo.ExportMetadata.SchemaMappingSize())) {
+            return false;
+        }
+        auto& encryption = *task.MutableEncryptionSettings();
+        encryption.SetEncryptionAlgorithm(exportInfo.ExportMetadata.GetEncryptionAlgorithm());
+        encryption.SetIV(exportInfo.ExportMetadata.GetSchemaMapping(itemIdx).GetIV());
+        *encryption.MutableSymmetricKey() = settings.encryption_settings().symmetric_key();
+    }
+    return true;
+}
+
+bool RestoreExportBackupEncoding(
+    const TExportInfo& exportInfo,
+    ui32 itemIdx,
+    NKikimrSchemeOp::TBackupTask& task)
+{
+    return task.HasS3Settings()
+        ? RestoreExportBackupEncoding<Ydb::Export::ExportToS3Settings>(exportInfo, itemIdx, task)
+        : RestoreExportBackupEncoding<Ydb::Export::ExportToFsSettings>(exportInfo, itemIdx, task);
+}
+
 void FillSetValForSequences(TSchemeShard* ss, NKikimrSchemeOp::TTableDescription& description,
         const TPathId& exportItemPathId) {
     NKikimrSchemeOp::TDescribeOptions opts;
@@ -199,15 +246,29 @@ void FillSetValForSequences(TSchemeShard* ss, NKikimrSchemeOp::TTableDescription
     }
 }
 
-void FillPartitioning(TSchemeShard* ss, NKikimrSchemeOp::TTableDescription& desc, const TPathId& exportItemPathId) {
+void FillPartitioning(
+    TSchemeShard* ss,
+    NKikimrSchemeOp::TTableDescription& desc,
+    const TPathId& exportItemPathId,
+    bool useCopyColumns)
+{
     auto copiedPath = GetDescription(ss, exportItemPathId);
     const auto& copiedTable = copiedPath.GetTable();
 
     *desc.MutableSplitBoundary() = copiedTable.GetSplitBoundary();
     *desc.MutablePartitionConfig()->MutablePartitioningPolicy() = copiedTable.GetPartitionConfig().GetPartitioningPolicy();
+    if (useCopyColumns) {
+        *desc.MutableColumns() = copiedTable.GetColumns();
+    }
 }
 
-void FillTableDescription(TSchemeShard* ss, NKikimrSchemeOp::TBackupTask& task, const TPath& sourcePath, const TPath& exportItemPath) {
+void FillTableDescription(
+    TSchemeShard* ss,
+    NKikimrSchemeOp::TBackupTask& task,
+    const TPath& sourcePath,
+    const TPath& exportItemPath,
+    bool useCopyColumns = false)
+{
     if (!sourcePath.IsResolved() || (!sourcePath->IsColumnTable() && !exportItemPath.IsResolved())) {
         return;
     }
@@ -216,7 +277,7 @@ void FillTableDescription(TSchemeShard* ss, NKikimrSchemeOp::TBackupTask& task, 
     if (sourceDescription.HasTable()) {
         FillSetValForSequences(
             ss, *sourceDescription.MutableTable(), exportItemPath.Base()->PathId);
-        FillPartitioning(ss, *sourceDescription.MutableTable(), exportItemPath.Base()->PathId);
+        FillPartitioning(ss, *sourceDescription.MutableTable(), exportItemPath.Base()->PathId, useCopyColumns);
         for (const auto& cdcStream : sourceDescription.GetTable().GetCdcStreams()) {
             auto cdcPathDesc =  GetDescription(ss, TPathId::FromProto(cdcStream.GetPathId()));
             for (const auto& child : cdcPathDesc.GetChildren()) {
@@ -265,12 +326,21 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> BackupPropose(
 
     const TPath exportPath = TPath::Init(exportInfo.ExportPathId, ss);
     auto& task = *modifyScheme.MutableBackup();
+    const bool computeChecksum = exportInfo.ShouldComputeTableChecksum(itemIdx);
 
     if (item.ParentIdx == Max<ui32>()) {
         modifyScheme.SetWorkingDir(exportPath.PathString());
         task.SetTableName(ToString(itemIdx));
 
-        FillTableDescription(ss, task, TPath::Init(item.SourcePathId, ss), exportPath.Child(ToString(itemIdx)));
+        const auto copy = exportPath.Child(ToString(itemIdx));
+        FillTableDescription(ss, task, TPath::Init(item.SourcePathId, ss), copy, computeChecksum);
+        if (computeChecksum && !task.GetTable().HasTable()) {
+            task.MutableTable()->CopyFrom(GetDescription(ss, copy.Base()->PathId));
+            auto& self = *task.MutableTable()->MutableSelf();
+            self.SetSchemeshardId(item.SourcePathId.OwnerId);
+            self.SetPathId(item.SourcePathId.LocalPathId);
+            self.SetName(SplitPath(item.SourcePathName).back());
+        }
     } else {
         auto parentPath = exportPath.Child(ToString(item.ParentIdx));
 
@@ -293,6 +363,9 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> BackupPropose(
     task.SetNeedToBill(!exportInfo.UserSID || !ss->SystemBackupSIDs.contains(*exportInfo.UserSID));
     task.SetSnapshotStep(exportInfo.SnapshotStep);
     task.SetSnapshotTxId(exportInfo.SnapshotTxId);
+    if (computeChecksum) {
+        task.SetComputeTableChecksum(true);
+    }
 
     switch (exportInfo.Kind) {
     case TExportInfo::EKind::YT:

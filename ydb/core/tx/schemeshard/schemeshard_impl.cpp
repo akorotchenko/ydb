@@ -4618,22 +4618,30 @@ void TSchemeShard::PersistCompletedBackupRestore(NIceDb::TNiceDb& db, TTxId txId
     TPathId pathId = txState.TargetPathId;
 
     if (IsLocalId(pathId)) {
-        db.Table<Schema::CompletedBackups>().Key(pathId.LocalPathId, txId, info.CompletionDateTime).Update(
+        auto row = db.Table<Schema::CompletedBackups>().Key(
+            pathId.LocalPathId, txId, info.CompletionDateTime);
+        row.Update(
             NIceDb::TUpdate<Schema::CompletedBackups::TotalShardCount>(info.TotalShardCount),
             NIceDb::TUpdate<Schema::CompletedBackups::SuccessShardCount>(info.SuccessShardCount),
             NIceDb::TUpdate<Schema::CompletedBackups::StartTime>(info.StartDateTime),
             NIceDb::TUpdate<Schema::CompletedBackups::DataTotalSize>(txState.DataTotalSize),
             NIceDb::TUpdate<Schema::CompletedBackups::Kind>(static_cast<ui8>(kind)));
+        if (info.TableDigest) {
+            row.Update<Schema::CompletedBackups::TableDigest>(info.TableDigest);
+        }
     } else {
-        db.Table<Schema::MigratedCompletedBackups>()
-            .Key(pathId.OwnerId, pathId.LocalPathId,
-                 txId,
-                 info.CompletionDateTime)
-            .Update(NIceDb::TUpdate<Schema::MigratedCompletedBackups::TotalShardCount>(info.TotalShardCount),
+        auto row = db.Table<Schema::MigratedCompletedBackups>().Key(
+            pathId.OwnerId, pathId.LocalPathId, txId, info.CompletionDateTime);
+        row.Update(
+            NIceDb::TUpdate<Schema::MigratedCompletedBackups::TotalShardCount>(
+                info.TotalShardCount),
                     NIceDb::TUpdate<Schema::MigratedCompletedBackups::SuccessShardCount>(info.SuccessShardCount),
                     NIceDb::TUpdate<Schema::MigratedCompletedBackups::StartTime>(info.StartDateTime),
                     NIceDb::TUpdate<Schema::MigratedCompletedBackups::DataTotalSize>(txState.DataTotalSize),
                     NIceDb::TUpdate<Schema::MigratedCompletedBackups::Kind>(static_cast<ui8>(kind)));
+        if (info.TableDigest) {
+            row.Update<Schema::MigratedCompletedBackups::TableDigest>(info.TableDigest);
+        }
     }
 }
 

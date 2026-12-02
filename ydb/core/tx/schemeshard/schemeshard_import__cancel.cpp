@@ -7,6 +7,7 @@
 #include <ydb/public/api/protos/ydb_issue_message.pb.h>
 #include <ydb/public/api/protos/ydb_status_codes.pb.h>
 
+#include <util/generic/algorithm.h>
 #include <util/generic/ptr.h>
 #include <util/generic/xrange.h>
 
@@ -14,6 +15,27 @@ namespace NKikimr {
 namespace NSchemeShard {
 
 using namespace NTabletFlatExecutor;
+
+void TSchemeShard::TXxport::TTxBase::TryFinishImportCancellation(
+    NIceDb::TNiceDb& db,
+    const TImportInfo::TPtr& info)
+{
+    using EState = TImportInfo::EState;
+    using ESubState = TImportInfo::TItem::ESubState;
+    if (info->State != EState::Cancellation || AnyOf(info->Items, [](const auto& item) {
+            return (item.State == EState::Transferring || item.State == EState::BuildIndexes)
+                && (item.WaitTxId != InvalidTxId || item.SubState == ESubState::Proposed);
+        })) {
+        return;
+    }
+
+    info->State = EState::Cancelled;
+    info->EndTime = TAppData::TimeProvider->Now();
+    Self->PersistImportState(db, *info);
+    Self->EraseEncryptionKey(db, *info);
+    SendNotificationsIfFinished(info);
+    AuditLogImportEnd(*info.Get(), Self);
+}
 
 struct TSchemeShard::TImport::TTxCancel: public TSchemeShard::TXxport::TTxBase {
     TEvImport::TEvCancelImportRequest::TPtr Request;
@@ -174,54 +196,18 @@ struct TSchemeShard::TImport::TTxCancelAck: public TSchemeShard::TXxport::TTxBas
             return true;
         }
 
-        bool found = false;
-        ui32 itemIdx;
-        ui32 cancelledItems = 0;
-        ui32 cancellableItems = 0;
-
         for (ui32 i : xrange(importInfo->Items.size())) {
             auto& item = importInfo->Items.at(i);
 
-            if (item.State != TImportInfo::EState::Transferring && item.State != TImportInfo::EState::BuildIndexes) {
-                continue;
-            }
-
-            if (item.WaitTxId != InvalidTxId) {
-                ++cancellableItems;
-            }
-
-            if (item.WaitTxId == TxId) {
-                found = true;
-
+            if ((item.State == TImportInfo::EState::Transferring
+                 || item.State == TImportInfo::EState::BuildIndexes)
+                && item.WaitTxId == TxId) {
                 item.State = TImportInfo::EState::Cancelled;
-                itemIdx = i;
+                Self->TxIdToImport.erase(TxId);
+                Self->PersistImportItemState(db, *importInfo, i);
+                TryFinishImportCancellation(db, importInfo);
+                break;
             }
-
-            if (item.State == TImportInfo::EState::Cancelled) {
-                ++cancelledItems;
-            }
-        }
-
-        if (!found) {
-            return true;
-        }
-
-        Self->TxIdToImport.erase(TxId);
-        Self->PersistImportItemState(db, *importInfo, itemIdx);
-
-        if (cancelledItems != cancellableItems) {
-            return true;
-        }
-
-        importInfo->State = TImportInfo::EState::Cancelled;
-        importInfo->EndTime = TAppData::TimeProvider->Now();
-        Self->PersistImportState(db, *importInfo);
-        Self->EraseEncryptionKey(db, *importInfo);
-
-        SendNotificationsIfFinished(importInfo);
-
-        if (importInfo->IsFinished()) {
-            AuditLogImportEnd(*importInfo.Get(), Self);
         }
 
         return true;

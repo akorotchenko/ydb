@@ -6,14 +6,54 @@
 #include "schemeshard_types.h"
 
 #include <ydb/core/base/subdomain.h>
+#include <ydb/core/backup/common/table_checksum.h>
 #include <ydb/core/metering/metering.h>
 #include <ydb/core/mind/hive/hive.h>
+#include <ydb/library/table_digest/aggregate.h>
 
 #include <util/generic/utility.h>
+#include <util/string/hex.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::FLAT_TX_SCHEMESHARD
 
 namespace NKikimr::NSchemeShard {
+
+inline const NYql::NDigest::TState& GetMergedTableDigest(
+    const TTxState& txState,
+    NYql::NDigest::EAlgorithm algorithm)
+{
+    const auto& digest = txState.TableDigestProgress;
+    TString error;
+    if (!digest) {
+        error = "shards did not provide a table digest";
+    } else if (digest->Error) {
+        error = digest->Error;
+    } else if (!digest->State || digest->ShardCount != txState.Shards.size()) {
+        error = TStringBuilder()
+            << "some shards did not provide a table digest (expected "
+            << txState.Shards.size()
+            << ", received "
+            << digest->ShardCount
+            << ")";
+    } else if (digest->State->GetAlgorithm() != algorithm) {
+        error = "table digest algorithm mismatch";
+    }
+    Y_ENSURE(error.empty(), error);
+
+    return *digest->State;
+}
+
+inline NBackup::TTableChecksum GetMergedTableChecksum(
+    const TTxState& txState,
+    NYql::NDigest::EAlgorithm algorithm)
+{
+    const auto& state = GetMergedTableDigest(txState, algorithm);
+    return {
+        .Count = state.GetCount(),
+        .Hash = HexEncode(state.GetHashBytes()),
+        .Algorithm = TString(NYql::NDigest::GetAlgorithmName(state.GetAlgorithm()))
+    };
+}
 
 template <typename TKind>
 class TConfigurePart: public TSubOperationState {
@@ -167,6 +207,41 @@ public:
             new NMetering::TEvMetering::TEvWriteMeteringJson(std::move(billRecord)));
     }
 
+    static void AccumulateTableShardDigest(
+        TTxState& txState,
+        TShardIdx shardIdx,
+        TTxState::TShardStatus& shardStatus,
+        TStringBuf shardDigest)
+    {
+        if (shardStatus.DigestMerged || shardDigest.empty()) {
+            return;
+        }
+        if (!txState.TableDigestProgress) {
+            txState.TableDigestProgress.ConstructInPlace();
+        }
+        auto& digest = *txState.TableDigestProgress;
+        if (digest.Error) {
+            return;
+        }
+
+        try {
+            const auto state = NYql::NDigest::TState::Deserialize(shardDigest);
+            Y_ENSURE(
+                txState.TxType != TTxState::TxRestore
+                    || state.GetCount() == shardStatus.RowsProcessed,
+                "shard " << shardIdx << " table digest does not match its restore progress");
+            if (digest.State) {
+                digest.State->Merge(state);
+            } else {
+                digest.State = state;
+            }
+            ++digest.ShardCount;
+            shardStatus.DigestMerged = true;
+        } catch (const std::exception& e) {
+            digest.Error = e.what();
+        }
+    }
+
     static void CollectStats(TOperationId operationId, const TEvDataShard::TEvSchemaChanged::TPtr& ev, TOperationContext& context) {
         const auto& evRecord = ev->Get()->Record;
 
@@ -181,20 +256,17 @@ public:
         auto shardIdx = context.SS->MustGetShardIdx(tabletId);
         Y_ABORT_UNLESS(context.SS->ShardInfos.contains(shardIdx));
 
-        if (!txState.SchemeChangeNotificationReceived.contains(shardIdx)) {
-            return;
-        }
-
-        ui32 generation = evRecord.GetGeneration();
-        if (txState.SchemeChangeNotificationReceived[shardIdx].second != generation) {
+        const auto* notification = txState.SchemeChangeNotificationReceived.FindPtr(shardIdx);
+        if (!notification || notification->second != evRecord.GetGeneration()) {
             return;
         }
 
         NIceDb::TNiceDb db(context.GetDB());
         const auto& result = evRecord.GetOpResult();
 
-        if (!txState.ShardStatuses.contains(shardIdx)) {
-            auto& shardStatus = txState.ShardStatuses[shardIdx];
+        auto [status, inserted] = txState.ShardStatuses.try_emplace(shardIdx);
+        auto& shardStatus = status->second;
+        if (inserted) {
             shardStatus.Success = result.GetSuccess();
             shardStatus.Error = result.GetExplain();
             shardStatus.BytesProcessed = result.GetBytesProcessed();
@@ -203,6 +275,11 @@ public:
 
             const ui64 ru = TKind::RequestUnits(shardStatus.BytesProcessed, shardStatus.RowsProcessed);
             Bill(operationId, txState.TargetPathId, shardIdx, ru, context);
+        }
+
+        if (result.GetSuccess()) {
+            AccumulateTableShardDigest(
+                txState, shardIdx, shardStatus, result.GetTableShardDigest());
         }
 
         // TODO(ilnaz): backward compatibility, remove it
@@ -669,6 +746,37 @@ public:
         context.OnComplete.ActivateTx(OperationId);
     }
 
+    bool CheckChecksumBackupProposal(
+        const TPath& path,
+        bool internal,
+        TProposeResponse& result,
+        TProposeContext& context)
+    {
+        const auto& backup = Transaction.GetBackup();
+        if (!backup.GetComputeTableChecksum()) {
+            return true;
+        }
+        if (!internal || !path->IsTable() || (!backup.HasS3Settings() && !backup.HasFSSettings())) {
+            result.SetError(
+                NKikimrScheme::StatusInvalidParameter,
+                "Table checksum requires an internal row-table export to S3 or filesystem");
+            return false;
+        }
+        const auto route = context.SS->TxIdToExport.find(OperationId.GetTxId());
+        const auto exportInfo = route != context.SS->TxIdToExport.end()
+            ? context.SS->Exports.Value(route->second.first, nullptr)
+            : nullptr;
+        if (exportInfo && exportInfo->IsWorking() && exportInfo->ShouldComputeTableChecksum(route->second.second)) {
+            return true;
+        }
+        if (route != context.SS->TxIdToExport.end() && (!exportInfo || !exportInfo->IsCancelling())) {
+            // Forget can start before the rejected proposal's reply arrives
+            context.SS->TxIdToExport.erase(route);
+        }
+        result.SetError(NKikimrScheme::StatusPreconditionFailed, "Export is no longer transferring");
+        return false;
+    }
+
     THolder<TProposeResponse> Propose(const TString&, TProposeContext& context) override {
         const TTabletId ssId = context.SS->SelfTabletId();
 
@@ -728,6 +836,10 @@ public:
                 result->SetError(checks.GetStatus(), checks.GetError());
                 return result;
             }
+        }
+
+        if (TxType == TTxState::TxBackup && !CheckChecksumBackupProposal(path, internal, *result, context)) {
+            return result;
         }
 
         if (TxType == TTxState::TxBackup && context.SS->Tables.contains(path.Base()->PathId)) {
