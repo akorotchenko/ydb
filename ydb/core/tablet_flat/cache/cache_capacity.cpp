@@ -91,30 +91,32 @@ bool TCacheCapacity<TTraits>::StartTransition() noexcept {
         return false;
     }
     TierRebalanceRequested_.exchange(false, std::memory_order_acq_rel);
-    const bool keepActive = Cache_.Eviction_.HasKeepWork();
-    TargetKeepActive_.store(keepActive, std::memory_order_relaxed);
-    const auto minimums = Cache_.Policy_.HotMinimums(keepActive);
+    const bool inMemoryActive = Cache_.Eviction_.HasInMemoryWork();
+    TargetInMemoryActive_.store(inMemoryActive, std::memory_order_relaxed);
+    const auto minimums = Cache_.Policy_.HotMinimums(inMemoryActive);
     const auto& current = Cache_.Space_->CurrentConfiguration();
     const ui64 budget = Cache_.Eviction_.EvictableByteBudget();
     const double share = budget
-        ? static_cast<double>(Min(budget, Cache_.Eviction_.KeepAllocation()))
+        ? static_cast<double>(Min(budget, Cache_.Eviction_.InMemoryAllocation()))
             / static_cast<double>(budget)
         : 0.0;
     const ui64 hot = Target_.HotSlotCount();
     const ui64 cold = Target_.HandleCount();
-    const ui64 keepHot = std::clamp<ui64>(
+    const ui64 inMemoryHot = std::clamp<ui64>(
         static_cast<ui64>(hot * share), minimums[ECacheTier::InMemory],
         hot - minimums[ECacheTier::Regular]);
     // Cold must also accommodate Hot demotion from the admitted Keep working set
-    const ui64 keepPages =
+    const ui64 inMemoryPages =
         Min(Cache_.Memory_.InMemoryOwnedPages(),
             Cache_.Memory_.Residency.Hot(ECacheTier::InMemory).Pages()
                 + Cache_.Memory_.Residency.Cold(ECacheTier::InMemory).Pages()
                 + Cache_.Memory_.Residency.Tier(ECacheTier::InMemory).Pending.Pages());
-    const ui64 keepCold =
-        std::clamp<ui64>(Max(static_cast<ui64>(cold * share), keepPages), 1, cold - 1);
-    Target_.Tiers = { TCacheTierCapacity{ hot - keepHot, cold - keepCold },
-                      TCacheTierCapacity{ keepHot, keepCold } };
+    const ui64 inMemoryCold =
+        std::clamp<ui64>(Max(static_cast<ui64>(cold * share), inMemoryPages), 1, cold - 1);
+    Target_.Tiers = {
+        TCacheTierCapacity{ hot - inMemoryHot, cold - inMemoryCold },
+        TCacheTierCapacity{ inMemoryHot, inMemoryCold },
+    };
     if (current.AddressBits == Target_.AddressBits) {
         return current.Tiers != Target_.Tiers
             && PrepareTransition(Target_, Transition_) == EPrepareResult::Prepared;
@@ -132,12 +134,16 @@ bool TCacheCapacity<TTraits>::StartTransition() noexcept {
                                    : current.Tiers[ECacheTier::InMemory].HotSlots / 2;
     const ui64 scaledCold = growing ? current.Tiers[ECacheTier::InMemory].ColdSlots * 2
                                     : current.Tiers[ECacheTier::InMemory].ColdSlots / 2;
-    const ui64 nextKeepHot =
+    const ui64 nextInMemoryHot =
         std::clamp<ui64>(scaledHot, HotLevelCount, next.HotSlotCount() - HotLevelCount);
-    const ui64 nextKeepCold = std::clamp<ui64>(scaledCold, 1, next.HandleCount() - 1);
-    next.Tiers = { TCacheTierCapacity{ next.HotSlotCount() - nextKeepHot,
-                                       next.HandleCount() - nextKeepCold },
-                   TCacheTierCapacity{ nextKeepHot, nextKeepCold } };
+    const ui64 nextInMemoryCold = std::clamp<ui64>(scaledCold, 1, next.HandleCount() - 1);
+    next.Tiers = {
+        TCacheTierCapacity{
+            next.HotSlotCount() - nextInMemoryHot,
+            next.HandleCount() - nextInMemoryCold,
+        },
+        TCacheTierCapacity{ nextInMemoryHot, nextInMemoryCold },
+    };
     next.Limit = Cache_.Memory_.HardLimit();
     return PrepareTransition(next, Transition_) == EPrepareResult::Prepared;
 }

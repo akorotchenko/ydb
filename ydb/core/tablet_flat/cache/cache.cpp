@@ -68,16 +68,17 @@ TCacheAccounting GetCacheAccounting() noexcept {
     return cache->Accounting();
 }
 
-void TProdTraits::NotifyKeepPageEviction(
+void TProdTraits::NotifyInMemoryPageEviction(
     const TLogoBlobID& collectionId,
     TCollectionCacheItem cacheItem,
     ui64 generation,
     NTable::NPage::TPageLocation location) const noexcept
 {
-    if (KeepEvictionActorSystem && KeepEvictionActor) {
-        KeepEvictionActorSystem->Send(
-            KeepEvictionActor,
-            new TEvKeepPageEvicted(collectionId, cacheItem, generation, std::move(location)), 0, 0);
+    if (NotificationActorSystem && NotificationActor) {
+        NotificationActorSystem->Send(
+            NotificationActor,
+            new TEvInMemoryPageEvicted(collectionId, cacheItem, generation, std::move(location)), 0,
+            0);
     }
 }
 
@@ -85,9 +86,9 @@ void TProdTraits::NotifyCollectionReleased(
     const TLogoBlobID& collectionId,
     TCollectionCacheItem cacheItem) const noexcept
 {
-    if (KeepEvictionActorSystem && KeepEvictionActor) {
-        KeepEvictionActorSystem->Send(
-            KeepEvictionActor, new TEvCollectionReleased(collectionId, cacheItem), 0, 0);
+    if (NotificationActorSystem && NotificationActor) {
+        NotificationActorSystem->Send(
+            NotificationActor, new TEvCollectionReleased(collectionId, cacheItem), 0, 0);
     }
 }
 
@@ -95,9 +96,9 @@ void TProdTraits::NotifyCollectionReady(
     const TLogoBlobID& collectionId,
     TCollectionCacheItem cacheItem) const noexcept
 {
-    if (KeepEvictionActorSystem && KeepEvictionActor) {
-        KeepEvictionActorSystem->Send(
-            KeepEvictionActor, new TEvCollectionReady(collectionId, cacheItem), 0, 0);
+    if (NotificationActorSystem && NotificationActor) {
+        NotificationActorSystem->Send(
+            NotificationActor, new TEvCollectionReady(collectionId, cacheItem), 0, 0);
     }
 }
 
@@ -105,15 +106,15 @@ void TProdTraits::NotifyCollectionBytesChanged(
     const TLogoBlobID& collectionId,
     TCollectionCacheItem cacheItem) const noexcept
 {
-    if (KeepEvictionActorSystem && KeepEvictionActor) {
-        KeepEvictionActorSystem->Send(
-            KeepEvictionActor, new TEvCollectionBytesChanged(collectionId, cacheItem), 0, 0);
+    if (NotificationActorSystem && NotificationActor) {
+        NotificationActorSystem->Send(
+            NotificationActor, new TEvCollectionBytesChanged(collectionId, cacheItem), 0, 0);
     }
 }
 
 void TProdTraits::NotifyResourcesAvailable() const noexcept {
-    if (KeepEvictionActorSystem && KeepEvictionActor) {
-        KeepEvictionActorSystem->Send(KeepEvictionActor, new TEvResourcesAvailable, 0, 0);
+    if (NotificationActorSystem && NotificationActor) {
+        NotificationActorSystem->Send(NotificationActor, new TEvResourcesAvailable, 0, 0);
     }
 }
 
@@ -490,7 +491,7 @@ void TCache::MakeReadyState(
     TCacheItem item,
     EHandleState readyState,
     TCollection* pageOwner,
-    TInMemoryReservation* keepReservation,
+    TInMemoryReservation* inMemoryReservation,
     TCachePendingBuffers* pendingBuffers) noexcept
 {
     auto cacheOp = BindOperation(spaceOp);
@@ -500,8 +501,8 @@ void TCache::MakeReadyState(
     Y_DEBUG_ABORT_UNLESS(item.Matches(initial) && (initial.IsPending() || initial.IsCompleting()));
     const ui64 bytes = TCacheItems<TTraits>::PayloadBytes(handle, initial.Kind());
     const bool page = initial.IsPageKind();
-    TInMemoryReservation localKeep;
-    TInMemoryReservation& keep = keepReservation ? *keepReservation : localKeep;
+    TInMemoryReservation localInMemory;
+    TInMemoryReservation& inMemory = inMemoryReservation ? *inMemoryReservation : localInMemory;
     bool resident = false;
     bool retained = false;
     bool retentionGuaranteed = false;
@@ -515,18 +516,20 @@ void TCache::MakeReadyState(
         const auto before = THandleState::FromRaw(raw);
         Y_DEBUG_ABORT_UNLESS(item.Matches(before) && (before.IsPending() || before.IsCompleting()));
         const bool sticky = before.IsStickyField();
-        const bool wantsKeep = page
+        const bool wantsInMemory = page
             && pageOwner
             && pageOwner->GetCacheMode() == ECacheMode::TryKeepInMemory
-            && pageOwner->IsKeepAllowedPage(handle.Metadata.Page.Type);
-        if (!sticky && wantsKeep && !keep) {
-            keep = Memory_.TryReserveInMemory(bytes, Eviction_.KeepLimit());
+            && pageOwner->IsInMemoryEligiblePage(handle.Metadata.Page.Type);
+        if (!sticky && wantsInMemory && !inMemory) {
+            inMemory = Memory_.TryReserveInMemory(bytes, Eviction_.InMemoryLimit());
         }
-        const bool useKeep =
-            !sticky && wantsKeep && keep && !Memory_.InMemoryOverLimit(Eviction_.KeepLimit());
-        const ECacheTier tier = useKeep ? ECacheTier::InMemory : ECacheTier::Regular;
+        const bool useInMemory = !sticky
+            && wantsInMemory
+            && inMemory
+            && !Memory_.InMemoryOverLimit(Eviction_.InMemoryLimit());
+        const ECacheTier tier = useInMemory ? ECacheTier::InMemory : ECacheTier::Regular;
         bool hot = readyState != EHandleState::Cold && readyState != EHandleState::InMemoryCold;
-        if (wantsKeep && !useKeep && !sticky) {
+        if (wantsInMemory && !useInMemory && !sticky) {
             hot = false;
         }
         const bool guaranteed =
@@ -581,11 +584,11 @@ void TCache::MakeReadyState(
                 raw, after.Raw(), std::memory_order_release, std::memory_order_relaxed)) {
             continue;
         }
-        if (useKeep) {
-            keep.Commit();
+        if (useInMemory) {
+            inMemory.Commit();
             Capacity_.RequestTierRebalance();
         } else {
-            keep.Reset();
+            inMemory.Reset();
         }
         if (after.IsHot()) {
             cacheOp.Eviction().RouteHot(after.Tier(), EHotLevel::L1, item);
@@ -791,22 +794,23 @@ bool TCache::PrepareCandidate(TSpaceOperation& spaceOp, TPageInsertCandidate& ca
         cacheItem, collection, candidate.Key.Word(1), candidate.Size, candidate.Type,
         candidate.Crc32, sticky, reserved, candidate.CollectionOwnerHeld);
     THandle& initialized = spaceOp.Handles()[cacheItem.Index()];
-    const bool wantsKeep =
+    const bool wantsInMemory =
         !THandleState::FromRaw(initialized.State.load(std::memory_order_relaxed)).IsStickyField()
         && owner
         && owner->GetCacheMode() == ECacheMode::TryKeepInMemory
-        && owner->IsKeepAllowedPage(candidate.Type);
-    if (wantsKeep && !candidate.KeepReservation) {
-        candidate.KeepReservation = candidate.Admission == EPageAdmission::Preload
-            ? Memory_.TryReserveInMemory(reservedBytes, Eviction_.KeepLimit())
-            : cacheOp.Eviction().ReserveKeepForDemand(reservedBytes);
-        if (!candidate.KeepReservation && candidate.Admission == EPageAdmission::Preload) {
+        && owner->IsInMemoryEligiblePage(candidate.Type);
+    if (wantsInMemory && !candidate.InMemoryReservation) {
+        candidate.InMemoryReservation = candidate.Admission == EPageAdmission::Preload
+            ? Memory_.TryReserveInMemory(reservedBytes, Eviction_.InMemoryLimit())
+            : cacheOp.Eviction().ReserveInMemoryForDemand(reservedBytes);
+        if (!candidate.InMemoryReservation && candidate.Admission == EPageAdmission::Preload) {
             cacheOp.Items().DiscardCandidate(
                 cacheItem, EItemKind::Page, reserved ? reservedBytes : 0);
             return false;
         }
     }
-    initialized.Payload.PendingPage.Fetch->InMemoryReservation_ = std::move(candidate.KeepReservation);
+    initialized.Payload.PendingPage.Fetch->InMemoryReservation_ =
+        std::move(candidate.InMemoryReservation);
     candidate.CacheItem = cacheItem;
     return true;
 }
@@ -999,15 +1003,15 @@ bool TCache::AllocatePageBatch(
     for (const TPageInsertCandidate& candidate : candidates) {
         preparedPages += candidate.Prepare ? 1 : 0;
     }
-    const bool wantsKeep = collection.GetCacheMode() == ECacheMode::TryKeepInMemory;
-    if (wantsKeep) {
+    const bool wantsInMemory = collection.GetCacheMode() == ECacheMode::TryKeepInMemory;
+    if (wantsInMemory) {
         for (auto& candidate : candidates) {
-            if (candidate.Prepare && collection.IsKeepAllowedPage(candidate.Type)) {
+            if (candidate.Prepare && collection.IsInMemoryEligiblePage(candidate.Type)) {
                 const ui64 bytes = TCacheItems<TTraits>::AccountedPageBytes(candidate.Size);
-                candidate.KeepReservation = admission == EPageAdmission::Preload
-                    ? Memory_.TryReserveInMemory(bytes, Eviction_.KeepLimit())
-                    : cacheOp.Eviction().ReserveKeepForDemand(bytes);
-                if (!candidate.KeepReservation && admission == EPageAdmission::Preload) {
+                candidate.InMemoryReservation = admission == EPageAdmission::Preload
+                    ? Memory_.TryReserveInMemory(bytes, Eviction_.InMemoryLimit())
+                    : cacheOp.Eviction().ReserveInMemoryForDemand(bytes);
+                if (!candidate.InMemoryReservation && admission == EPageAdmission::Preload) {
                     return false;
                 }
             }
@@ -1058,7 +1062,7 @@ bool TCache::AllocatePageBatch(
             cacheItem, collection.CacheItem, candidate.Key.Word(1), candidate.Size, candidate.Type,
             candidate.Crc32, sticky, reserved, true);
         spaceOp.Handles()[cacheItem.Index()].Payload.PendingPage.Fetch->InMemoryReservation_ =
-            std::move(candidate.KeepReservation);
+            std::move(candidate.InMemoryReservation);
         candidate.CacheItem = cacheItem;
         initializedBytes += TCacheItems<TTraits>::AccountedPageBytes(candidate.Size);
         ++initializedPages;
@@ -1452,15 +1456,15 @@ bool TCache::ReclaimSpareHandle(TSpaceOperation& spaceOp) noexcept {
 }
 
 CACHE_TEMPLATE
-typename TCache::TKeepLoadRoom TCache::KeepLoadRoom(TSpaceOperation& spaceOp) noexcept {
-    const auto& keep = spaceOp.View().Tiers[ECacheTier::InMemory];
-    const THotRingLayout layout{ keep.EffectiveHotSlotCount() };
+typename TCache::TInMemoryTierRoom TCache::InMemoryTierRoom(TSpaceOperation& spaceOp) noexcept {
+    const auto& inMemory = spaceOp.View().Tiers[ECacheTier::InMemory];
+    const THotRingLayout layout{ inMemory.EffectiveHotSlotCount() };
     // Fresh preload pages initially use L1/L0; empty upper levels are not admission room
-    const ui64 slots = keep.ColdStorage.SlotCount
+    const ui64 slots = inMemory.ColdStorage.SlotCount
         + layout.Ring(EHotLevel::L0).Size
         + layout.Ring(EHotLevel::L1).Size;
     const ui64 pageLimit = Min(slots, Memory_.InMemoryPageLimit());
-    const ui64 byteLimit = Eviction_.KeepLimit();
+    const ui64 byteLimit = Eviction_.InMemoryLimit();
     return {
         byteLimit - Min(byteLimit, Memory_.InMemoryOwnedBytes()),
         pageLimit - Min(pageLimit, Memory_.InMemoryOwnedPages()),
@@ -1483,15 +1487,15 @@ bool TCache::ReclaimForAdmission(ui64 bytes) noexcept {
 }
 
 CACHE_TEMPLATE
-bool TCache::RunMaintenance(TKeepReclaimScan* keepTrim) noexcept {
+bool TCache::RunMaintenance(TInMemoryReclaimScan* inMemoryTrim) noexcept {
     Y_DEBUG_ABORT_UNLESS(CurrentLimit() <= HardLimit());
-    if (Eviction_.NeedsKeepTrim()) {
+    if (Eviction_.NeedsInMemoryTrim()) {
         auto cacheOp = BeginOperation();
-        if (cacheOp.Eviction().TrimKeep(keepTrim)) {
+        if (cacheOp.Eviction().TrimInMemory(inMemoryTrim)) {
             return true;
         }
-    } else if (keepTrim) {
-        keepTrim->Reset();
+    } else if (inMemoryTrim) {
+        inMemoryTrim->Reset();
     }
     // Give a growing tier its assigned storage before migrating its existing resident pages
     if (Capacity_.NeedsMaintenance() && Capacity_.RunMaintenance()) {

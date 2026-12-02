@@ -100,7 +100,7 @@ struct TCacheCapacityConfig {
         return Tiers[ECacheTier::Regular].ColdSlots;
     }
 
-    constexpr ui64 KeepColdSlotCount() const noexcept {
+    constexpr ui64 InMemoryColdSlotCount() const noexcept {
         return Tiers[ECacheTier::InMemory].ColdSlots;
     }
 };

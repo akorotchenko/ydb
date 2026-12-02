@@ -522,8 +522,8 @@ Y_FORCE_INLINE TCollection* TCacheItems<TTraits>::ReleaseItem(
             && expected.Refs() == 1
             && (Cache_.SoftLimit() == 0
                 || (expected.Tier() == ECacheTier::InMemory
-                    && Cache_.Eviction_.NeedsKeepTrim()
-                    && cacheOp.Eviction().WantsKeepPage(*handle)))) {
+                    && Cache_.Eviction_.NeedsInMemoryTrim()
+                    && cacheOp.Eviction().WantsInMemoryPage(*handle)))) {
             TOperationItemRef<TTraits> ownerRef(spaceOp, cacheItem);
             THandleState checked = expected;
             if (!cacheOp.TryBeginErase(ownerRef.Get(), checked)) {
@@ -539,8 +539,8 @@ Y_FORCE_INLINE TCollection* TCacheItems<TTraits>::ReleaseItem(
             && expected.IsPageKind()
             && expected.Refs() == 1) {
             Cache_.InvokeHook(ECacheHookPoint::BeforeLastColdModeCheck, cacheItem);
-            const bool wantsKeep = cacheOp.Eviction().WantsKeepPage(*handle);
-            if ((expected.Tier() == ECacheTier::InMemory) != wantsKeep) {
+            const bool wantsInMemory = cacheOp.Eviction().WantsInMemoryPage(*handle);
+            if ((expected.Tier() == ECacheTier::InMemory) != wantsInMemory) {
                 TOperationItemRef<TTraits> owned(spaceOp, TCacheItemRefImpl<TTraits>(cacheItem));
                 if (cacheOp.Eviction().ReconcilePage(owned.Get())) {
                     cacheOp.Eviction().RouteOwnedHot(owned.Get(), EHotLevel::L1);
@@ -554,7 +554,7 @@ Y_FORCE_INLINE TCollection* TCacheItems<TTraits>::ReleaseItem(
                     && checked.IsColdInTier(ECacheTier::Regular)
                     && checked.IsStickyNoneField()
                     && checked.Refs() == 1
-                    && cacheOp.Eviction().WantsKeepPage(*handle)) {
+                    && cacheOp.Eviction().WantsInMemoryPage(*handle)) {
                     // This owner is being released; only the exact last reference may retire an uncredited page
                     if (cacheOp.TryBeginErase(owned.Get(), checked)) {
                         cacheOp.Eviction().FinishPageErase(cacheItem);
@@ -637,7 +637,8 @@ Y_FORCE_INLINE bool TCacheItems<TTraits>::TryReleaseItemRef(
                 collectionId, TCollectionCacheItem::FromValidated(cacheItem));
         }
         if (releaseCollection) {
-            Cache_.Memory_.Residency.Sticky().TransferBytesTo(Cache_.Memory_.Residency.Hot(), collectionBytes);
+            Cache_.Memory_.Residency.Sticky().TransferBytesTo(
+                Cache_.Memory_.Residency.Hot(), collectionBytes);
             Cache_.InvokeHook(ECacheHookPoint::BeforeCollectionHotPublished, cacheItem);
             cacheOp.Eviction().RouteHot(EHotLevel::L1, cacheItem);
         }

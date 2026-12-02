@@ -205,7 +205,9 @@ ui32 TCacheItems<TTraits>::TryAllocateHandle(TSpaceOperation& spaceOp) noexcept 
             // The caller's view may predate growth; drain with a fresh operation under the resize lock.
             progress = Cache_.DrainHotResize() || progress;
             progress =
-                evictionOp.ReclaimCold() || evictionOp.ReclaimCold(ECacheTier::InMemory) || progress;
+                evictionOp.ReclaimCold()
+                || evictionOp.ReclaimCold(ECacheTier::InMemory)
+                || progress;
         }
         if (const ui32 index = spaceOp.TryAllocateHandle()) {
             return index;

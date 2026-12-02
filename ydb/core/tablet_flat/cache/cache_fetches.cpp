@@ -179,13 +179,13 @@ void TCachePageFetches<TTraits>::Finish(
     {
         Cache_.InvokeHook(ECacheHookPoint::BeforePageReadyState, page);
         NActors::TSharedData data = fetch.TakeData();
-        TInMemoryReservation keep = std::move(fetch.InMemoryReservation_);
+        TInMemoryReservation inMemory = std::move(fetch.InMemoryReservation_);
         TCachePendingBuffers pending = std::move(fetch.PendingBuffers_);
         DeletePendingFetch(handle);
         handle.Payload.InitializePage(std::move(data));
         TCollection* owner = Cache_.Collections_.BindOperation(spaceOp).PageCollection(handle);
         Cache_.Memory_.CompleteReservedPage();
-        Cache_.MakeReadyState(spaceOp, page, EHandleState::Hot, owner, &keep, &pending);
+        Cache_.MakeReadyState(spaceOp, page, EHandleState::Hot, owner, &inMemory, &pending);
     }
     Cache_.InvokeHook(ECacheHookPoint::BeforeReadyWaiters, page);
     TPageFetchState::DrainWaiters(

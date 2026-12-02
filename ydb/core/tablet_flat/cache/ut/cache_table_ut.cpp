@@ -328,8 +328,8 @@ public:
         return cache.TryReserve(spaceOp, bytes, pages);
     }
 
-    static TInMemoryReservation ReserveKeepCandidate(TTestCache& cache, ui64 bytes) noexcept {
-        return cache.Memory_.TryReserveInMemory(bytes, cache.KeepLimit());
+    static TInMemoryReservation ReserveInMemoryCandidate(TTestCache& cache, ui64 bytes) noexcept {
+        return cache.Memory_.TryReserveInMemory(bytes, cache.InMemoryLimit());
     }
 
     static void ReleaseReservation(TTestCache& cache, ui64 bytes, ui64 pages = 0) noexcept {
@@ -477,14 +477,17 @@ public:
     }
 
     static void
-    HoldPageInKeepColdForTest(TTestCache& cache, TPageCacheItem page, ui32 coldVersion) noexcept {
+    HoldPageInInMemoryColdForTest(
+        TTestCache& cache,
+        TPageCacheItem page,
+        ui32 coldVersion) noexcept {
         WithHandle(cache, page.Index(), [&](THandle& handle) {
             const auto before = THandleState::FromRaw(handle.State.load(std::memory_order_relaxed));
             Y_ABORT_UNLESS(before.IsHot() && before.Refs() == 1);
             const ui64 bytes = TCacheItems<TTestTraits>::PageBytes(handle);
             TInMemoryReservation incoming;
             if (before.Tier() != ECacheTier::InMemory) {
-                incoming = cache.Memory_.TryReserveInMemory(bytes, cache.KeepLimit());
+                incoming = cache.Memory_.TryReserveInMemory(bytes, cache.InMemoryLimit());
                 Y_ABORT_UNLESS(incoming);
             }
             handle.State.store(
@@ -493,13 +496,14 @@ public:
             cache.Memory_.Residency.Hot(before.Tier())
                 .TransferBytesTo(cache.Memory_.Residency.Cold(ECacheTier::InMemory), bytes);
             cache.Memory_.Residency.Hot(before.Tier())
-                .TransferPageTo(cache.Memory_.Residency.Cold(ECacheTier::InMemory), EItemKind::Page);
+                .TransferPageTo(
+                    cache.Memory_.Residency.Cold(ECacheTier::InMemory), EItemKind::Page);
             cache.Memory_.ReleaseRetainedBytes(bytes);
             incoming.Commit();
         });
     }
 
-    static ui32 QueueKeepColdPageForTest(TTestCache& cache, TPageCacheItem page) noexcept {
+    static ui32 QueueInMemoryColdPageForTest(TTestCache& cache, TPageCacheItem page) noexcept {
         return WithSpace(cache, [&](TSpaceOperation& spaceOp) {
             THandle& handle = spaceOp.Handles()[page.Index()];
             const ui32 version = cache.AdvanceColdMembership(handle);
@@ -624,9 +628,9 @@ public:
         }
     }
 
-    static bool ShrinkKeepCold(TTestCache& cache) noexcept {
+    static bool ShrinkInMemoryCold(TTestCache& cache) noexcept {
         return WithSpace(cache, [&](TSpaceOperation& spaceOp) {
-            return cache.BindOperation(spaceOp).Eviction().TrimKeep();
+            return cache.BindOperation(spaceOp).Eviction().TrimInMemory();
         });
     }
 
@@ -707,7 +711,7 @@ public:
         return cache.Memory_.Residency.Cold().PagesEstimate();
     }
 
-    static i64 KeepColdPagesEstimate(const TTestCache& cache) {
+    static i64 InMemoryColdPagesEstimate(const TTestCache& cache) {
         return cache.Memory_.Residency.Cold(ECacheTier::InMemory).PagesEstimate();
     }
 
@@ -739,10 +743,7 @@ public:
         });
     }
 
-    static const TCacheTierUsage& TierUsage(
-        const TTestCache& cache,
-        ECacheTier tier) noexcept
-    {
+    static const TCacheTierUsage& TierUsage(const TTestCache& cache, ECacheTier tier) noexcept {
         return cache.Memory_.Residency.Tier(tier);
     }
 
@@ -785,7 +786,7 @@ public:
         return cache.BindOperation(operation).Eviction().ReclaimCold();
     }
 
-    static bool ReclaimKeepCold(TTestCache& cache, TSpaceOperation& operation) noexcept {
+    static bool ReclaimInMemoryCold(TTestCache& cache, TSpaceOperation& operation) noexcept {
         return cache.BindOperation(operation).Eviction().ReclaimCold(ECacheTier::InMemory);
     }
 
@@ -807,8 +808,8 @@ public:
         return op.Eviction().ReconcilePage(ref.Get());
     }
 
-    static bool TrimKeep(TTestCache& cache, TSpaceOperation& operation) noexcept {
-        return cache.BindOperation(operation).Eviction().TrimKeep();
+    static bool TrimInMemory(TTestCache& cache, TSpaceOperation& operation) noexcept {
+        return cache.BindOperation(operation).Eviction().TrimInMemory();
     }
 
     static bool RetirePageResult(TTestCache& cache, TPageCacheItem page) noexcept {
@@ -1472,8 +1473,8 @@ TPageCacheItem InsertReadyPage(TTestCache& cache, const TCacheKey& key) {
     return page;
 }
 
-    bool ConfigureKeep(TTestCache& cache, ui64 bytes) {
-        if (!cache.UpdateKeepLimit(bytes)) {
+bool ConfigureInMemory(TTestCache& cache, ui64 bytes) {
+    if (!cache.UpdateInMemoryLimit(bytes)) {
         return false;
     }
     for (ui64 step = 0; step < cache.TargetHandleCount() * 4 + 4096; ++step) {
@@ -1936,7 +1937,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
                 TlsCacheThreadIndex = index;
             };
             UNIT_ASSERT(cache.FindOrInsertBatch({}, {}));
-            UNIT_ASSERT(cache.FindOrInsertKeepPreloadBatch({}, {}));
+            UNIT_ASSERT(cache.FindOrInsertInMemoryPreloadBatch({}, {}));
             UNIT_ASSERT(cache.FindOrInsertReadAheadBatch({}, {}));
         }
         auto cacheOp = cache.BeginOperation();
@@ -2053,7 +2054,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
                 for (bool registered : { false, true }) {
                     TFixture fixture;
                     auto& cache = *fixture.Cache;
-                    UNIT_ASSERT(cache.UpdateKeepLimit(64_KB));
+                    UNIT_ASSERT(cache.UpdateInMemoryLimit(64_KB));
                     const auto collection = CreateModeCollection(
                         cache, fixture.Registry, TLogoBlobID(111, 112, 160),
                         keep ? ECacheMode::TryKeepInMemory : ECacheMode::Regular);
@@ -2065,7 +2066,8 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
                     }
                     const auto before = TCacheTestAccess::HandleState(cache, page.Index());
                     UNIT_ASSERT(before.IsHot() && before.IsStickyNoneField());
-                    UNIT_ASSERT(before.Tier() == (keep ? ECacheTier::InMemory : ECacheTier::Regular));
+                    UNIT_ASSERT(
+                        before.Tier() == (keep ? ECacheTier::InMemory : ECacheTier::Regular));
                     const ui64 payload = cache.PayloadUsage();
                     const ui64 keepBytes = cache.InMemoryEligibleResidentBytes();
                     const ui64 keepOwnedBytes = cache.InMemoryOwnedBytes();
@@ -3743,10 +3745,10 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->ReservedBytes(), 0);
     }
 
-    Y_UNIT_TEST(ReviewR5CapTrimErasesOrdinaryKeepCold) {
+    Y_UNIT_TEST(ReviewR5CapTrimErasesOrdinaryInMemoryCold) {
         TFixture fixture;
         const ui64 bytes = 4096 + NActors::TSharedData::OverheadSize;
-        ConfigureKeep(*fixture.Cache, 2 * bytes);
+        ConfigureInMemory(*fixture.Cache, 2 * bytes);
         const auto collection = CreateModeCollection(
             *fixture.Cache, fixture.Registry, TLogoBlobID(121, 122, 125),
             ECacheMode::TryKeepInMemory);
@@ -3754,7 +3756,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         UNIT_ASSERT(TCacheTestAccess::EvictFromHot(*fixture.Cache, page));
         UNIT_ASSERT(TCacheTestAccess::HandleState(*fixture.Cache, page.Index()).IsInMemoryCold());
         UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->RetainedBytes(), 0);
-        UNIT_ASSERT(fixture.Cache->UpdateKeepLimit(0));
+        UNIT_ASSERT(fixture.Cache->UpdateInMemoryLimit(0));
         for (ui32 step = 0; step < 512 && fixture.Cache->InMemoryOwnedBytes(); ++step) {
             fixture.Cache->RunMaintenance();
         }
@@ -3778,7 +3780,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
             TCacheTestAccess::MakeReady(*fixture.Cache, fixture.Registry, b, MakeCollection(bId)));
         UNIT_ASSERT(fixture.Cache->SetCollectionPagesCacheMode(a, ECacheMode::TryKeepInMemory));
         const ui64 bytes = 4096 + NActors::TSharedData::OverheadSize;
-        UNIT_ASSERT(fixture.Cache->UpdateKeepLimit(2 * bytes));
+        UNIT_ASSERT(fixture.Cache->UpdateInMemoryLimit(2 * bytes));
         const auto sourceKey = TCacheKey::Page(a, 1);
         const auto source = InsertReadyPage(*fixture.Cache, sourceKey);
         UNIT_ASSERT(TCacheTestAccess::EvictFromHot(*fixture.Cache, source));
@@ -3798,7 +3800,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
                 NSharedCache::TCacheThreadTestAccess::ClearTestCache();
             };
             reclaimed = TCacheTestAccess::WithSpace(*cache, [&](TSpaceOperation& op) {
-                return TCacheTestAccess::ReclaimKeepCold(*cache, op);
+                return TCacheTestAccess::ReclaimInMemoryCold(*cache, op);
             });
         });
         gate.Slots[0].Wait();
@@ -3854,7 +3856,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         for (auto tier : { ECacheTier::Regular, ECacheTier::InMemory }) {
             TFixture fixture;
             const ui64 bytes = 4096 + NActors::TSharedData::OverheadSize;
-            ConfigureKeep(*fixture.Cache, 4 * bytes);
+            ConfigureInMemory(*fixture.Cache, 4 * bytes);
             const auto a = CreateModeCollection(
                 *fixture.Cache, fixture.Registry, TLogoBlobID(121, 122, 134),
                 tier == ECacheTier::InMemory ? ECacheMode::TryKeepInMemory : ECacheMode::Regular);
@@ -3929,7 +3931,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
                 *fixture.Cache, fixture.Registry, collection, MakeCollection(id)));
         UNIT_ASSERT(fixture.Cache->SetCollectionPagesCacheMode(collection, ECacheMode::Regular));
         const ui64 bytes = 4096 + NActors::TSharedData::OverheadSize;
-        UNIT_ASSERT(fixture.Cache->UpdateKeepLimit(2 * bytes));
+        UNIT_ASSERT(fixture.Cache->UpdateInMemoryLimit(2 * bytes));
         const auto page = InsertReadyPage(*fixture.Cache, TCacheKey::Page(collection, 1));
         UNIT_ASSERT(TCacheTestAccess::EvictFromHot(*fixture.Cache, page));
         UNIT_ASSERT(TCacheTestAccess::HandleState(*fixture.Cache, page.Index()).IsCold());
@@ -3986,8 +3988,8 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         UNIT_ASSERT(reheat ? state.IsHot() : state.IsInMemoryCold());
         const ui64 keepBytes = reheat ? 0 : bytes;
         UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->InMemoryOwnedBytes(), bytes);
-        UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->KeepColdBytes(), keepBytes);
-        UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->KeepColdPages(), reheat ? 0 : 1);
+        UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->InMemoryColdBytes(), keepBytes);
+        UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->InMemoryColdPages(), reheat ? 0 : 1);
         UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->HotBytes(), reheat ? bytes : 0);
         UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->HotPages(), reheat ? 1 : 0);
         UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->RetainedBytes(), reheat ? bytes : 0);
@@ -6300,7 +6302,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
     void CheckPreloadHandlePressure(ui32 freeHandles) {
         TFixture fixture;
         const ui64 pageBytes = 4096 + NActors::TSharedData::OverheadSize;
-        UNIT_ASSERT(ConfigureKeep(*fixture.Cache, 4 * pageBytes));
+        UNIT_ASSERT(ConfigureInMemory(*fixture.Cache, 4 * pageBytes));
         const TLogoBlobID id(83, 84, 126);
         const auto collection = AllocateCollection(*fixture.Cache, TCacheKey::Collection(id));
         UNIT_ASSERT(fixture.Cache->MakeReady(collection, MakeCollection(id)));
@@ -6322,13 +6324,13 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
             requests.emplace_back(MakePageLocation(offset), MakeIntrusive<TPageFetchWaiter>());
         }
         UNIT_ASSERT(fixture.Cache->CanReserve(2 * pageBytes));
-        UNIT_ASSERT(!fixture.Cache->FindOrInsertKeepPreloadBatch(collection, requests));
+        UNIT_ASSERT(!fixture.Cache->FindOrInsertInMemoryPreloadBatch(collection, requests));
         UNIT_ASSERT_VALUES_EQUAL(AvailableFreeHandles(*fixture.Cache), freeHandles);
         UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->PayloadUsage(), bytes);
         UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->ReservedBytes(), reservations);
         UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->InMemoryOwnedBytes(), pageBytes);
         UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->InMemoryOwnedPages(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->KeepPendingBytes(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->InMemoryPendingBytes(), 0);
         AssertPageHit(*fixture.Cache, TCacheKey::Page(collection, 100), resident);
         for (auto filler : metadata) {
             const auto state = TCacheTestAccess::HandleState(*fixture.Cache, filler.Index());
@@ -6358,7 +6360,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         const ui64 limit = 5 * bytes + metadata;
         UNIT_ASSERT(cache.UpdateCurrentLimit(limit));
         UNIT_ASSERT(cache.UpdateSoftLimitOverride(limit));
-        UNIT_ASSERT(ConfigureKeep(cache, 2 * bytes));
+        UNIT_ASSERT(ConfigureInMemory(cache, 2 * bytes));
         cache.EnforceCurrentLimit();
         TTestCachePageRef keepRef;
         const auto protectedPage = InsertOwnedSizedPage(cache, keep, 0, size, 'k', keepRef);
@@ -6375,11 +6377,11 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         if (!regularOwned) {
             held.Drop();
         }
-        UNIT_ASSERT_GE(cache.KeepLimit(), 2 * bytes);
+        UNIT_ASSERT_GE(cache.InMemoryLimit(), 2 * bytes);
         UNIT_ASSERT_VALUES_EQUAL(cache.PayloadUsage(), cache.CurrentLimit());
         UNIT_ASSERT_GT(cache.PayloadUsage() + bytes, cache.CurrentLimit());
         TTestCachePageRequest request(MakePageLocation(1, size), MakeIntrusive<TPageFetchWaiter>());
-        UNIT_ASSERT(!cache.FindOrInsertKeepPreloadBatch(keep, { &request, 1 }));
+        UNIT_ASSERT(!cache.FindOrInsertInMemoryPreloadBatch(keep, { &request, 1 }));
         const auto state = TCacheTestAccess::HandleState(cache, protectedPage.Index());
         UNIT_ASSERT(protectedPage.Matches(state) && state.IsInMemoryCold());
         UNIT_ASSERT(victim.Matches(TCacheTestAccess::HandleState(cache, victim.Index())));
@@ -6388,13 +6390,13 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         UNIT_ASSERT_VALUES_EQUAL(cache.PayloadUsage(), limit);
 
         if (regularOwned) {
-            UNIT_ASSERT(!cache.ReclaimRegularForKeep(bytes, bytes));
+            UNIT_ASSERT(!cache.ReclaimRegularForInMemory(bytes, bytes));
             UNIT_ASSERT_VALUES_EQUAL(cache.PayloadUsage(), limit);
             held.Drop();
         }
-        UNIT_ASSERT(cache.ReclaimRegularForKeep(bytes, bytes));
+        UNIT_ASSERT(cache.ReclaimRegularForInMemory(bytes, bytes));
         UNIT_ASSERT(TCacheTestAccess::HandleState(cache, victim.Index()).IsFree());
-        UNIT_ASSERT(cache.FindOrInsertKeepPreloadBatch(keep, { &request, 1 }));
+        UNIT_ASSERT(cache.FindOrInsertInMemoryPreloadBatch(keep, { &request, 1 }));
         UNIT_ASSERT(request.Status() == ECacheResultStatus::Inserted);
         UNIT_ASSERT_VALUES_EQUAL(cache.ReservedBytes(), bytes);
         UNIT_ASSERT_VALUES_EQUAL(cache.InMemoryOwnedBytes(), 2 * bytes);
@@ -6429,7 +6431,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         const ui64 limit = 4 * bytes + cache.MetadataBytes();
         UNIT_ASSERT(cache.UpdateCurrentLimit(limit));
         UNIT_ASSERT(cache.UpdateSoftLimitOverride(limit));
-        UNIT_ASSERT(ConfigureKeep(cache, 2 * bytes));
+        UNIT_ASSERT(ConfigureInMemory(cache, 2 * bytes));
 
         const auto resident = InsertReadyPage(cache, TCacheKey::Page(moving, 1));
         UNIT_ASSERT(TCacheTestAccess::EvictFromHot(cache, resident));
@@ -6445,12 +6447,12 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
                 .IsColdInTier(ECacheTier::Regular));
 
         TTestCachePageRequest request(MakePageLocation(0), MakeIntrusive<TPageFetchWaiter>());
-        UNIT_ASSERT(!cache.FindOrInsertKeepPreloadBatch(moving, { &request, 1 }));
-        UNIT_ASSERT(cache.ReclaimRegularForKeep(bytes, bytes));
+        UNIT_ASSERT(!cache.FindOrInsertInMemoryPreloadBatch(moving, { &request, 1 }));
+        UNIT_ASSERT(cache.ReclaimRegularForInMemory(bytes, bytes));
         const auto state = TCacheTestAccess::HandleState(cache, resident.Index());
         UNIT_ASSERT(resident.Matches(state) && state.IsInMemoryCold());
         UNIT_ASSERT(TCacheTestAccess::HandleState(cache, victim.Index()).IsFree());
-        UNIT_ASSERT(cache.FindOrInsertKeepPreloadBatch(moving, { &request, 1 }));
+        UNIT_ASSERT(cache.FindOrInsertInMemoryPreloadBatch(moving, { &request, 1 }));
         UNIT_ASSERT(FailFetch(request.Fetch()));
 
         UNIT_ASSERT(cache.SetCollectionPagesCacheMode(moving, ECacheMode::Regular));
@@ -6461,13 +6463,13 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         UNIT_ASSERT_VALUES_EQUAL(cache.InMemoryOwnedBytes(), 0);
     }
 
-    Y_UNIT_TEST(RegularReclaimReportsAnEvictedPageThatDidNotFitKeep) {
+    Y_UNIT_TEST(RegularReclaimReportsAnEvictedPageThatDidNotFitInMemory) {
         TFixture fixture;
         auto& cache = *fixture.Cache;
         constexpr ui64 bytes = 4096 + NActors::TSharedData::OverheadSize;
         const auto moving = CreateModeCollection(
             cache, fixture.Registry, TLogoBlobID(83, 85, 13), ECacheMode::Regular);
-        UNIT_ASSERT(ConfigureKeep(cache, bytes / 2));
+        UNIT_ASSERT(ConfigureInMemory(cache, bytes / 2));
         const auto resident = InsertReadyPage(cache, TCacheKey::Page(moving, 0));
         UNIT_ASSERT(TCacheTestAccess::EvictFromHot(cache, resident));
         UNIT_ASSERT(cache.SetCollectionPagesCacheMode(moving, ECacheMode::TryKeepInMemory));
@@ -6475,12 +6477,12 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         UNIT_ASSERT(TCacheTestAccess::HandleState(cache, resident.Index()).IsFree());
     }
 
-    Y_UNIT_TEST(RegularReclaimPreservesKeepPageThatTakesTheLastSlot) {
+    Y_UNIT_TEST(RegularReclaimPreservesInMemoryPageThatTakesTheLastSlot) {
         TFixture fixture;
         auto& cache = *fixture.Cache;
         constexpr ui64 bytes = 4096 + NActors::TSharedData::OverheadSize;
-        // Give both pages Keep credit while preserving the initial one-slot Cold ring
-        UNIT_ASSERT(cache.UpdateKeepLimit(3 * bytes));
+        // Give both pages in-memory credit while preserving the initial one-slot Cold ring
+        UNIT_ASSERT(cache.UpdateInMemoryLimit(3 * bytes));
         TCacheTestAccess::WithSpace(cache, [](TSpaceOperation& spaceOp) {
             UNIT_ASSERT_VALUES_EQUAL(
                 spaceOp.View().Tiers[ECacheTier::InMemory].ColdStorage.SlotCount, 1);
@@ -6505,7 +6507,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
             &context,
             [](void* ptr, ECacheHookPoint at, TCacheItem item) noexcept {
                 auto& ctx = *static_cast<TContext*>(ptr);
-                              if (at == ECacheHookPoint::BeforeKeepRingPut
+                if (at == ECacheHookPoint::BeforeInMemoryRingPut
                     && item == ctx.Moving.CacheItem()
                                   && !ctx.Filled) {
                     ctx.Filled = true;
@@ -6524,7 +6526,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         UNIT_ASSERT_VALUES_EQUAL(TCacheTestAccess::ColdEntries(cache, ECacheTier::InMemory), 1);
     }
 
-    Y_UNIT_TEST(KeepMaintenanceContinuesPastAnEmptyReclaimChunk) {
+    Y_UNIT_TEST(InMemoryMaintenanceContinuesPastAnEmptyReclaimChunk) {
         for (const bool cold : { false, true }) {
             TFixture fixture(10);
             auto& cache = *fixture.Cache;
@@ -6556,7 +6558,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
                 UNIT_ASSERT_VALUES_EQUAL(slots[afterFirstChunk].exchange(raw), 0);
             });
 
-            TKeepReclaimScan scan;
+            TInMemoryReclaimScan scan;
             UNIT_ASSERT(!cache.ReclaimRegularTo(0, 0, &scan));
             UNIT_ASSERT(scan.HasMore());
             UNIT_ASSERT(cache.ReclaimRegularTo(0, 0, &scan));
@@ -6565,7 +6567,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         }
     }
 
-    Y_UNIT_TEST(KeepMaintenanceParksAfterScanningPinnedPages) {
+    Y_UNIT_TEST(InMemoryMaintenanceParksAfterScanningPinnedPages) {
         TFixture fixture(10);
         auto& cache = *fixture.Cache;
         const auto collection = CreateModeCollection(
@@ -6575,7 +6577,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         auto held = TCacheTestAccess::AcquireStructural(cache, page.CacheItem());
         UNIT_ASSERT(held);
 
-        TKeepReclaimScan scan;
+        TInMemoryReclaimScan scan;
         UNIT_ASSERT(!cache.ReclaimRegularTo(0, 0, &scan));
         UNIT_ASSERT(scan.HasMore());
         for (ui32 step = 0; step < 32 && scan.HasMore(); ++step) {
@@ -6594,12 +6596,12 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         UNIT_ASSERT(TCacheTestAccess::HandleState(cache, page.Index()).IsFree());
     }
 
-    Y_UNIT_TEST(PreloadMaintenanceReleasesStaleKeepCreditWithoutEviction) {
+    Y_UNIT_TEST(PreloadMaintenanceReleasesStaleInMemoryCreditWithoutEviction) {
         for (bool pageLimited : { false, true }) {
             TFixture fixture;
             auto& cache = *fixture.Cache;
             constexpr ui64 bytes = 4096 + NActors::TSharedData::OverheadSize;
-            UNIT_ASSERT(ConfigureKeep(cache, (pageLimited ? 4 : 2) * bytes));
+            UNIT_ASSERT(ConfigureInMemory(cache, (pageLimited ? 4 : 2) * bytes));
             const auto moving = CreateModeCollection(
                 cache, fixture.Registry, TLogoBlobID(83, 85, 14), ECacheMode::TryKeepInMemory);
             const auto keep = CreateModeCollection(
@@ -6610,18 +6612,18 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
             UNIT_ASSERT_VALUES_EQUAL(cache.InMemoryOwnedBytes(), 2 * bytes);
             TVector<TInMemoryReservation> credits;
             if (pageLimited) {
-                const ui64 freePages = cache.BeginOperation().KeepLoadRoom().Pages;
+                const ui64 freePages = cache.BeginOperation().InMemoryTierRoom().Pages;
                 for (ui64 index = 0; index < freePages; ++index) {
-                    auto credit = TCacheTestAccess::ReserveKeepCandidate(cache, 1);
+                    auto credit = TCacheTestAccess::ReserveInMemoryCandidate(cache, 1);
                     UNIT_ASSERT(credit);
                     credits.push_back(std::move(credit));
                 }
-                const auto room = cache.BeginOperation().KeepLoadRoom();
+                const auto room = cache.BeginOperation().InMemoryTierRoom();
                 UNIT_ASSERT_VALUES_EQUAL(room.Pages, 0);
                 UNIT_ASSERT_GE(room.Bytes, bytes);
             }
             UNIT_ASSERT(cache.SetCollectionPagesCacheMode(moving, ECacheMode::Regular));
-            UNIT_ASSERT(cache.ReclaimStaleKeep(bytes));
+            UNIT_ASSERT(cache.ReclaimStaleInMemory(bytes));
             UNIT_ASSERT_VALUES_EQUAL(cache.InMemoryOwnedBytes(), bytes + credits.size());
             const auto state = TCacheTestAccess::HandleState(cache, resident.Index());
             UNIT_ASSERT(resident.Matches(state) && state.IsColdInTier(ECacheTier::Regular));
@@ -6629,7 +6631,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         }
     }
 
-    Y_UNIT_TEST(PreloadHitsUseFreeCreditsWithoutReclaimingKeepPartners) {
+    Y_UNIT_TEST(PreloadHitsUseFreeCreditsWithoutReclaimingInMemoryPartners) {
         for (bool batch : { false, true }) {
             for (bool freeCredit : { false, true }) {
                 TFixture fixture;
@@ -6641,7 +6643,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
                 const auto regular = CreateModeCollection(
                     cache, fixture.Registry, TLogoBlobID(83, 85, 6), ECacheMode::Regular);
                 UNIT_ASSERT(cache.UpdateSoftLimitOverride(10 * bytes + cache.MetadataBytes()));
-                UNIT_ASSERT(ConfigureKeep(cache, 2 * bytes));
+                UNIT_ASSERT(ConfigureInMemory(cache, 2 * bytes));
                 std::array<TPageCacheItem, 2> partners;
                 for (ui32 offset = 0; offset < partners.size(); ++offset) {
                     TTestCachePageRef ref;
@@ -6662,7 +6664,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
                 if (batch) {
                     TTestCachePageRequest request(
                         MakePageLocation(0, size), MakeIntrusive<TPageFetchWaiter>());
-                    UNIT_ASSERT(cache.FindOrInsertKeepPreloadBatch(regular, { &request, 1 }));
+                    UNIT_ASSERT(cache.FindOrInsertInMemoryPreloadBatch(regular, { &request, 1 }));
                     UNIT_ASSERT(request.Status() == ECacheResultStatus::Hit);
                     UNIT_ASSERT(request.Page().CacheItem() == page);
                     UNIT_ASSERT_VALUES_EQUAL(request.Page().data(), owner.data());
@@ -6693,7 +6695,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         auto& cache = *fixture.Cache;
         const auto collection = CreateModeCollection(
             cache, fixture.Registry, TLogoBlobID(83, 85, 8), ECacheMode::Regular);
-        UNIT_ASSERT(ConfigureKeep(cache, 2 * (4096 + TSharedData::OverheadSize)));
+        UNIT_ASSERT(ConfigureInMemory(cache, 2 * (4096 + TSharedData::OverheadSize)));
         TTestCachePageRef owner;
         const auto page = InsertOwnedSizedPage(cache, collection, 0, 4096, 'r', owner);
         UNIT_ASSERT(TCacheTestAccess::EvictFromHot(cache, page));
@@ -6745,7 +6747,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         UNIT_ASSERT_VALUES_EQUAL(routed, 1);
     }
 
-    Y_UNIT_TEST(PreloadCompletionReclaimsKeepOnlyAfterRealDemandJoins) {
+    Y_UNIT_TEST(PreloadCompletionReclaimsInMemoryOnlyAfterRealDemandJoins) {
         for (bool demand : { false, true }) {
             for (bool delayed : { false, true }) {
                 TFixture fixture;
@@ -6755,7 +6757,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
                 const auto collection = CreateModeCollection(
                     cache, fixture.Registry, TLogoBlobID(83, 85, 7), ECacheMode::TryKeepInMemory);
                 UNIT_ASSERT(cache.UpdateSoftLimitOverride(10 * bytes + cache.MetadataBytes()));
-                UNIT_ASSERT(ConfigureKeep(cache, 2 * bytes));
+                UNIT_ASSERT(ConfigureInMemory(cache, 2 * bytes));
                 TTestCachePageRef ref;
                 const auto partner = InsertOwnedSizedPage(cache, collection, 0, size, 'k', ref);
                 UNIT_ASSERT(TCacheTestAccess::EvictFromHot(cache, partner));
@@ -6763,7 +6765,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
                 TTestCachePageRef result;
                 auto waiter = MakeIntrusive<TAcquiringPageFetchWaiter>(cache, result);
                 TTestCachePageRequest preload(MakePageLocation(1, size), waiter);
-                UNIT_ASSERT(cache.FindOrInsertKeepPreloadBatch(collection, { &preload, 1 }));
+                UNIT_ASSERT(cache.FindOrInsertInMemoryPreloadBatch(collection, { &preload, 1 }));
                 const auto page = preload.Fetch().CacheItem();
                 auto guard = delayed ? TCacheTestAccess::AcquireStructural(cache, page.CacheItem())
                                      : TTestCacheItemRef{};
@@ -6777,7 +6779,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
                     subscribe();
                 }
                 // The limit changes before completion, without a separate maintenance pass
-                UNIT_ASSERT(cache.UpdateKeepLimit(bytes));
+                UNIT_ASSERT(cache.UpdateInMemoryLimit(bytes));
                 UNIT_ASSERT(MakeFetchReady(preload.Fetch(), TSharedData::Copy(TString(size, 'p'))));
                 if (delayed) {
                     UNIT_ASSERT(!waiter->Ready());
@@ -6802,7 +6804,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         }
     }
 
-    Y_UNIT_TEST(PendingPreloadBuffersPreserveKeepUntilResidentPublication) {
+    Y_UNIT_TEST(PendingPreloadBuffersPreserveInMemoryUntilResidentPublication) {
         for (bool delayed : { false, true }) {
             TFixture fixture;
             auto& cache = *fixture.Cache;
@@ -6811,7 +6813,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
             const auto collection = CreateModeCollection(
                 cache, fixture.Registry, TLogoBlobID(83, 85, 3), ECacheMode::TryKeepInMemory);
             UNIT_ASSERT(cache.UpdateSoftLimitOverride(10 * bytes + cache.MetadataBytes()));
-            UNIT_ASSERT(ConfigureKeep(cache, 4 * bytes));
+            UNIT_ASSERT(ConfigureInMemory(cache, 4 * bytes));
             TVector<TPageCacheItem> protectedPages;
             for (ui32 offset = 0; offset < 3; ++offset) {
                 TTestCachePageRef ref;
@@ -6823,7 +6825,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
             TTestCachePageRef result;
             auto waiter = MakeIntrusive<TAcquiringPageFetchWaiter>(cache, result);
             TTestCachePageRequest request(MakePageLocation(3, size), waiter);
-            UNIT_ASSERT(cache.FindOrInsertKeepPreloadBatch(collection, { &request, 1 }));
+            UNIT_ASSERT(cache.FindOrInsertInMemoryPreloadBatch(collection, { &request, 1 }));
             const auto page = request.Fetch().CacheItem();
             auto subscriber = delayed ? TCacheTestAccess::AcquireStructural(cache, page.CacheItem())
                                       : TTestCacheItemRef{};
@@ -6831,7 +6833,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
             auto pending = cache.TrackPendingBuffers();
             pending.AccountBuffer(cache.Accounting(), data);
             UNIT_ASSERT_VALUES_EQUAL(cache.PendingBufferBytes(), bytes);
-            UNIT_ASSERT_VALUES_EQUAL(cache.KeepLimit(), 4 * bytes);
+            UNIT_ASSERT_VALUES_EQUAL(cache.InMemoryLimit(), 4 * bytes);
             UNIT_ASSERT_VALUES_EQUAL(cache.InMemoryOwnedBytes(), 4 * bytes);
             // GC can run between BIO allocation, its statistics event and delivery of the actual data
             for (ui32 step = 0; step < 100; ++step) {
@@ -6846,14 +6848,14 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
                 UNIT_ASSERT(!waiter->Ready());
                 UNIT_ASSERT(TCacheTestAccess::HandleState(cache, page.Index()).IsPending());
                 UNIT_ASSERT_VALUES_EQUAL(cache.PendingBufferBytes(), bytes);
-                UNIT_ASSERT_VALUES_EQUAL(cache.KeepLimit(), 4 * bytes);
+                UNIT_ASSERT_VALUES_EQUAL(cache.InMemoryLimit(), 4 * bytes);
                 subscriber.Drop();
             }
             UNIT_ASSERT(waiter->Ready() && result && result.data()[0] == 'p');
             UNIT_ASSERT_VALUES_EQUAL(cache.PendingBufferBytes(), 0);
             UNIT_ASSERT_VALUES_EQUAL(cache.ReservedBytes(), 0);
             UNIT_ASSERT_VALUES_EQUAL(cache.InMemoryOwnedBytes(), 4 * bytes);
-            UNIT_ASSERT_VALUES_EQUAL(cache.KeepLimit(), 4 * bytes);
+            UNIT_ASSERT_VALUES_EQUAL(cache.InMemoryLimit(), 4 * bytes);
         }
     }
 
@@ -6890,12 +6892,13 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         UNIT_ASSERT(fixture.Cache->MakeReady(sticky, MakeCollection(stickyId)));
         UNIT_ASSERT(fixture.Cache->SetCollectionPagesCacheMode(keep, ECacheMode::Regular));
         UNIT_ASSERT(fixture.Cache->SetCollectionPagesCacheMode(regular, ECacheMode::Regular));
-        UNIT_ASSERT(ConfigureKeep(*fixture.Cache, 16 * 4096));
+        UNIT_ASSERT(ConfigureInMemory(*fixture.Cache, 16 * 4096));
         UNIT_ASSERT(fixture.Cache->SetCollectionPagesCacheMode(keep, ECacheMode::TryKeepInMemory));
         const auto hotKeep = InsertReadyPage(*fixture.Cache, TCacheKey::Page(keep, 1));
         const auto keepCold = InsertReadyPage(*fixture.Cache, TCacheKey::Page(keep, 2));
         UNIT_ASSERT(TCacheTestAccess::EvictFromHot(*fixture.Cache, keepCold));
-        UNIT_ASSERT(TCacheTestAccess::HandleState(*fixture.Cache, keepCold.Index()).IsInMemoryCold());
+        UNIT_ASSERT(
+            TCacheTestAccess::HandleState(*fixture.Cache, keepCold.Index()).IsInMemoryCold());
         const auto victim = InsertReadyPage(*fixture.Cache, TCacheKey::Page(regular, 1));
         InsertReadyPage(*fixture.Cache, TCacheKey::Page(regular, 2));
         TTestCachePageRef held;
@@ -6919,7 +6922,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         const auto keepColdState = TCacheTestAccess::HandleState(*fixture.Cache, keepCold.Index());
         const auto victimState = TCacheTestAccess::HandleState(*fixture.Cache, victim.Index());
         TTestCachePageRequest request(MakePageLocation(100), MakeIntrusive<TPageFetchWaiter>());
-        UNIT_ASSERT(!fixture.Cache->FindOrInsertKeepPreloadBatch(keep, { &request, 1 }));
+        UNIT_ASSERT(!fixture.Cache->FindOrInsertInMemoryPreloadBatch(keep, { &request, 1 }));
         UNIT_ASSERT_VALUES_EQUAL(AvailableFreeHandles(*fixture.Cache), 0);
         UNIT_ASSERT_VALUES_EQUAL(
             TCacheTestAccess::HandleState(*fixture.Cache, hotKeep.Index()).Raw(), hotState.Raw());
@@ -6943,7 +6946,8 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
 
     Y_UNIT_TEST(PreloadPresenceRetryDoesNotEvictToAllocateHandle) {
         TFixture fixture;
-        UNIT_ASSERT(ConfigureKeep(*fixture.Cache, 4 * (4096 + NActors::TSharedData::OverheadSize)));
+        UNIT_ASSERT(
+            ConfigureInMemory(*fixture.Cache, 4 * (4096 + NActors::TSharedData::OverheadSize)));
         const TLogoBlobID id(83, 84, 127);
         const auto collection = AllocateCollection(*fixture.Cache, TCacheKey::Collection(id));
         UNIT_ASSERT(fixture.Cache->MakeReady(collection, MakeCollection(id)));
@@ -6993,7 +6997,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         for (ui64 offset : { 1, 2 }) {
             requests.emplace_back(MakePageLocation(offset), MakeIntrusive<TPageFetchWaiter>());
         }
-        UNIT_ASSERT(fixture.Cache->FindOrInsertKeepPreloadBatch(collection, requests));
+        UNIT_ASSERT(fixture.Cache->FindOrInsertInMemoryPreloadBatch(collection, requests));
         UNIT_ASSERT(context.Evicted);
         UNIT_ASSERT(requests[0].Status() == ECacheResultStatus::NoResource);
         UNIT_ASSERT(requests[1].Status() == ECacheResultStatus::Hit);
@@ -7400,7 +7404,8 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
     }
     Y_UNIT_TEST(RegularPageBatchUsesExplicitStickyHints) {
         TFixture fixture;
-        UNIT_ASSERT(ConfigureKeep(*fixture.Cache, 4 * (4096 + NActors::TSharedData::OverheadSize)));
+        UNIT_ASSERT(
+            ConfigureInMemory(*fixture.Cache, 4 * (4096 + NActors::TSharedData::OverheadSize)));
         const TLogoBlobID id(85, 86, 89);
         const TCollectionCacheItem collection =
             AllocateCollection(*fixture.Cache, TCacheKey::Collection(id));
@@ -7590,9 +7595,10 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         UNIT_ASSERT_VALUES_EQUAL(
             TCacheTestAccess::StickyPageListHead(*fixture.Cache, collection), 0);
     }
-    Y_UNIT_TEST(RegularStickyPageLinkedAfterKeepTransitionIsReleased) {
+    Y_UNIT_TEST(RegularStickyPageLinkedAfterInMemoryTransitionIsReleased) {
         TFixture fixture;
-        UNIT_ASSERT(ConfigureKeep(*fixture.Cache, 4 * (4096 + NActors::TSharedData::OverheadSize)));
+        UNIT_ASSERT(
+            ConfigureInMemory(*fixture.Cache, 4 * (4096 + NActors::TSharedData::OverheadSize)));
         const TLogoBlobID id(85, 86, 91);
         const TCollectionCacheItem collection =
             AllocateCollection(*fixture.Cache, TCacheKey::Collection(id));
@@ -7930,9 +7936,9 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
             TCacheTestAccess::MakeReady(
                 *fixture.Cache, fixture.Registry, collection, MakeCollection(id)));
         TCollection* value = TCacheTestAccess::CollectionValue(*fixture.Cache, collection.Index());
-        const ui64 generation = value->KeepGeneration();
+        const ui64 generation = value->InMemoryGeneration();
         const ui64 bytes = 4096 + NActors::TSharedData::OverheadSize;
-        UNIT_ASSERT(fixture.Cache->UpdateKeepLimit(4 * bytes));
+        UNIT_ASSERT(fixture.Cache->UpdateInMemoryLimit(4 * bytes));
         std::atomic<ui32> completed = 0;
         std::atomic<ui32> ready = 0;
         std::atomic<ui64> completedItem = 0;
@@ -7944,16 +7950,16 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->StickyOwnedBytes(), bytes);
         UNIT_ASSERT(
             fixture.Cache->SetCollectionPagesCacheMode(collection, ECacheMode::TryKeepInMemory));
-        UNIT_ASSERT_VALUES_EQUAL(value->KeepGeneration(), generation + 1);
+        UNIT_ASSERT_VALUES_EQUAL(value->InMemoryGeneration(), generation + 1);
         UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->StickyOwnedBytes(), 0);
         UNIT_ASSERT(
             fixture.Cache->SetCollectionPagesCacheMode(collection, ECacheMode::TryKeepInMemory));
-        UNIT_ASSERT_VALUES_EQUAL(value->KeepGeneration(), generation + 1);
+        UNIT_ASSERT_VALUES_EQUAL(value->InMemoryGeneration(), generation + 1);
         UNIT_ASSERT(MakeFetchReady(pending[0].Fetch(), MakePageData(page.Index())));
         UNIT_ASSERT(TCacheTestAccess::EvictFromHot(*fixture.Cache, page));
         UNIT_ASSERT(TCacheTestAccess::HandleState(*fixture.Cache, page.Index()).IsInMemoryCold());
         UNIT_ASSERT(fixture.Cache->SetCollectionPagesCacheMode(collection, ECacheMode::Sticky));
-        UNIT_ASSERT_VALUES_EQUAL(value->KeepGeneration(), generation + 2);
+        UNIT_ASSERT_VALUES_EQUAL(value->InMemoryGeneration(), generation + 2);
         UNIT_ASSERT(TCacheTestAccess::HandleState(*fixture.Cache, page.Index()).IsInMemoryCold());
         TVector<TTestCachePageRequest> hits;
         hits.emplace_back(
@@ -7963,7 +7969,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         UNIT_ASSERT(hits[0].Page().IsSticky());
         UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->InMemoryOwnedBytes(), 0);
         UNIT_ASSERT(fixture.Cache->SetCollectionPagesCacheMode(collection, ECacheMode::Regular));
-        UNIT_ASSERT_VALUES_EQUAL(value->KeepGeneration(), generation + 2);
+        UNIT_ASSERT_VALUES_EQUAL(value->InMemoryGeneration(), generation + 2);
         UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->StickyOwnedBytes(), 0);
         TVector<TTestCachePageRequest> explicitSticky;
         explicitSticky.emplace_back(
@@ -8014,13 +8020,13 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         UNIT_ASSERT(detached);
         UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->StickyOwnedBytes(), 0);
     }
-    Y_UNIT_TEST(PairedKeepCreditsBoundUniquePendingAndIgnoreSubscribers) {
+    Y_UNIT_TEST(PairedInMemoryCreditsBoundUniquePendingAndIgnoreSubscribers) {
         TFixture fixture;
         const ui64 bytes = 4096 + NActors::TSharedData::OverheadSize;
         const auto collection = CreateModeCollection(
             *fixture.Cache, fixture.Registry, TLogoBlobID(195, 196, 1),
             ECacheMode::TryKeepInMemory);
-        UNIT_ASSERT(ConfigureKeep(*fixture.Cache, bytes));
+        UNIT_ASSERT(ConfigureInMemory(*fixture.Cache, bytes));
         TTestCachePageRef first;
         TTestCachePageRef second;
         auto firstWaiter = MakeIntrusive<TAcquiringPageFetchWaiter>(*fixture.Cache, first);
@@ -8034,10 +8040,10 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         UNIT_ASSERT(requests[1].Status() == ECacheResultStatus::Pending);
         UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->InMemoryOwnedBytes(), bytes);
         UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->InMemoryOwnedPages(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->KeepPendingBytes(), bytes);
+        UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->InMemoryPendingBytes(), bytes);
         const ui64 generation = fixture.Cache->AdmissionGeneration();
         for (ui32 probe = 0; probe < 32; ++probe) {
-            UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->BeginOperation().KeepLoadRoom().Bytes, 0);
+            UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->BeginOperation().InMemoryTierRoom().Bytes, 0);
         }
         UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->InMemoryOwnedBytes(), bytes);
         UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->AdmissionGeneration(), generation);
@@ -8045,17 +8051,17 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         UNIT_ASSERT(MakeFetchReady(requests[0].Fetch(), MakePageData(page.Index())));
         UNIT_ASSERT(firstWaiter->Ready() && secondWaiter->Ready());
         UNIT_ASSERT(first.CacheItem() == second.CacheItem());
-        UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->KeepPendingBytes(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->InMemoryPendingBytes(), 0);
         UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->InMemoryOwnedBytes(), bytes);
     }
 
-    Y_UNIT_TEST(PairedKeepRefusalPreservesOwnedColdLookupUntilRelease) {
+    Y_UNIT_TEST(PairedInMemoryRefusalPreservesOwnedColdLookupUntilRelease) {
         TFixture fixture;
         const ui64 bytes = 4096 + NActors::TSharedData::OverheadSize;
         const auto collection = CreateModeCollection(
             *fixture.Cache, fixture.Registry, TLogoBlobID(195, 196, 2),
             ECacheMode::TryKeepInMemory);
-        UNIT_ASSERT(ConfigureKeep(*fixture.Cache, 2 * bytes));
+        UNIT_ASSERT(ConfigureInMemory(*fixture.Cache, 2 * bytes));
         TTestCachePageRef first;
         TTestCachePageRef second;
         TTestCachePageRef overflow;
@@ -8089,7 +8095,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
             const auto collection = CreateModeCollection(
                 *fixture.Cache, fixture.Registry, TLogoBlobID(195, 196, 3u + fromKeep),
                 fromKeep ? ECacheMode::TryKeepInMemory : ECacheMode::Regular);
-            UNIT_ASSERT(ConfigureKeep(*fixture.Cache, 2 * bytes));
+            UNIT_ASSERT(ConfigureInMemory(*fixture.Cache, 2 * bytes));
             TTestCachePageRef held;
             const auto page = InsertOwnedPage(*fixture.Cache, collection, 0, held);
             UNIT_ASSERT(TCacheTestAccess::EvictFromHot(*fixture.Cache, page));
@@ -8109,12 +8115,12 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         }
     }
 
-    Y_UNIT_TEST(PairedKeepModeOffPreservesColdPageWithZeroKeepBudget) {
+    Y_UNIT_TEST(PairedInMemoryModeOffPreservesColdPageWithZeroInMemoryBudget) {
         for (bool heldDuringModeChange : { false, true }) {
             TFixture fixture;
             constexpr ui32 size = 128;
             const ui64 bytes = size + NActors::TSharedData::OverheadSize;
-            UNIT_ASSERT(ConfigureKeep(*fixture.Cache, 4 * bytes));
+            UNIT_ASSERT(ConfigureInMemory(*fixture.Cache, 4 * bytes));
             const auto collection = CreateModeCollection(
                 *fixture.Cache, fixture.Registry, TLogoBlobID(195, 196, 55u + heldDuringModeChange),
                 ECacheMode::TryKeepInMemory);
@@ -8126,11 +8132,11 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
             }
             UNIT_ASSERT(
                 fixture.Cache->SetCollectionPagesCacheMode(collection, ECacheMode::Regular));
-            UNIT_ASSERT(fixture.Cache->UpdateKeepLimit(0));
+            UNIT_ASSERT(fixture.Cache->UpdateInMemoryLimit(0));
             if (heldDuringModeChange) {
                 held.Drop();
             }
-            UNIT_ASSERT(ConfigureKeep(*fixture.Cache, 0));
+            UNIT_ASSERT(ConfigureInMemory(*fixture.Cache, 0));
             UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->InMemoryOwnedBytes(), 0);
             UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->RetiredBytes(), 0);
             UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->PayloadUsage(), bytes);
@@ -8148,7 +8154,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         const auto collection = CreateModeCollection(
             *fixture.Cache, fixture.Registry, TLogoBlobID(195, 196, 50),
             ECacheMode::TryKeepInMemory);
-        UNIT_ASSERT(ConfigureKeep(*fixture.Cache, 4 * bytes));
+        UNIT_ASSERT(ConfigureInMemory(*fixture.Cache, 4 * bytes));
         TCacheTestAccess::WithSpace(*fixture.Cache, [&](TSpaceOperation& spaceOp) {
             UNIT_ASSERT_VALUES_EQUAL(
                 spaceOp.View().Tiers[ECacheTier::InMemory].MakeColdRing().Capacity(), 1);
@@ -8183,7 +8189,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
                 tier == ECacheTier::InMemory ? ECacheMode::TryKeepInMemory : ECacheMode::Regular;
             const auto collection = CreateModeCollection(
                 *fixture.Cache, fixture.Registry, TLogoBlobID(195, 196, 52), mode);
-            UNIT_ASSERT(ConfigureKeep(*fixture.Cache, 4 * bytes));
+            UNIT_ASSERT(ConfigureInMemory(*fixture.Cache, 4 * bytes));
             TTestCachePageRef held;
             const auto page = InsertOwnedSizedPage(*fixture.Cache, collection, 0, size, 'a', held);
             UNIT_ASSERT(TCacheTestAccess::EvictFromHot(*fixture.Cache, page));
@@ -8252,7 +8258,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         const auto collection = CreateModeCollection(
             *fixture.Cache, fixture.Registry, TLogoBlobID(195, 196, 51),
             ECacheMode::TryKeepInMemory);
-        UNIT_ASSERT(ConfigureKeep(*fixture.Cache, 4 * bytes));
+        UNIT_ASSERT(ConfigureInMemory(*fixture.Cache, 4 * bytes));
         TTestCachePageRef held;
         const auto page = InsertOwnedSizedPage(*fixture.Cache, collection, 0, size, 'a', held);
         UNIT_ASSERT(TCacheTestAccess::EvictFromHot(*fixture.Cache, page));
@@ -8279,7 +8285,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
             constexpr ui32 size = 128;
             const ui64 bytes = size + NActors::TSharedData::OverheadSize;
             UNIT_ASSERT(cache.UpdateSoftLimitOverride(16 * bytes));
-            UNIT_ASSERT(ConfigureKeep(cache, 4 * bytes));
+            UNIT_ASSERT(ConfigureInMemory(cache, 4 * bytes));
             const auto collection = CreateModeCollection(
                 cache, fixture.Registry, TLogoBlobID(195, 199, 1),
                 keep ? ECacheMode::TryKeepInMemory : ECacheMode::Regular);
@@ -8300,13 +8306,13 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         }
     }
 
-    Y_UNIT_TEST(HandleOwnershipKeepsUncreditedKeepPagesFindableUntilLastDrop) {
+    Y_UNIT_TEST(HandleOwnershipKeepsUncreditedInMemoryPagesFindableUntilLastDrop) {
         TFixture fixture;
         auto& cache = *fixture.Cache;
         constexpr ui32 size = 128;
         const ui64 bytes = size + NActors::TSharedData::OverheadSize;
         UNIT_ASSERT(cache.UpdateSoftLimitOverride(16 * bytes));
-        UNIT_ASSERT(ConfigureKeep(cache, 1));
+        UNIT_ASSERT(ConfigureInMemory(cache, 1));
         const auto collection = CreateModeCollection(
             cache, fixture.Registry, TLogoBlobID(195, 199, 2), ECacheMode::TryKeepInMemory);
         TTestCachePageRef first;
@@ -8332,7 +8338,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         constexpr ui32 size = 128;
         const ui64 bytes = size + NActors::TSharedData::OverheadSize;
         UNIT_ASSERT(cache.UpdateSoftLimitOverride(16 * bytes));
-        UNIT_ASSERT(ConfigureKeep(cache, 1));
+        UNIT_ASSERT(ConfigureInMemory(cache, 1));
         const auto collection = CreateModeCollection(
             cache, fixture.Registry, TLogoBlobID(195, 199, 3), ECacheMode::Regular);
         TTestCachePageRef held;
@@ -8357,7 +8363,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         constexpr ui32 size = 128;
         const ui64 bytes = size + NActors::TSharedData::OverheadSize;
         UNIT_ASSERT(cache.UpdateSoftLimitOverride(16 * bytes));
-        UNIT_ASSERT(ConfigureKeep(cache, 1));
+        UNIT_ASSERT(ConfigureInMemory(cache, 1));
         const auto collection = CreateModeCollection(
             cache, fixture.Registry, TLogoBlobID(195, 199, 6), ECacheMode::Regular);
         TTestCachePageRef original;
@@ -8392,7 +8398,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
             constexpr ui32 size = 128;
             const ui64 bytes = size + NActors::TSharedData::OverheadSize;
             UNIT_ASSERT(cache.UpdateSoftLimitOverride(16 * bytes));
-            UNIT_ASSERT(ConfigureKeep(cache, 4 * bytes));
+            UNIT_ASSERT(ConfigureInMemory(cache, 4 * bytes));
             const auto collection = CreateModeCollection(
                 cache, fixture.Registry, TLogoBlobID(195, 199, 4),
                 keep ? ECacheMode::TryKeepInMemory : ECacheMode::Regular);
@@ -8432,7 +8438,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         constexpr ui32 size = 128;
         const ui64 bytes = size + NActors::TSharedData::OverheadSize;
         UNIT_ASSERT(cache.UpdateSoftLimitOverride(16 * bytes));
-        UNIT_ASSERT(ConfigureKeep(cache, 4 * bytes));
+        UNIT_ASSERT(ConfigureInMemory(cache, 4 * bytes));
         const auto collection = CreateModeCollection(
             cache, fixture.Registry, TLogoBlobID(195, 199, 5), ECacheMode::TryKeepInMemory);
         TTestCachePageRef held;
@@ -8467,14 +8473,14 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         UNIT_ASSERT_VALUES_EQUAL(cache.PayloadUsage(), 0);
     }
 
-    Y_UNIT_TEST(PairedKeepColdOverflowPreservesHeldVictim) {
+    Y_UNIT_TEST(PairedInMemoryColdOverflowPreservesHeldVictim) {
         TFixture fixture;
         constexpr ui32 size = 128;
         const ui64 bytes = size + NActors::TSharedData::OverheadSize;
         const auto collection = CreateModeCollection(
             *fixture.Cache, fixture.Registry, TLogoBlobID(195, 196, 5),
             ECacheMode::TryKeepInMemory);
-        UNIT_ASSERT(ConfigureKeep(*fixture.Cache, 4 * bytes));
+        UNIT_ASSERT(ConfigureInMemory(*fixture.Cache, 4 * bytes));
         TTestCachePageRef first;
         const auto a = InsertOwnedSizedPage(*fixture.Cache, collection, 0, size, 'a', first);
         UNIT_ASSERT(TCacheTestAccess::EvictFromHot(*fixture.Cache, a));
@@ -8496,7 +8502,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->PayloadUsage(), 0);
     }
 
-    Y_UNIT_TEST(PairedStickyGrowthImmediatelyLowersForeignKeepAdmission) {
+    Y_UNIT_TEST(PairedStickyGrowthImmediatelyLowersForeignInMemoryAdmission) {
         TFixture fixture(8);
         const ui64 bytes = 4096 + NActors::TSharedData::OverheadSize;
         UNIT_ASSERT(fixture.Cache->UpdateCurrentLimit(100 * bytes));
@@ -8506,7 +8512,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
             ECacheMode::TryKeepInMemory);
         const auto sticky = CreateModeCollection(
             *fixture.Cache, fixture.Registry, TLogoBlobID(195, 196, 7), ECacheMode::Sticky);
-        UNIT_ASSERT(ConfigureKeep(*fixture.Cache, 10 * bytes));
+        UNIT_ASSERT(ConfigureInMemory(*fixture.Cache, 10 * bytes));
         TTestCachePageRef a;
         TTestCachePageRef b;
         const auto ap = InsertOwnedPage(*fixture.Cache, keep, 0, a);
@@ -8518,7 +8524,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
             InsertOwnedPage(*fixture.Cache, sticky, offset, data);
             UNIT_ASSERT(data.IsSticky());
         }
-        UNIT_ASSERT(fixture.Cache->KeepLimit() < bytes);
+        UNIT_ASSERT(fixture.Cache->InMemoryLimit() < bytes);
         TTestCachePageRef refused;
         const auto page = InsertOwnedPage(*fixture.Cache, keep, 2, refused);
         UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->InMemoryOwnedBytes(), 2 * bytes);
@@ -8593,7 +8599,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         }
     }
 
-    Y_UNIT_TEST(PairedPostDeliveryReconciliationPreservesKeepAndStickyOwners) {
+    Y_UNIT_TEST(PairedPostDeliveryReconciliationPreservesInMemoryAndStickyOwners) {
         for (bool sticky : { false, true }) {
             TFixture fixture;
             const auto collection = CreateModeCollection(
@@ -8629,7 +8635,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
                             ctx.Changed =
                                 ctx.Cache.SetCollectionPagesCacheMode(
                                     ctx.Collection, ECacheMode::TryKeepInMemory)
-                                               && ctx.Cache.UpdateKeepLimit(
+                                && ctx.Cache.UpdateInMemoryLimit(
                                     4096 + NActors::TSharedData::OverheadSize);
                             TCacheTestAccess::RouteOwnedPage(ctx.Cache, ctx.Page);
                         }
@@ -8656,7 +8662,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         TFixture fixture;
         const auto collection = CreateModeCollection(
             *fixture.Cache, fixture.Registry, TLogoBlobID(195, 197, 9), ECacheMode::Regular);
-        UNIT_ASSERT(fixture.Cache->UpdateKeepLimit(0));
+        UNIT_ASSERT(fixture.Cache->UpdateInMemoryLimit(0));
         TTestCachePageRef result;
         auto waiter = MakeIntrusive<TAcquiringPageFetchWaiter>(*fixture.Cache, result);
         TTestCachePageRequest request(MakePageLocation(0), waiter);
@@ -8711,7 +8717,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
             for (bool fromKeep : { false, true }) {
                 TFixture fixture;
                 const ui64 bytes = 4096 + NActors::TSharedData::OverheadSize;
-                UNIT_ASSERT(ConfigureKeep(*fixture.Cache, 4 * bytes));
+                UNIT_ASSERT(ConfigureInMemory(*fixture.Cache, 4 * bytes));
                 const auto collection = CreateModeCollection(
                     *fixture.Cache, fixture.Registry,
                     TLogoBlobID(195, 198, 1u + releasing * 2 + fromKeep),
@@ -8755,7 +8761,8 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
                 gate.Slots[0].Release();
                 observer.Join();
                 first.Drop();
-                const ECacheTier destination = fromKeep ? ECacheTier::Regular : ECacheTier::InMemory;
+                const ECacheTier destination =
+                    fromKeep ? ECacheTier::Regular : ECacheTier::InMemory;
                 UNIT_ASSERT(
                     TCacheTestAccess::HandleState(*cache, page.Index()).IsHotInTier(destination));
                 const bool queued = TCacheTestAccess::WithSpace(*cache, [&](auto& op) {
@@ -8783,10 +8790,10 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         }
     }
 
-    Y_UNIT_TEST(PairedGlobalColdReclaimPrioritizesRegularThenKeep) {
+    Y_UNIT_TEST(PairedGlobalColdReclaimPrioritizesRegularThenInMemory) {
         TFixture fixture;
         const ui64 bytes = 4096 + NActors::TSharedData::OverheadSize;
-        UNIT_ASSERT(ConfigureKeep(*fixture.Cache, 3 * bytes));
+        UNIT_ASSERT(ConfigureInMemory(*fixture.Cache, 3 * bytes));
         const auto regular = CreateModeCollection(
             *fixture.Cache, fixture.Registry, TLogoBlobID(195, 198, 5), ECacheMode::Regular);
         const auto keep = CreateModeCollection(
@@ -8812,7 +8819,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         TFixture fixture(8);
         const ui64 largePageBytes = 4096 + NActors::TSharedData::OverheadSize;
         UNIT_ASSERT(fixture.Cache->UpdateSoftLimitOverride(32 * largePageBytes));
-        UNIT_ASSERT(ConfigureKeep(*fixture.Cache, 4 * largePageBytes));
+        UNIT_ASSERT(ConfigureInMemory(*fixture.Cache, 4 * largePageBytes));
         const auto keep = CreateModeCollection(
             *fixture.Cache, fixture.Registry, TLogoBlobID(195, 198, 7),
             ECacheMode::TryKeepInMemory);
@@ -8848,12 +8855,12 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
             pages.push_back(page);
         }
         UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->HotPages(), count);
-        UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->KeepColdPages(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->InMemoryColdPages(), 0);
         UNIT_ASSERT(fixture.Cache->SetCollectionPagesCacheMode(other, ECacheMode::TryKeepInMemory));
         for (ui32 step = 0; step < 4096 && fixture.Cache->RunMaintenance(); ++step) {
         }
         UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->HotPages(), count);
-        UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->KeepColdPages(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->InMemoryColdPages(), 0);
         UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->InMemoryOwnedPages(), count);
         for (auto page : pages) {
             UNIT_ASSERT(
@@ -8862,11 +8869,11 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         }
     }
 
-    Y_UNIT_TEST(PairedKeepLimitRefreshDoesNotInspectResidentModes) {
+    Y_UNIT_TEST(PairedInMemoryLimitRefreshDoesNotInspectResidentModes) {
         TFixture fixture(8);
         const ui64 bytes = 4096 + NActors::TSharedData::OverheadSize;
         UNIT_ASSERT(fixture.Cache->UpdateSoftLimitOverride(10 * bytes));
-        UNIT_ASSERT(ConfigureKeep(*fixture.Cache, 3 * bytes));
+        UNIT_ASSERT(ConfigureInMemory(*fixture.Cache, 3 * bytes));
         const auto collection = CreateModeCollection(
             *fixture.Cache, fixture.Registry, TLogoBlobID(195, 198, 9),
             ECacheMode::TryKeepInMemory);
@@ -8875,7 +8882,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         const auto page = InsertReadyPage(*fixture.Cache, TCacheKey::Page(collection, 0));
         UNIT_ASSERT(TCacheTestAccess::EvictFromHot(*fixture.Cache, page));
         const ui32 membership = TCacheTestAccess::ColdVersion(*fixture.Cache, page.Index());
-        UNIT_ASSERT(ConfigureKeep(*fixture.Cache, 4 * bytes));
+        UNIT_ASSERT(ConfigureInMemory(*fixture.Cache, 4 * bytes));
         UNIT_ASSERT_VALUES_EQUAL(
             TCacheTestAccess::ColdVersion(*fixture.Cache, page.Index()), membership);
         UNIT_ASSERT(TCacheTestAccess::HandleState(*fixture.Cache, page.Index()).IsInMemoryCold());
@@ -8886,7 +8893,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         TFixture fixture(8);
         const ui64 bytes = 4096 + NActors::TSharedData::OverheadSize;
         UNIT_ASSERT(fixture.Cache->UpdateSoftLimitOverride(32 * bytes));
-        UNIT_ASSERT(ConfigureKeep(*fixture.Cache, 4 * bytes));
+        UNIT_ASSERT(ConfigureInMemory(*fixture.Cache, 4 * bytes));
         const auto collection = CreateModeCollection(
             *fixture.Cache, fixture.Registry, TLogoBlobID(195, 198, 11),
             ECacheMode::TryKeepInMemory);
@@ -8979,7 +8986,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         const auto collection = CreateModeCollection(
             *fixture.Cache, fixture.Registry, TLogoBlobID(195, 196, 8),
             ECacheMode::TryKeepInMemory);
-        UNIT_ASSERT(ConfigureKeep(*fixture.Cache, 2 * bytes));
+        UNIT_ASSERT(ConfigureInMemory(*fixture.Cache, 2 * bytes));
         TTestCachePageRef held;
         const auto page = InsertOwnedPage(*fixture.Cache, collection, 0, held);
         UNIT_ASSERT(TCacheTestAccess::EvictFromHot(*fixture.Cache, page));
@@ -8989,7 +8996,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         UNIT_ASSERT(fixture.Cache->FindOrInsertBatch(collection, { &request, 1 }));
         UNIT_ASSERT(request.Status() == ECacheResultStatus::Inserted);
         UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->InMemoryOwnedBytes(), 2 * bytes);
-        UNIT_ASSERT(fixture.Cache->UpdateKeepLimit(0));
+        UNIT_ASSERT(fixture.Cache->UpdateInMemoryLimit(0));
         const auto pending = request.Fetch().CacheItem();
         UNIT_ASSERT(MakeFetchReady(request.Fetch(), MakePageData(pending.Index())));
         UNIT_ASSERT(waiter->Ready());
@@ -10083,7 +10090,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
             UNIT_ASSERT_VALUES_EQUAL(cache->Collections(), 0);
         }
     }
-    Y_UNIT_TEST(KeepAccountingFollowsShadowSelectionAcrossReclaim) {
+    Y_UNIT_TEST(InMemoryAccountingFollowsShadowSelectionAcrossReclaim) {
         TFixture fixture;
         const TCollectionLocation location{ .Id = TLogoBlobID(15, 17, 19) };
         TIntrusiveConstPtr<NPageCollection::IPageCollection> source =
@@ -10143,11 +10150,11 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         UNIT_ASSERT_VALUES_EQUAL(owner->InMemoryEligibleReadyBytes(), 0);
     }
 
-    Y_UNIT_TEST(KeepAggregatesIncludeModeChangeDuringPagePublication) {
+    Y_UNIT_TEST(InMemoryAggregatesIncludeModeChangeDuringPagePublication) {
         for (bool initiallyKeep : { false, true }) {
             TFixture fixture;
             UNIT_ASSERT(
-                ConfigureKeep(*fixture.Cache, 4 * (4096 + NActors::TSharedData::OverheadSize)));
+                ConfigureInMemory(*fixture.Cache, 4 * (4096 + NActors::TSharedData::OverheadSize)));
             const TLogoBlobID id(16, 18, 20);
             const auto collection = AllocateCollection(*fixture.Cache, TCacheKey::Collection(id));
             UNIT_ASSERT(collection);
@@ -10165,7 +10172,8 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
                 == ECacheResultStatus::Inserted);
             const auto page = fetch.CacheItem();
             TCacheGate gate;
-            gate.Slots[0].Arm(ECacheHookPoint::BeforeKeepBytesPublished, collection.CacheItem());
+            gate.Slots[0].Arm(
+                ECacheHookPoint::BeforeInMemoryEligibleBytesPublished, collection.CacheItem());
             TCacheHookGuard guard(*fixture.Cache, gate.Hooks);
             bool ready = false;
             TGateThread publisher(gate, [&] {
@@ -11120,7 +11128,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         }
     }
 
-    Y_UNIT_TEST(OldViewReclaimsHighColdAndKeepColdPages) {
+    Y_UNIT_TEST(OldViewReclaimsHighColdAndInMemoryColdPages) {
         enum class ECase {
             Cold,
             InMemoryCold,
@@ -11188,7 +11196,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
                     collection, keep ? ECacheMode::TryKeepInMemory : ECacheMode::Regular));
                 const ui64 bytes = 4096 + NActors::TSharedData::OverheadSize;
                 if (keep) {
-                    UNIT_ASSERT(fixture.Cache->UpdateKeepLimit(4 * bytes));
+                    UNIT_ASSERT(fixture.Cache->UpdateInMemoryLimit(4 * bytes));
                 }
 
                 const TCacheKey key = TCacheKey::Page(collection, 1);
@@ -11206,10 +11214,11 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
                     found.Ref.Drop();
                     UNIT_ASSERT(TCacheTestAccess::EvictFromHot(*fixture.Cache, page));
                     UNIT_ASSERT(
-                        TCacheTestAccess::HandleState(*fixture.Cache, page.Index()).IsInMemoryCold());
+                        TCacheTestAccess::HandleState(*fixture.Cache, page.Index())
+                            .IsInMemoryCold());
                     UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->InMemoryOwnedBytes(), bytes);
                     if (scenario == ECase::InMemoryCold) {
-                        UNIT_ASSERT(TCacheTestAccess::ReclaimKeepCold(*fixture.Cache, oldOp));
+                        UNIT_ASSERT(TCacheTestAccess::ReclaimInMemoryCold(*fixture.Cache, oldOp));
                     } else {
                         UNIT_ASSERT(
                             TCacheTestAccess::RetierColdToRegular(
@@ -12108,7 +12117,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         {
             UNIT_ASSERT(TryCalculateCacheFootprint(addressBits - 1, 4096, 0, 2, Target));
             if (mode == ECacheMode::TryKeepInMemory) {
-                UNIT_ASSERT(ConfigureKeep(*Cache, 4096));
+                UNIT_ASSERT(ConfigureInMemory(*Cache, 4096));
             }
             // Exhaust unpublished candidates to place metadata high and recycle all other handles low-first
             TVector<TCollectionCacheItem> candidates;
@@ -12311,7 +12320,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         }
     }
 
-    Y_UNIT_TEST(DetachedHighKeepCollectionReclaimsItsDependenciesBeforeShrink) {
+    Y_UNIT_TEST(DetachedHighInMemoryCollectionReclaimsItsDependenciesBeforeShrink) {
         TShrinkDependencyFixture fixture(6, ECacheMode::TryKeepInMemory);
         TTestCachePageRef owner;
         const auto page = fixture.AddPage(0, owner);
@@ -12342,7 +12351,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
     Y_UNIT_TEST(DetachedHighCollectionParksForRealOwnersBeforeShrink) {
         for (bool metadataOwner : { false, true }) {
             TShrinkDependencyFixture fixture;
-            UNIT_ASSERT(ConfigureKeep(*fixture.Cache, 4096));
+            UNIT_ASSERT(ConfigureInMemory(*fixture.Cache, 4096));
             TTestCachePageRef pageOwner;
             const auto page = fixture.AddPage(0, pageOwner);
             if (metadataOwner) {
@@ -13031,7 +13040,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         for (bool keep : { false, true }) {
             TFixture fixture;
             auto& cache = *fixture.Cache;
-            UNIT_ASSERT(ConfigureKeep(cache, 64_KB));
+            UNIT_ASSERT(ConfigureInMemory(cache, 64_KB));
             const auto collection = CreateModeCollection(
                 cache, fixture.Registry, TLogoBlobID(541, 542, 1),
                 keep ? ECacheMode::TryKeepInMemory : ECacheMode::Regular);
@@ -13448,7 +13457,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         constexpr ui32 size = 128;
         constexpr ui64 bytes = size + NActors::TSharedData::OverheadSize;
         constexpr ui64 limit = 16 * bytes;
-        UNIT_ASSERT(ConfigureKeep(*fixture.Cache, limit));
+        UNIT_ASSERT(ConfigureInMemory(*fixture.Cache, limit));
         const auto collection = CreateModeCollection(
             *fixture.Cache, fixture.Registry, TLogoBlobID(195, 196, 58),
             ECacheMode::TryKeepInMemory);
@@ -13460,13 +13469,13 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         UNIT_ASSERT(fixture.Cache->FindOrInsertBatch(collection, requests));
         TVector<TInMemoryReservation> speculative;
         for (ui32 index = 0; index < 3; ++index) {
-            auto candidate = TCacheTestAccess::ReserveKeepCandidate(*fixture.Cache, bytes);
+            auto candidate = TCacheTestAccess::ReserveInMemoryCandidate(*fixture.Cache, bytes);
             UNIT_ASSERT(candidate);
             speculative.push_back(std::move(candidate));
         }
         const auto first = requests.front().Fetch().CacheItem();
         UNIT_ASSERT(MakeFetchReady(requests.front().Fetch(), MakePageData(first.Index(), size)));
-        UNIT_ASSERT(ConfigureKeep(*fixture.Cache, limit));
+        UNIT_ASSERT(ConfigureInMemory(*fixture.Cache, limit));
         TCacheTestAccess::WithSpace(*fixture.Cache, [&](TSpaceOperation& op) {
             const auto& tiers = op.View().Tiers;
             UNIT_ASSERT_VALUES_EQUAL(tiers[ECacheTier::InMemory].ColdStorage.SlotCount, 4);
@@ -13476,17 +13485,17 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
                 fixture.Capacity.HandleCount());
         });
         UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->InMemoryOwnedPages(), 7);
-        UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->KeepPendingBytes(), 3 * bytes);
-        UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->KeepLimit(), limit);
+        UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->InMemoryPendingBytes(), 3 * bytes);
+        UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->InMemoryLimit(), limit);
         speculative.clear();
         for (ui32 index = 1; index < requests.size(); ++index) {
             const auto page = requests[index].Fetch().CacheItem();
             UNIT_ASSERT(MakeFetchReady(requests[index].Fetch(), MakePageData(page.Index(), size)));
         }
-        UNIT_ASSERT(ConfigureKeep(*fixture.Cache, limit));
+        UNIT_ASSERT(ConfigureInMemory(*fixture.Cache, limit));
         UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->InMemoryOwnedPages(), 4);
-        UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->KeepPendingBytes(), 0);
-        UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->KeepLimit(), limit);
+        UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->InMemoryPendingBytes(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->InMemoryLimit(), limit);
         UNIT_ASSERT_VALUES_EQUAL(
             fixture.Cache->TargetHandleCount(), fixture.Capacity.HandleCount());
         for (ui32 offset = 0; offset < requests.size(); ++offset) {
@@ -13498,11 +13507,12 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
 
     Y_UNIT_TEST(PairedActiveHotMinimaShareTheExistingBudget) {
         constexpr auto production = CachePolicyFor<TProdTraits>.HotMinimums(true);
-        static_assert(production[ECacheTier::Regular] == 64 && production[ECacheTier::InMemory] == 64);
+        static_assert(
+            production[ECacheTier::Regular] == 64 && production[ECacheTier::InMemory] == 64);
         TFixture fixture(8);
         const ui64 handles = fixture.Cache->TargetHandleCount();
         const ui64 slots = fixture.Capacity.HotSlotCount();
-        UNIT_ASSERT(ConfigureKeep(*fixture.Cache, 1));
+        UNIT_ASSERT(ConfigureInMemory(*fixture.Cache, 1));
         TCacheTestAccess::WithSpace(*fixture.Cache, [&](TSpaceOperation& op) {
             const auto& tiers = op.View().Tiers;
             UNIT_ASSERT_VALUES_EQUAL(
@@ -13514,14 +13524,15 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         TCacheTestAccess::ShrinkHotToMinimum(*fixture.Cache);
         UNIT_ASSERT_VALUES_EQUAL(TCacheTestAccess::EffectiveHotSlots(*fixture.Cache), 8);
         TCacheTestAccess::WithSpace(*fixture.Cache, [&](TSpaceOperation& op) {
-            UNIT_ASSERT_VALUES_EQUAL(op.View().Tiers[ECacheTier::InMemory].EffectiveHotSlotCount(), 7);
+            UNIT_ASSERT_VALUES_EQUAL(
+                op.View().Tiers[ECacheTier::InMemory].EffectiveHotSlotCount(), 7);
         });
         UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->TargetHandleCount(), handles);
-        UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->KeepLimit(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->InMemoryLimit(), 1);
         UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->InMemoryOwnedPages(), 0);
         UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->PayloadUsage(), 0);
 
-        UNIT_ASSERT(ConfigureKeep(*fixture.Cache, 0));
+        UNIT_ASSERT(ConfigureInMemory(*fixture.Cache, 0));
         TCacheTestAccess::ShrinkHotToMinimum(*fixture.Cache);
         UNIT_ASSERT_VALUES_EQUAL(TCacheTestAccess::EffectiveHotSlots(*fixture.Cache), 15);
         TCacheTestAccess::WithSpace(*fixture.Cache, [&](TSpaceOperation& op) {
@@ -13530,10 +13541,10 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         });
     }
 
-    Y_UNIT_TEST(PairedPendingKeepCreditRetainsTheActiveHotMinimum) {
+    Y_UNIT_TEST(PairedPendingInMemoryCreditRetainsTheActiveHotMinimum) {
         TFixture fixture(8);
         const ui64 bytes = 4096 + NActors::TSharedData::OverheadSize;
-        UNIT_ASSERT(ConfigureKeep(*fixture.Cache, 2 * bytes));
+        UNIT_ASSERT(ConfigureInMemory(*fixture.Cache, 2 * bytes));
         const auto collection = CreateModeCollection(
             *fixture.Cache, fixture.Registry, TLogoBlobID(195, 196, 57),
             ECacheMode::TryKeepInMemory);
@@ -13541,15 +13552,15 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         UNIT_ASSERT(fixture.Cache->FindOrInsertBatch(collection, { &request, 1 }));
         UNIT_ASSERT(request.Status() == ECacheResultStatus::Inserted);
         UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->InMemoryOwnedPages(), 1);
-        UNIT_ASSERT(ConfigureKeep(*fixture.Cache, 0));
+        UNIT_ASSERT(ConfigureInMemory(*fixture.Cache, 0));
         TCacheTestAccess::WithSpace(*fixture.Cache, [&](TSpaceOperation& op) {
             UNIT_ASSERT(op.View().Tiers[ECacheTier::InMemory].HotStorage.SlotCount >= 7);
         });
-        UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->KeepLimit(), 0);
-        UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->KeepPendingBytes(), bytes);
+        UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->InMemoryLimit(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->InMemoryPendingBytes(), bytes);
         UNIT_ASSERT(FailFetch(request.Fetch()));
         UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->InMemoryOwnedPages(), 0);
-        UNIT_ASSERT(ConfigureKeep(*fixture.Cache, 0));
+        UNIT_ASSERT(ConfigureInMemory(*fixture.Cache, 0));
         TCacheTestAccess::WithSpace(*fixture.Cache, [&](TSpaceOperation& op) {
             UNIT_ASSERT_VALUES_EQUAL(
                 op.View().Tiers[ECacheTier::InMemory].HotStorage.SlotCount, HotLevelCount);
@@ -13561,8 +13572,8 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         TCacheCapacityConfig smaller;
         UNIT_ASSERT(TryCalculateCacheFootprint(8, 4096, 0, 8, smaller));
         const auto before = fixture.Space->CurrentConfiguration().Tiers;
-        UNIT_ASSERT(ConfigureKeep(*fixture.Cache, 0));
-        UNIT_ASSERT(fixture.Cache->UpdateKeepLimit(1));
+        UNIT_ASSERT(ConfigureInMemory(*fixture.Cache, 0));
+        UNIT_ASSERT(fixture.Cache->UpdateInMemoryLimit(1));
         UNIT_ASSERT(fixture.Cache->UpdateCurrentLimit(smaller.Limit));
         UNIT_ASSERT(fixture.Cache->UpdateHardLimit(smaller.Limit));
         const auto& transition = TCacheTestAccess::CapacityTransition(*fixture.Cache);
@@ -13570,8 +13581,9 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         const auto& intermediate = transition.TargetConfiguration().Tiers;
         UNIT_ASSERT(
             intermediate[ECacheTier::Regular].HotSlots <= before[ECacheTier::Regular].HotSlots);
-        UNIT_ASSERT(intermediate[ECacheTier::InMemory].HotSlots <= before[ECacheTier::InMemory].HotSlots);
-        UNIT_ASSERT(ConfigureKeep(*fixture.Cache, 1));
+        UNIT_ASSERT(
+            intermediate[ECacheTier::InMemory].HotSlots <= before[ECacheTier::InMemory].HotSlots);
+        UNIT_ASSERT(ConfigureInMemory(*fixture.Cache, 1));
         UNIT_ASSERT_VALUES_EQUAL(
             TCacheTestAccess::HandleCount(*fixture.Cache), smaller.HandleCount());
         TCacheTestAccess::WithSpace(*fixture.Cache, [&](TSpaceOperation& op) {
@@ -13647,10 +13659,10 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->HotPages(), 0);
         UNIT_ASSERT(TCacheTestAccess::HandleState(*fixture.Cache, page.Index()).IsCold());
     }
-    Y_UNIT_TEST(StickyBytesAreExcludedFromHotColdAndKeepBudgets) {
+    Y_UNIT_TEST(StickyBytesAreExcludedFromHotColdAndInMemoryBudgets) {
         TFixture fixture;
         const ui64 bytes = 4096 + NActors::TSharedData::OverheadSize;
-        UNIT_ASSERT(fixture.Cache->UpdateKeepLimit(20 * bytes));
+        UNIT_ASSERT(fixture.Cache->UpdateInMemoryLimit(20 * bytes));
         const TLogoBlobID id(95, 96, 120);
         const auto collection = AllocateCollection(*fixture.Cache, TCacheKey::Collection(id));
         UNIT_ASSERT(
@@ -13664,24 +13676,24 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         }
         UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->StickyBytes(), 4 * bytes);
         UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->EvictableByteBudget(), 16 * bytes);
-        UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->KeepLimit(), 16 * bytes);
+        UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->InMemoryLimit(), 16 * bytes);
         fixture.Cache->EnforceCurrentLimit();
         const auto [minimum, growth] = TCacheTestAccess::ColdByteWatermarks(*fixture.Cache);
         UNIT_ASSERT_VALUES_EQUAL(minimum, (16 * bytes + 4) / 5);
         UNIT_ASSERT_VALUES_EQUAL(growth, (16 * bytes * 3 + 9) / 10);
         UNIT_ASSERT(fixture.Cache->UpdateSoftLimitOverride(3 * bytes + metadata));
         UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->EvictableByteBudget(), 0);
-        UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->KeepLimit(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->InMemoryLimit(), 0);
         UNIT_ASSERT(fixture.Cache->UpdateSoftLimitOverride(20 * bytes + metadata));
         UNIT_ASSERT(fixture.Cache->SetCollectionPagesCacheMode(collection, ECacheMode::Regular));
         UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->EvictableByteBudget(), 20 * bytes);
-        UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->KeepLimit(), 20 * bytes);
+        UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->InMemoryLimit(), 20 * bytes);
         UNIT_ASSERT(fixture.Cache->UpdateSoftLimitOverride(0));
         UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->EvictableByteBudget(), 0);
-        UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->KeepLimit(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->InMemoryLimit(), 0);
     }
 
-    Y_UNIT_TEST(KeepCanUseTheFullEvictableBudget) {
+    Y_UNIT_TEST(InMemoryCanUseTheFullEvictableBudget) {
         TFixture fixture(8);
         auto& cache = *fixture.Cache;
         const auto collection = CreateModeCollection(
@@ -13689,8 +13701,8 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         constexpr ui64 budget = 2 * (4096 + NActors::TSharedData::OverheadSize);
         UNIT_ASSERT(cache.UpdateSoftLimitOverride(budget + cache.MetadataBytes()));
         UNIT_ASSERT_VALUES_EQUAL(cache.EvictableByteBudget(), budget);
-        UNIT_ASSERT(ConfigureKeep(cache, budget));
-        UNIT_ASSERT_VALUES_EQUAL(cache.KeepLimit(), budget);
+        UNIT_ASSERT(ConfigureInMemory(cache, budget));
+        UNIT_ASSERT_VALUES_EQUAL(cache.InMemoryLimit(), budget);
         TCacheTestAccess::WithSpace(cache, [&](TSpaceOperation& spaceOp) {
             const auto& view = spaceOp.View();
             UNIT_ASSERT_VALUES_EQUAL(view.Tiers[ECacheTier::Regular].ColdStorage.SlotCount, 1);
@@ -14141,7 +14153,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
             TCacheTestAccess::ColdVersion(*fixture.Cache, replacement.Index()), membership);
     }
 
-    Y_UNIT_TEST(KeepColdPhysicalOccupancyIncludesStaleWords) {
+    Y_UNIT_TEST(InMemoryColdPhysicalOccupancyIncludesStaleWords) {
         TFixture fixture;
         const TLogoBlobID id(95, 96, 127);
         const auto collection = AllocateCollection(*fixture.Cache, TCacheKey::Collection(id));
@@ -14150,7 +14162,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
                 *fixture.Cache, fixture.Registry, collection, MakeCollection(id)));
         UNIT_ASSERT(
             fixture.Cache->SetCollectionPagesCacheMode(collection, ECacheMode::TryKeepInMemory));
-        UNIT_ASSERT(fixture.Cache->UpdateKeepLimit(2 * TColdPoolFixture::PageBytes));
+        UNIT_ASSERT(fixture.Cache->UpdateInMemoryLimit(2 * TColdPoolFixture::PageBytes));
         const auto key = TCacheKey::Page(collection, 0);
         const auto page = InsertReadyPage(*fixture.Cache, key);
         UNIT_ASSERT(TCacheTestAccess::EvictFromHot(*fixture.Cache, page));
@@ -14163,7 +14175,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         UNIT_ASSERT_VALUES_EQUAL(
             TCacheTestAccess::ColdEntries(*fixture.Cache, ECacheTier::InMemory), 1);
         TCacheTestAccess::WithSpace(*fixture.Cache, [&](TSpaceOperation& op) {
-            TCacheTestAccess::ReclaimKeepCold(*fixture.Cache, op);
+            TCacheTestAccess::ReclaimInMemoryCold(*fixture.Cache, op);
         });
         UNIT_ASSERT_VALUES_EQUAL(
             TCacheTestAccess::ColdEntries(*fixture.Cache, ECacheTier::InMemory), 0);
@@ -14213,7 +14225,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         UNIT_ASSERT(cache->Find(fixture.Regular, 0, other) == ECacheResultStatus::Miss);
     }
 
-    Y_UNIT_TEST(CurrentPressureReclaimsOrdinaryColdBeforeProtectedKeep) {
+    Y_UNIT_TEST(CurrentPressureReclaimsOrdinaryColdBeforeProtectedInMemory) {
         TColdPoolFixture fixture;
         auto first = fixture.Fetch(0);
         const auto firstItem = first.CacheItem();
@@ -14387,7 +14399,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->ColdBytes(), 0);
         UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->RetainedBytes(), 0);
     }
-    Y_UNIT_TEST(ColdOutsideSoftRegularDataDoesNotCreateSoftPressureOnKeep) {
+    Y_UNIT_TEST(ColdOutsideSoftRegularDataDoesNotCreateSoftPressureOnInMemory) {
         TFixture fixture;
         TCacheTestAccess::ShrinkHotToMinimum(*fixture.Cache);
         const ui64 bytes = 4096 + NActors::TSharedData::OverheadSize;
@@ -14397,7 +14409,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
             TCacheTestAccess::MakeReady(
                 *fixture.Cache, fixture.Registry, keep, MakeCollection(keepId)));
         UNIT_ASSERT(fixture.Cache->SetCollectionPagesCacheMode(keep, ECacheMode::TryKeepInMemory));
-        UNIT_ASSERT(ConfigureKeep(*fixture.Cache, 2 * bytes));
+        UNIT_ASSERT(ConfigureInMemory(*fixture.Cache, 2 * bytes));
         const auto kept = InsertReadyPage(*fixture.Cache, TCacheKey::Page(keep, 0));
         UNIT_ASSERT(TCacheTestAccess::EvictFromHot(*fixture.Cache, kept));
         const TLogoBlobID regularId(95, 96, 115);
@@ -14433,7 +14445,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->RetainedBytes(), 10 * bytes);
         UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->ColdReclaimableBytes(), 2 * bytes);
     }
-    Y_UNIT_TEST(ColdOutsideSoftPagePromotesAfterCollectionBecomesKeepOrSticky) {
+    Y_UNIT_TEST(ColdOutsideSoftPagePromotesAfterCollectionBecomesInMemoryOrSticky) {
         for (ECacheMode mode : { ECacheMode::TryKeepInMemory, ECacheMode::Sticky }) {
             TFixture fixture;
             const ui64 bytes = 4096 + NActors::TSharedData::OverheadSize;
@@ -14455,7 +14467,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
             UNIT_ASSERT(waiter->Ready());
             if (mode == ECacheMode::TryKeepInMemory) {
                 UNIT_ASSERT(fixture.Cache->UpdateSoftLimitOverride(10 * bytes));
-                UNIT_ASSERT(ConfigureKeep(*fixture.Cache, bytes));
+                UNIT_ASSERT(ConfigureInMemory(*fixture.Cache, bytes));
             }
             UNIT_ASSERT(fixture.Cache->SetCollectionPagesCacheMode(collection, mode));
             TVector<TTestCachePageRequest> hits;
@@ -14547,7 +14559,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         TTestCachePageRef missing;
         UNIT_ASSERT(fixture.Cache->Find(collection, 1, missing) == ECacheResultStatus::Miss);
     }
-    Y_UNIT_TEST(KeepColdRemainsProtectedWhenPhysicalHeadroomAllowsHotGrowth) {
+    Y_UNIT_TEST(InMemoryColdRemainsProtectedWhenPhysicalHeadroomAllowsHotGrowth) {
         TFixture fixture;
         const ui64 bytes = 4096 + NActors::TSharedData::OverheadSize;
         TCacheTestAccess::ShrinkHotToMinimum(*fixture.Cache);
@@ -14559,7 +14571,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
                 *fixture.Cache, fixture.Registry, collection, MakeCollection(id)));
         UNIT_ASSERT(
             fixture.Cache->SetCollectionPagesCacheMode(collection, ECacheMode::TryKeepInMemory));
-        UNIT_ASSERT(ConfigureKeep(*fixture.Cache, 5 * bytes));
+        UNIT_ASSERT(ConfigureInMemory(*fixture.Cache, 5 * bytes));
         TVector<TPageCacheItem> keep;
         for (ui32 offset = 0; offset < 4; ++offset) {
             keep.push_back(InsertReadyPage(*fixture.Cache, TCacheKey::Page(collection, offset)));
@@ -14574,19 +14586,20 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
             fixture.Cache->EnforceCurrentLimit();
         }
         UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->ColdReclaimableItems(), 4);
-        UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->KeepLimit(), 5 * bytes);
+        UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->InMemoryLimit(), 5 * bytes);
         UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->InMemoryOwnedBytes(), 4 * bytes);
         UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->RetainedBytes(), 4 * bytes);
         UNIT_ASSERT(TCacheTestAccess::EffectiveHotSlots(*fixture.Cache) >= minimum);
         for (const auto page : keep) {
-            UNIT_ASSERT(TCacheTestAccess::HandleState(*fixture.Cache, page.Index()).IsInMemoryCold());
+            UNIT_ASSERT(
+                TCacheTestAccess::HandleState(*fixture.Cache, page.Index()).IsInMemoryCold());
         }
     }
-    Y_UNIT_TEST(KeepCapReductionConvergesAcrossBoundedFifoBatches) {
+    Y_UNIT_TEST(InMemoryCapReductionConvergesAcrossBoundedFifoBatches) {
         TFixture fixture(10);
         const ui64 bytes = 4096 + NActors::TSharedData::OverheadSize;
         UNIT_ASSERT(fixture.Cache->UpdateSoftLimitOverride(10 * bytes));
-        ConfigureKeep(*fixture.Cache, 3 * bytes);
+        ConfigureInMemory(*fixture.Cache, 3 * bytes);
         const auto collection = CreateModeCollection(
             *fixture.Cache, fixture.Registry, TLogoBlobID(95, 96, 112),
             ECacheMode::TryKeepInMemory);
@@ -14597,17 +14610,17 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         }
         UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->InMemoryOwnedBytes(), 3 * bytes);
         UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->RetainedBytes(), 0);
-        UNIT_ASSERT(fixture.Cache->UpdateKeepLimit(bytes));
+        UNIT_ASSERT(fixture.Cache->UpdateInMemoryLimit(bytes));
         for (ui32 step = 0; step < 8192 && fixture.Cache->InMemoryOwnedBytes() > bytes; ++step) {
             fixture.Cache->RunMaintenance();
         }
-        UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->KeepLimit(), bytes);
+        UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->InMemoryLimit(), bytes);
         UNIT_ASSERT_LE(fixture.Cache->InMemoryOwnedBytes(), bytes);
         UNIT_ASSERT(TCacheTestAccess::HandleState(*fixture.Cache, pages.front().Index()).IsFree());
         UNIT_ASSERT_LE(fixture.Cache->PayloadUsage(), bytes);
     }
 
-    Y_UNIT_TEST(OrdinaryColdRemainsCachedDespiteKeepPressureWhileCurrentLimitFits) {
+    Y_UNIT_TEST(OrdinaryColdRemainsCachedDespiteInMemoryPressureWhileCurrentLimitFits) {
         for (bool pressure : { false, true }) {
             for (bool held : { false, true }) {
                 TFixture fixture;
@@ -14621,7 +14634,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
                         *fixture.Cache, fixture.Registry, collection, MakeCollection(id)));
                 UNIT_ASSERT(fixture.Cache->SetCollectionPagesCacheMode(
                     collection, ECacheMode::TryKeepInMemory));
-                UNIT_ASSERT(ConfigureKeep(*fixture.Cache, 4 * bytes));
+                UNIT_ASSERT(ConfigureInMemory(*fixture.Cache, 4 * bytes));
                 TPageCacheItem ordinary;
                 const auto regular = MakeCollectionCacheItem(523, 524);
                 for (ui32 offset = 0; offset < 4; ++offset) {
@@ -14640,8 +14653,9 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
                 UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->RetentionLimit(), 10 * bytes);
                 UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->InMemoryOwnedBytes(), 4 * bytes);
                 if (pressure) {
-                    UNIT_ASSERT(fixture.Cache->UpdateKeepLimit(3 * bytes));
-                    UNIT_ASSERT(fixture.Cache->InMemoryOwnedBytes() > fixture.Cache->KeepLimit());
+                    UNIT_ASSERT(fixture.Cache->UpdateInMemoryLimit(3 * bytes));
+                    UNIT_ASSERT(
+                        fixture.Cache->InMemoryOwnedBytes() > fixture.Cache->InMemoryLimit());
                 }
                 UNIT_ASSERT(TCacheTestAccess::TryReserve(*fixture.Cache, 1));
                 const ui64 entries = fixture.Cache->ColdRingEntries();
@@ -14663,7 +14677,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
             }
         }
     }
-    Y_UNIT_TEST(KeepColdProvidesHandlesUnderSlotPressureWithoutChangingItsCap) {
+    Y_UNIT_TEST(InMemoryColdProvidesHandlesUnderSlotPressureWithoutChangingItsCap) {
         TFixture fixture(6, 8, 8, ui64(1) << 20);
         const ui64 bytes = 4096 + NActors::TSharedData::OverheadSize;
         UNIT_ASSERT(fixture.Cache->UpdateSoftLimitOverride(92 * bytes));
@@ -14685,7 +14699,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
                 TCacheTestAccess::MakeReadyPage(*fixture.Cache, page, MakePageData(page.Index())));
             sticky.push_back(page);
         }
-        UNIT_ASSERT(ConfigureKeep(*fixture.Cache, 24 * bytes));
+        UNIT_ASSERT(ConfigureInMemory(*fixture.Cache, 24 * bytes));
         TVector<TPageCacheItem> keep;
         for (ui32 offset = 0; offset < 24; ++offset) {
             keep.push_back(InsertReadyPage(*fixture.Cache, TCacheKey::Page(collection, offset)));
@@ -14710,7 +14724,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
             reclaimed |= !page.Matches(state) || !state.IsReady();
         }
         UNIT_ASSERT(reclaimed);
-        UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->KeepLimit(), 24 * bytes);
+        UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->InMemoryLimit(), 24 * bytes);
         for (auto page : sticky) {
             const auto state = TCacheTestAccess::HandleState(*fixture.Cache, page.Index());
             UNIT_ASSERT(page.Matches(state) && state.IsSticky());
@@ -16963,7 +16977,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
             for (auto mode : { ECacheMode::Regular, ECacheMode::TryKeepInMemory }) {
                 TFixture fixture;
                 auto& cache = *fixture.Cache;
-                UNIT_ASSERT(ConfigureKeep(cache, 4 * bytes));
+                UNIT_ASSERT(ConfigureInMemory(cache, 4 * bytes));
                 const auto collection = CreateModeCollection(
                     cache, fixture.Registry, TLogoBlobID(19, 20, 21),
                     sourceTier == ECacheTier::InMemory ? ECacheMode::TryKeepInMemory
@@ -17002,7 +17016,8 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
                 UNIT_ASSERT_VALUES_EQUAL(
                     TCacheTestAccess::StickyPageListHead(cache, collection), 0);
                 const auto finalTier =
-                    mode == ECacheMode::TryKeepInMemory ? ECacheTier::InMemory : ECacheTier::Regular;
+                    mode == ECacheMode::TryKeepInMemory ? ECacheTier::InMemory
+                                                                           : ECacheTier::Regular;
                 UNIT_ASSERT(
                     TCacheTestAccess::HandleState(cache, page.Index()).IsHotInTier(finalTier));
                 for (auto tier : { ECacheTier::Regular, ECacheTier::InMemory }) {
@@ -17626,12 +17641,12 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
                     *fixture.Cache, fixture.Registry, collection, MakeCollection(id)));
             UNIT_ASSERT(fixture.Cache->SetCollectionPagesCacheMode(collection, mode));
             const ui64 pageBytes = 4096 + NActors::TSharedData::OverheadSize;
-            UNIT_ASSERT(fixture.Cache->UpdateKeepLimit(2 * pageBytes));
+            UNIT_ASSERT(fixture.Cache->UpdateInMemoryLimit(2 * pageBytes));
             const auto page = InsertReadyPage(*fixture.Cache, TCacheKey::Page(collection, 1));
             AssertPageUnreferenced(*fixture.Cache, page);
             UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->HotPages(), 1);
             UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->ColdPages(), 0);
-            UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->KeepColdPages(), 0);
+            UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->InMemoryColdPages(), 0);
             UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->StickyPages(), 0);
 
             TCacheGate gate;
@@ -17659,19 +17674,19 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
             UNIT_ASSERT(TCacheTestAccess::HandleState(*cache, page.Index()).IsHot());
             UNIT_ASSERT_VALUES_EQUAL(TCacheTestAccess::ColdPagesEstimate(*cache), keep ? 0 : -1);
             UNIT_ASSERT_VALUES_EQUAL(
-                TCacheTestAccess::KeepColdPagesEstimate(*cache), keep ? -1 : 0);
+                TCacheTestAccess::InMemoryColdPagesEstimate(*cache), keep ? -1 : 0);
             UNIT_ASSERT_VALUES_EQUAL(cache->HotPages(), 2);
             UNIT_ASSERT_VALUES_EQUAL(cache->ColdPages(), 0);
-            UNIT_ASSERT_VALUES_EQUAL(cache->KeepColdPages(), 0);
+            UNIT_ASSERT_VALUES_EQUAL(cache->InMemoryColdPages(), 0);
 
             gate.Slots[0].Release();
             evictor.Join();
             UNIT_ASSERT(evicted);
             UNIT_ASSERT_VALUES_EQUAL(TCacheTestAccess::ColdPagesEstimate(*cache), 0);
-            UNIT_ASSERT_VALUES_EQUAL(TCacheTestAccess::KeepColdPagesEstimate(*cache), 0);
+            UNIT_ASSERT_VALUES_EQUAL(TCacheTestAccess::InMemoryColdPagesEstimate(*cache), 0);
             UNIT_ASSERT_VALUES_EQUAL(cache->HotPages(), 1);
             UNIT_ASSERT_VALUES_EQUAL(cache->ColdPages(), 0);
-            UNIT_ASSERT_VALUES_EQUAL(cache->KeepColdPages(), 0);
+            UNIT_ASSERT_VALUES_EQUAL(cache->InMemoryColdPages(), 0);
             UNIT_ASSERT_VALUES_EQUAL(cache->StickyPages(), 0);
             UNIT_ASSERT_VALUES_EQUAL(cache->HotBytes(), pageBytes);
             UNIT_ASSERT_VALUES_EQUAL(cache->ResidentBytes(), pageBytes);
@@ -17690,7 +17705,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
             UNIT_ASSERT(fixture.Cache->SetCollectionPagesCacheMode(collection, mode));
             const ui64 bytes = 4096 + NActors::TSharedData::OverheadSize;
             UNIT_ASSERT(fixture.Cache->UpdateSoftLimitOverride(3 * bytes));
-            UNIT_ASSERT(fixture.Cache->UpdateKeepLimit(bytes));
+            UNIT_ASSERT(fixture.Cache->UpdateInMemoryLimit(bytes));
             const TPageCacheItem page =
                 InsertReadyPage(*fixture.Cache, TCacheKey::Page(collection, 1));
             TTestCachePageRef held;
@@ -17730,7 +17745,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
             UNIT_ASSERT_VALUES_EQUAL(cache->RetainedBytes(), 0);
         }
     }
-    Y_UNIT_TEST(HotEvictionPinQueuesInitialKeepColdEntry) {
+    Y_UNIT_TEST(HotEvictionPinQueuesInitialInMemoryColdEntry) {
         TFixture fixture;
         const TLogoBlobID id(37, 39, 46);
         const TCollectionCacheItem collection =
@@ -17741,7 +17756,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         UNIT_ASSERT(
             fixture.Cache->SetCollectionPagesCacheMode(collection, ECacheMode::TryKeepInMemory));
         const ui64 bytes = 4096 + NActors::TSharedData::OverheadSize;
-        UNIT_ASSERT(fixture.Cache->UpdateKeepLimit(2 * bytes));
+        UNIT_ASSERT(fixture.Cache->UpdateInMemoryLimit(2 * bytes));
         const TPageCacheItem page = InsertReadyPage(*fixture.Cache, TCacheKey::Page(collection, 1));
         UNIT_ASSERT(TCacheTestAccess::EvictFromHot(*fixture.Cache, page));
         const THandleState state = TCacheTestAccess::HandleState(*fixture.Cache, page.Index());
@@ -17766,12 +17781,12 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         UNIT_ASSERT(
             fixture.Cache->SetCollectionPagesCacheMode(collection, ECacheMode::TryKeepInMemory));
         const ui64 bytes = 4096 + NActors::TSharedData::OverheadSize;
-        UNIT_ASSERT(fixture.Cache->UpdateKeepLimit(bytes));
+        UNIT_ASSERT(fixture.Cache->UpdateInMemoryLimit(bytes));
         const TPageCacheItem page = InsertReadyPage(*fixture.Cache, TCacheKey::Page(collection, 1));
         UNIT_ASSERT(TCacheTestAccess::EvictFromHot(*fixture.Cache, page));
         UNIT_ASSERT(TCacheTestAccess::HandleState(*fixture.Cache, page.Index()).IsCold());
         const ui64 retained = fixture.Cache->RetainedBytes();
-        UNIT_ASSERT(fixture.Cache->UpdateKeepLimit(2 * bytes));
+        UNIT_ASSERT(fixture.Cache->UpdateInMemoryLimit(2 * bytes));
         TCacheTestAccess::ProcessHotToken(*fixture.Cache, page);
         UNIT_ASSERT(TCacheTestAccess::HandleState(*fixture.Cache, page.Index()).IsCold());
         UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->RetainedBytes(), retained);
@@ -18411,7 +18426,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         }
 
         const ui64 initialLimit = fixture.Cache->CurrentLimit();
-        UNIT_ASSERT(fixture.Cache->UpdateKeepLimit(initialLimit / 4));
+        UNIT_ASSERT(fixture.Cache->UpdateInMemoryLimit(initialLimit / 4));
         std::array<bool, 256> seen{};
         ui64 random = 0x4c464341434845;
         ui32 hits = 0;

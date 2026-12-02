@@ -155,7 +155,7 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
 {
     static constexpr ui8 MinimumAddressBits = 8;
     static constexpr ui64 WalkResultCookie = Max<ui64>();
-        static constexpr ui64 KeepPreloadResultCookie = Max<ui64>() - 1;
+    static constexpr ui64 InMemoryPreloadResultCookie = Max<ui64>() - 1;
 
     TActorId Owner;
     TIntrusivePtr<NMemory::IMemoryConsumer> MemoryConsumer;
@@ -167,8 +167,8 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
         TCacheBTreeWalkController Walks{ *this };
     TPendingInMemoryPages PendingInMemoryPages;
     THashMap<ui64, TLogoBlobID> WalkRequests;
-        ui64 KeepPreloadBytes = 0;
-        THashSet<TLogoBlobID> KeepPreloadRetryBlocked;
+    ui64 InFlyInMemoryBytes = 0;
+    THashSet<TLogoBlobID> InMemoryPreloadRetryBlocked;
     // I/O owners stay here until the matching fetch actor completes.
     THashMap<TActorId, TFetch> Fetches;
     THashMap<TLogoBlobID, TPseudoFetch> PseudoFetches;
@@ -182,7 +182,7 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
     TRequestQueue ScanRequests{ EBlockIOFetchTypeCookie::ScanQueue };
     TRequestQueue FastPseudoRequests{ EBlockIOFetchTypeCookie::NoQueue };
 
-        ui64 LastKeepResidentBytes = 0;
+    ui64 LastInMemoryEligibleResidentBytes = 0;
 
     ui64 MemLimitBytes = 0;
     ui64 ControllerMaxBytes = 0;
@@ -190,22 +190,22 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
     bool HasControllerAllocation = false;
     bool LimitReady = false;
     bool LimitMaintenanceScheduled = false;
-        bool KeepGrowthMaintenanceTurn = false;
-        std::pair<ui64, bool> StalledKeepGrowth{};
-        std::pair<ui64, bool> KeepGrowthRequest{};
-        TKeepReclaimScan KeepGrowthScan;
-        TKeepReclaimScan KeepTrimScan;
-        TKeepReclaimScan RegularTransferScan;
-        std::optional<ui64> KeepAllocation;
+    bool InMemoryGrowthMaintenanceTurn = false;
+    std::pair<ui64, bool> StalledInMemoryGrowth{};
+    std::pair<ui64, bool> InMemoryGrowthRequest{};
+    TInMemoryReclaimScan InMemoryGrowthScan;
+    TInMemoryReclaimScan InMemoryTrimScan;
+    TInMemoryReclaimScan RegularTransferScan;
+    std::optional<ui64> InMemoryAllocation;
     std::optional<ui64> RegularBytesTarget;
-        ui64 KeepTarget = 0;
-        bool KeepTargetChanged = false;
+    ui64 InMemoryAllocationTarget = 0;
+    bool InMemoryAllocationTargetChanged = false;
     bool RegularTransferThisTurn = false;
     TVector<TAutoPtr<IEventHandle>> DeferredEvents;
     ui64 TargetInMemoryBytes = 0;
     bool WalkContinuationScheduled = false;
     ui64 NextWalkRequestId = 1;
-        ui64 NextKeepPreloadRequestId = 1;
+    ui64 NextInMemoryPreloadRequestId = 1;
 
         TCollection* FindCollection(const TLogoBlobID& id) override {
         if (!Cache) {
@@ -268,7 +268,7 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
         bytes = 0;
         // Keep the first page so an insufficient limit uses the normal resource-wait path
         for (const auto& location : locations) {
-                const ui64 pageBytes = KeepPageBytes(location);
+            const ui64 pageBytes = AccountedPageBytes(location);
                 if (count
                     && (count >= pageLimit || pageBytes > byteLimit - Min(byteLimit, bytes))) {
                 break;
@@ -397,8 +397,8 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
         }
         auto space = TCacheSpace::Create(current, reserved, *threads);
         TProdTraits traits;
-            traits.KeepEvictionActorSystem = TActivationContext::ActorSystem();
-            traits.KeepEvictionActor = SelfId();
+        traits.NotificationActorSystem = TActivationContext::ActorSystem();
+        traits.NotificationActor = SelfId();
         Cache = TCache::Create(std::move(space), targetLimit, std::move(traits));
         if (Cache) {
             Y_ENSURE(Cache->UpdateCurrentLimit(GetTargetCacheCurrentLimitBytes()));
@@ -496,52 +496,54 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
                                        : MemLimitBytes;
     }
 
-        void AdvanceKeepAllocation() {
-            Y_DEBUG_ABORT_UNLESS(KeepAllocation);
+    void AdvanceInMemoryAllocation() {
+        Y_DEBUG_ABORT_UNLESS(InMemoryAllocation);
         const ui64 step = Config.GetMaxLimitDecreaseStepBytes();
         RegularBytesTarget.reset();
         RegularTransferScan.Reset();
-            if (*KeepAllocation > KeepTarget) {
-                const ui64 owned = Min(*KeepAllocation, Cache->InMemoryOwnedBytes());
-                *KeepAllocation = step ? Max(KeepTarget, owned - Min(owned, step)) : KeepTarget;
-            } else if (*KeepAllocation < KeepTarget) {
+        if (*InMemoryAllocation > InMemoryAllocationTarget) {
+            const ui64 owned = Min(*InMemoryAllocation, Cache->InMemoryOwnedBytes());
+            *InMemoryAllocation = step ? Max(InMemoryAllocationTarget, owned - Min(owned, step))
+                                       : InMemoryAllocationTarget;
+        } else if (*InMemoryAllocation < InMemoryAllocationTarget) {
             const ui64 budget = Cache->EvictableByteBudget();
             // Resident pages that can move already occupy the shared payload budget
-                const ui64 regular = Cache->RegularBytesWithoutKeepMoves(KeepTarget);
+            const ui64 regular = Cache->RegularBytesAfterInMemoryMoves(InMemoryAllocationTarget);
             const ui64 occupied = Min(budget, regular);
-                const ui64 regularLimit = budget - Min(budget, KeepTarget);
+            const ui64 regularLimit = budget - Min(budget, InMemoryAllocationTarget);
             const ui64 excess = occupied - Min(occupied, regularLimit);
             const ui64 transfer = step ? Min(excess, step) : excess;
             const ui64 available = budget - (occupied - transfer);
-                *KeepAllocation = Min(KeepTarget, Max(*KeepAllocation, available));
+            *InMemoryAllocation =
+                Min(InMemoryAllocationTarget, Max(*InMemoryAllocation, available));
             if (transfer) {
                 RegularBytesTarget = regular - transfer;
             }
         }
-            Cache->SetKeepAllocation(*KeepAllocation);
+        Cache->SetInMemoryAllocation(*InMemoryAllocation);
     }
 
-        void UpdateKeepLimit() {
+    void UpdateInMemoryLimit() {
         const double ratio = Config.GetTryKeepInMemoryMaxRatio();
         const ui64 requested =
             Min(TargetInMemoryBytes, Cache->HardLimit(),
                 GetInMemoryRatioLimit(GetRatioCacheLimit(), ratio));
         const ui64 target = Min(requested, Cache->EvictableByteBudget());
-            if (!KeepAllocation && ratio != 1.0) {
-                KeepAllocation = Cache->KeepLimit();
-                Cache->SetKeepAllocation(*KeepAllocation);
+        if (!InMemoryAllocation && ratio != 1.0) {
+            InMemoryAllocation = Cache->InMemoryLimit();
+            Cache->SetInMemoryAllocation(*InMemoryAllocation);
         }
-            if (KeepAllocation) {
+        if (InMemoryAllocation) {
             Cache->SetPreloadPayloadLimit(GetRatioCacheLimit());
         }
-            Y_ENSURE(Cache->UpdateKeepLimit(requested));
-            if (KeepTarget != target) {
-                if (target > KeepTarget) {
-                    KeepPreloadRetryBlocked.clear();
+        Y_ENSURE(Cache->UpdateInMemoryLimit(requested));
+        if (InMemoryAllocationTarget != target) {
+            if (target > InMemoryAllocationTarget) {
+                InMemoryPreloadRetryBlocked.clear();
             }
-                KeepTarget = target;
-                ResetKeepScans();
-                KeepTargetChanged = KeepAllocation.has_value();
+            InMemoryAllocationTarget = target;
+            ResetInMemoryScans();
+            InMemoryAllocationTargetChanged = InMemoryAllocation.has_value();
         }
     }
 
@@ -569,11 +571,11 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
                 Y_ENSURE(Cache->UpdateCurrentLimit(currentLimit));
             }
             UpdateSoftLimitOverride();
-                UpdateKeepLimit();
+            UpdateInMemoryLimit();
             Counters.ActiveLimitBytes->Set(currentLimit);
             if (limitsChanged) {
-                    KeepPreloadRetryBlocked.clear();
-                    ResetKeepScans();
+                InMemoryPreloadRetryBlocked.clear();
+                ResetInMemoryScans();
                 CancelOversizedWalkRequests();
             }
         } else {
@@ -588,16 +590,16 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
         }
     }
 
-        void ResetKeepScans() {
-            StalledKeepGrowth = {};
-            KeepGrowthScan.Reset();
-            KeepTrimScan.Reset();
+    void ResetInMemoryScans() {
+        StalledInMemoryGrowth = {};
+        InMemoryGrowthScan.Reset();
+        InMemoryTrimScan.Reset();
         RegularTransferScan.Reset();
     }
 
-        void RetryKeepScans() {
-            StalledKeepGrowth = {};
-            for (auto* scan : { &KeepGrowthScan, &KeepTrimScan, &RegularTransferScan }) {
+    void RetryInMemoryScans() {
+        StalledInMemoryGrowth = {};
+        for (auto* scan : { &InMemoryGrowthScan, &InMemoryTrimScan, &RegularTransferScan }) {
             if (!scan->HasMore()) {
                 scan->Reset();
             }
@@ -607,18 +609,18 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
     void DoGC() {
         RegularTransferThisTurn = false;
         if (Cache) {
-                if (KeepAllocation) {
+            if (InMemoryAllocation) {
                 // Sticky and metadata releases can change the budget without a config event
-                    UpdateKeepLimit();
-                    if (std::exchange(KeepTargetChanged, false)
-                        || (KeepGrowthMaintenanceTurn
-                            && *KeepAllocation != KeepTarget
-                            && !Cache->NeedsKeepTrim()
+                UpdateInMemoryLimit();
+                if (std::exchange(InMemoryAllocationTargetChanged, false)
+                    || (InMemoryGrowthMaintenanceTurn
+                        && *InMemoryAllocation != InMemoryAllocationTarget
+                        && !Cache->NeedsInMemoryTrim()
                         && (!RegularBytesTarget
-                                || Cache->RegularBytesWithoutKeepMoves(KeepTarget)
+                            || Cache->RegularBytesAfterInMemoryMoves(InMemoryAllocationTarget)
                                     <= *RegularBytesTarget))) {
                     // Collection mode changes are published before counting resident moves
-                        AdvanceKeepAllocation();
+                    AdvanceInMemoryAllocation();
                 }
             }
             const ui64 staticBytes = Cache->StaticBytes();
@@ -628,8 +630,8 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
             bool moreWork = false;
             for (ui32 work = 0; work < workLimit; ++work) {
                 const bool reclaimed = Cache->EnforceCurrentLimit();
-                    moreWork = Cache->RunMaintenance(&KeepTrimScan);
-                    if (KeepTrimScan.HasMore() || (!reclaimed && !moreWork)) {
+                moreWork = Cache->RunMaintenance(&InMemoryTrimScan);
+                if (InMemoryTrimScan.HasMore() || (!reclaimed && !moreWork)) {
                     break;
                 }
                 if (!Cache->NeedsCapacityMaintenance()
@@ -643,28 +645,29 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
                     *RegularBytesTarget, Config.GetMaxLimitDecreaseStepBytes(),
                     &RegularTransferScan);
             if (RegularBytesTarget
-                    && Cache->RegularBytesWithoutKeepMoves(KeepTarget) <= *RegularBytesTarget) {
+                && Cache->RegularBytesAfterInMemoryMoves(InMemoryAllocationTarget)
+                        <= *RegularBytesTarget) {
                 RegularBytesTarget.reset();
                 RegularTransferScan.Reset();
             }
             if (staticBytes != Cache->StaticBytes()) {
-                    UpdateKeepLimit();
+                UpdateInMemoryLimit();
             }
-                if (KeepAllocation
+            if (InMemoryAllocation
                 && Config.GetTryKeepInMemoryMaxRatio() == 1.0
-                    && *KeepAllocation == KeepTarget
+                && *InMemoryAllocation == InMemoryAllocationTarget
                     && !RegularBytesTarget) {
-                    KeepAllocation.reset();
-                    Cache->SetKeepAllocation(Max<ui64>());
+                InMemoryAllocation.reset();
+                Cache->SetInMemoryAllocation(Max<ui64>());
                 Cache->SetPreloadPayloadLimit(Max<ui64>());
             }
-                if (KeepTargetChanged
-                    || KeepTrimScan.HasMore()
-                    || (moreWork && (Cache->NeedsCapacityMaintenance() || Cache->NeedsKeepTrim()))
+            if (InMemoryAllocationTargetChanged
+                || InMemoryTrimScan.HasMore()
+                || (moreWork && (Cache->NeedsCapacityMaintenance() || Cache->NeedsInMemoryTrim()))
                 || (RegularBytesTarget && (transferred || RegularTransferScan.HasMore()))
-                    || (KeepAllocation
-                        && *KeepAllocation != KeepTarget
-                        && !Cache->NeedsKeepTrim()
+                || (InMemoryAllocation
+                    && *InMemoryAllocation != InMemoryAllocationTarget
+                    && !Cache->NeedsInMemoryTrim()
                         && !RegularBytesTarget)) {
                 ScheduleLimitMaintenance();
             }
@@ -672,13 +675,14 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
             Counters.ActivePages->Set(Cache->HotPages() + Cache->StickyPages());
             Counters.ActiveBytes->Set(Cache->HotBytes() + Cache->StickyBytes());
             Counters.ActiveInMemoryBytes->Set(
-                    KeepAllocation ? Cache->KeepTierReadyBytes() : Cache->InMemoryEligibleReadyBytes());
+                InMemoryAllocation ? Cache->InMemoryTierReadyBytes()
+                                   : Cache->InMemoryEligibleReadyBytes());
             Counters.PassivePages->Set(Cache->ColdPages());
             Counters.PassiveBytes->Set(Cache->ColdBytes());
             Counters.BufferBytes->Set(Cache->BufferBytes());
             Counters.MetadataBytes->Set(Cache->MetadataBytes());
         }
-            LastKeepResidentBytes = Cache ? Cache->InMemoryEligibleResidentBytes() : 0;
+        LastInMemoryEligibleResidentBytes = Cache ? Cache->InMemoryEligibleResidentBytes() : 0;
         if (MemoryConsumer) {
             MemoryConsumer->SetConsumption(Cache ? Cache->OverallUsage() : 0);
         }
@@ -759,7 +763,7 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
                 Y_ENSURE(Cache->DetachCollection(collection.CacheItem));
             });
         }
-            KeepPreloadBytes = 0;
+        InFlyInMemoryBytes = 0;
         Requests.clear();
 
         if (auto owner = std::exchange(Owner, {})) {
@@ -982,7 +986,7 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
         UpdateCollectionStats(collection);
         RegisterOwnerStats(collection, ev->Sender, msg->OwnerStats);
         const bool wasSticky = collection.GetActorState()->StickyOwners.contains(ev->Sender);
-            const bool wasKeep = collection.GetActorState()->InMemoryOwners.contains(ev->Sender);
+        const bool wasInMemory = collection.GetActorState()->InMemoryOwners.contains(ev->Sender);
         if (msg->CacheMode == ECacheMode::Sticky) {
             collection.GetActorState()->StickyOwners.insert(ev->Sender);
         } else {
@@ -996,15 +1000,15 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
         const auto& entry = Owners.at(ev->Sender);
         if (entry.Collections.find(collection.CacheItem)->ReportedStats) {
             const bool sticky = collection.GetActorState()->StickyOwners.contains(ev->Sender);
-                const bool keep = collection.GetActorState()->InMemoryOwners.contains(ev->Sender);
+            const bool inMemory = collection.GetActorState()->InMemoryOwners.contains(ev->Sender);
             UpdateStat(
                 entry.Stats->StickyBytes,
                 wasSticky ? collection.GetActorState()->ReportedResidentBytes : 0,
                 sticky ? collection.GetActorState()->ReportedResidentBytes : 0);
             UpdateStat(
                 entry.Stats->TryKeepInMemoryBytes,
-                    wasKeep ? collection.PageCollection()->BackingSize() : 0,
-                    keep ? collection.PageCollection()->BackingSize() : 0);
+                wasInMemory ? collection.PageCollection()->BackingSize() : 0,
+                inMemory ? collection.PageCollection()->BackingSize() : 0);
         }
         const bool resumedSticky = ApplyCollectionMode(collection, ctx);
         Walks.UpdateSeeds(
@@ -1134,7 +1138,7 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
                 stickyRequest || (!msg.Sticky.empty() && msg.Sticky[index]));
         }
         if (!TryAdmitPages(*admission)) {
-                if (eventCookie == KeepPreloadResultCookie) {
+            if (eventCookie == InMemoryPreloadResultCookie) {
                 requestIt->second.Cancelled = true;
                 completion->Cancel(TPageRequestCompletion::EReplyMode::Now);
                 ActualizeCacheSizeLimit();
@@ -1164,10 +1168,10 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
             return !admission.Completion->IsActive();
         }
         auto& request = Requests.at(admission.Completion->CompletionId());
-            const bool preload = request.EventCookie == KeepPreloadResultCookie;
-            const bool recordStats = request.EventCookie != KeepPreloadResultCookie
+        const bool preload = request.EventCookie == InMemoryPreloadResultCookie;
+        const bool recordStats = request.EventCookie != InMemoryPreloadResultCookie
             && request.EventCookie != WalkResultCookie;
-            const bool keepPages = owner->GetCacheMode() == ECacheMode::TryKeepInMemory;
+        const bool inMemoryPages = owner->GetCacheMode() == ECacheMode::TryKeepInMemory;
         const auto& locations = admission.Completion->Locations();
         TVector<TCachePageRequest> requests;
         requests.reserve(admission.AdmissionIndices.size());
@@ -1178,10 +1182,10 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
         }
         bool admitted;
         if (preload) {
-                admitted = Cache->FindOrInsertKeepPreloadBatch(admission.CollectionItem, requests);
-            } else if (admission.ReadAhead) {
-                admitted = Cache->FindOrInsertReadAheadBatch(
-                    admission.CollectionItem, requests, recordStats);
+            admitted = Cache->FindOrInsertInMemoryPreloadBatch(admission.CollectionItem, requests);
+        } else if (admission.ReadAhead) {
+            admitted =
+                Cache->FindOrInsertReadAheadBatch(admission.CollectionItem, requests, recordStats);
         } else {
             admitted =
                 Cache->FindOrInsertBatch(admission.CollectionItem, requests, recordStats, true);
@@ -1190,7 +1194,7 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
             return false;
         }
 
-            return HandlePageAdmission(admission, requests, request, keepPages);
+        return HandlePageAdmission(admission, requests, request, inMemoryPages);
     }
 
     // Resolve and bind metadata before publishing any page waiter
@@ -1231,10 +1235,10 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
         TQueuedRequest& admission,
         TVector<TCachePageRequest>& requests,
         TRequest& request,
-            bool keepPages)
+        bool inMemoryPages)
     {
-            const bool preload = request.EventCookie == KeepPreloadResultCookie;
-            const bool recordStats = request.EventCookie != KeepPreloadResultCookie
+        const bool preload = request.EventCookie == InMemoryPreloadResultCookie;
+        const bool recordStats = request.EventCookie != InMemoryPreloadResultCookie
             && request.EventCookie != WalkResultCookie;
         const auto& locations = admission.Completion->Locations();
         // Optional work must not hold hits while waiting for missing handles or another request's admission
@@ -1285,7 +1289,7 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
                     if (recordStats) {
                         Counters.CacheMissPages->Inc();
                         Counters.CacheMissBytes->Add(bytes);
-                            if (keepPages) {
+                        if (inMemoryPages) {
                             Counters.CacheMissInMemoryPages->Inc();
                             Counters.CacheMissInMemoryBytes->Add(bytes);
                         }
@@ -1579,23 +1583,23 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
 
     void Handle(TEvResourcesAvailable::TPtr&, const TActorContext&) {
         // A reclaim probe can release a temporary ref without making any new room
-            StalledKeepGrowth = {};
+        StalledInMemoryGrowth = {};
         RetryResourceWaits();
     }
 
-        static ui64 KeepPageBytes(const TPageLocation& location) {
+    static ui64 AccountedPageBytes(const TPageLocation& location) {
         Y_ENSURE(location.Size <= Max<ui64>() - NActors::TSharedData::OverheadSize);
         return location.Size + NActors::TSharedData::OverheadSize;
     }
 
-        ui64 KeepRemainingBytes() const {
+    ui64 RemainingInMemoryInFlyBytes() const {
         const ui64 limit = Config.GetInMemoryInFlyLimit();
-            return limit - Min(limit, KeepPreloadBytes);
+        return limit - Min(limit, InFlyInMemoryBytes);
     }
 
-        bool IsKeepPreloadInFlight(const TCollection& collection, TPageOffset offset) const {
-            const ui64 generation = collection.KeepGeneration();
-            for (const auto& [_, request] : collection.GetActorState()->KeepPreloadRequests) {
+    bool IsInMemoryPreloadInFlight(const TCollection& collection, TPageOffset offset) const {
+        const ui64 generation = collection.InMemoryGeneration();
+        for (const auto& [_, request] : collection.GetActorState()->InMemoryPreloadRequests) {
             if (request.Generation != generation) {
                 continue;
             }
@@ -1611,7 +1615,7 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
         return false;
     }
 
-        void RequestKeepPages(
+    void RequestInMemoryPages(
         TCollection& collection,
         TIntrusiveConstPtr<NPageCollection::IPageCollection> pageCollection,
         TVector<TPageLocation>&& locations,
@@ -1621,26 +1625,26 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
         Y_DEBUG_ABORT_UNLESS(IsSorted(locations.begin(), locations.end()));
         ui64 chargedBytes = 0;
         for (const auto& location : locations) {
-                const ui64 bytes = KeepPageBytes(location);
+            const ui64 bytes = AccountedPageBytes(location);
             Y_ENSURE(chargedBytes <= Max<ui64>() - bytes);
             chargedBytes += bytes;
         }
 
-            const ui64 requestId = NextKeepPreloadRequestId++;
-            auto [requestIt, inserted] = collection.GetActorState()->KeepPreloadRequests.emplace(
+        const ui64 requestId = NextInMemoryPreloadRequestId++;
+        auto [requestIt, inserted] = collection.GetActorState()->InMemoryPreloadRequests.emplace(
                 requestId,
-                TKeepPreloadRequest{
-                    .Generation = collection.KeepGeneration(),
+                TInMemoryPreloadRequest{
+                .Generation = collection.InMemoryGeneration(),
                     .ChargedBytes = chargedBytes,
                     .Locations = locations,
                 });
         Y_ENSURE(inserted);
-            Y_ENSURE(KeepPreloadBytes <= Max<ui64>() - chargedBytes);
-            KeepPreloadBytes += chargedBytes;
+        Y_ENSURE(InFlyInMemoryBytes <= Max<ui64>() - chargedBytes);
+        InFlyInMemoryBytes += chargedBytes;
 
         NSharedCache::TEvRequest request(
             priority, std::move(pageCollection), std::move(locations), requestId);
-            requestIt->second.Admitted = RequestPages(SelfId(), KeepPreloadResultCookie, request);
+        requestIt->second.Admitted = RequestPages(SelfId(), InMemoryPreloadResultCookie, request);
     }
 
     void Handle(NSharedCache::TEvRequest::TPtr& ev, const TActorContext&) {
@@ -1703,7 +1707,7 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
         } else if (status == ECacheResultStatus::Miss) {
             // A late release from an older generation must not remove a replacement's offsets.
             PendingInMemoryPages.erase(msg->CollectionId);
-                KeepPreloadRetryBlocked.erase(msg->CollectionId);
+            InMemoryPreloadRetryBlocked.erase(msg->CollectionId);
         }
     }
 
@@ -1730,13 +1734,13 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
         }
     }
 
-        void Handle(NSharedCache::TEvKeepPageEvicted::TPtr& ev, const TActorContext&) {
+    void Handle(NSharedCache::TEvInMemoryPageEvicted::TPtr& ev, const TActorContext&) {
         const auto* msg = ev->Get();
         if (auto* collection = FindCollection(msg->CollectionId); collection
             && collection->CacheItem == msg->CacheItem
             && (collection->GetCacheMode() == ECacheMode::TryKeepInMemory)
             && collection->GetActorState()->InMemoryOwners
-                && collection->KeepGeneration() == msg->Generation) {
+                && collection->InMemoryGeneration() == msg->Generation) {
             PendingInMemoryPages[msg->CollectionId].emplace(msg->Location);
         }
     }
@@ -1819,26 +1823,26 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
     }
 
     void Handle(NSharedCache::TEvResult::TPtr& ev, const TActorContext&) {
-            if (ev->Cookie == KeepPreloadResultCookie) {
+        if (ev->Cookie == InMemoryPreloadResultCookie) {
             const ui64 requestId = ev->Get()->Cookie;
             auto* collection = FindCollection(ev->Get()->PageCollection->Label());
             Y_ENSURE(collection && collection->GetActorState());
-                auto& requests = collection->GetActorState()->KeepPreloadRequests;
+            auto& requests = collection->GetActorState()->InMemoryPreloadRequests;
             auto requestIt = requests.find(requestId);
             Y_ENSURE(requestIt != requests.end());
-                TKeepPreloadRequest request = std::move(requestIt->second);
+            TInMemoryPreloadRequest request = std::move(requestIt->second);
             requests.erase(requestIt);
-                Y_ENSURE(KeepPreloadBytes >= request.ChargedBytes);
-                KeepPreloadBytes -= request.ChargedBytes;
+            Y_ENSURE(InFlyInMemoryBytes >= request.ChargedBytes);
+            InFlyInMemoryBytes -= request.ChargedBytes;
 
             if ((collection->GetCacheMode() == ECacheMode::TryKeepInMemory)
-                    && request.Generation == collection->KeepGeneration()) {
+                    && request.Generation == collection->InMemoryGeneration()) {
                 if (ev->Get()->Status == NKikimrProto::OK) {
                     Walks.IndexPagesChanged(collection->Id());
                 } else if (!request.Admitted) {
                     auto& pending = PendingInMemoryPages[collection->Id()];
                     pending.insert(request.Locations.begin(), request.Locations.end());
-                        KeepPreloadRetryBlocked.insert(collection->Id());
+                    InMemoryPreloadRetryBlocked.insert(collection->Id());
                 } else {
                     if (auto pendingIt = PendingInMemoryPages.find(collection->Id());
                             pendingIt != PendingInMemoryPages.end()) {
@@ -1885,17 +1889,17 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
 
     void TryDropExpiredCollection(TCollection& collection) override {
         auto* state = collection.GetActorState();
-            // Keep preload records until their results arrive, even after the request-answered notification.
+        // Retain preload records until their results arrive, even after the request-answered notification.
         if (state
             && state->Owners.empty()
             && !collection.HasPageItems()
             && state->PendingRequests == 0
-                && state->KeepPreloadRequests.empty()
+            && state->InMemoryPreloadRequests.empty()
                 && Walks.IsIdle(collection.Id())) {
             Y_DEBUG_ABORT_UNLESS(state->InMemoryOwners.empty());
             const TLogoBlobID id = collection.Id();
             Walks.EraseCollection(id);
-                KeepPreloadRetryBlocked.erase(id);
+            InMemoryPreloadRetryBlocked.erase(id);
             // Detach releases the registry hold; no access to collection follows it.
             collection.ResetActorState();
             Y_ENSURE(Cache->DetachCollection(collection.CacheItem));
@@ -1912,16 +1916,16 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
         switch (tag) {
             case EWakeupTag::DoGCScheduled:
                 // Periodic GC also retries OS mapping release and background capacity work
-                    KeepPreloadRetryBlocked.clear();
-                    RetryKeepScans();
-                    KeepGrowthMaintenanceTurn = true;
+                InMemoryPreloadRetryBlocked.clear();
+                RetryInMemoryScans();
+                InMemoryGrowthMaintenanceTurn = true;
                 ScheduleGC();
                 break;
             case EWakeupTag::DoGCManual:
                 break;
             case EWakeupTag::DoLimitMaintenance:
                 LimitMaintenanceScheduled = false;
-                    KeepGrowthMaintenanceTurn = true;
+                InMemoryGrowthMaintenanceTurn = true;
                 ActualizeCacheSizeLimit();
                 break;
             case EWakeupTag::ContinueBTreeWalk:
@@ -2403,9 +2407,9 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
     }
 
     bool ApplyCollectionMode(TCollection& collection, const TActorContext& ctx) {
-            const bool keepPages = bool(collection.GetActorState()->InMemoryOwners);
-            const bool stickyPages = !keepPages && bool(collection.GetActorState()->StickyOwners);
-            const ECacheMode mode = keepPages ? ECacheMode::TryKeepInMemory
+        const bool inMemoryPages = bool(collection.GetActorState()->InMemoryOwners);
+        const bool stickyPages = !inMemoryPages && bool(collection.GetActorState()->StickyOwners);
+        const ECacheMode mode = inMemoryPages ? ECacheMode::TryKeepInMemory
                 : stickyPages                 ? ECacheMode::Sticky
                                               : ECacheMode::Regular;
         const ECacheMode previous = collection.GetCacheMode();
@@ -2421,8 +2425,8 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
         LOG_NOTICE_S(
             ctx, NKikimrServices::TABLET_SAUSAGECACHE,
             "Set page collection " << collection.Id() << " mode to " << mode);
-            if (keepPages != (previous == ECacheMode::TryKeepInMemory)) {
-                KeepPreloadRetryBlocked.erase(collection.Id());
+        if (inMemoryPages != (previous == ECacheMode::TryKeepInMemory)) {
+            InMemoryPreloadRetryBlocked.erase(collection.Id());
         }
         return stickyPages && previous != ECacheMode::Sticky;
     }
@@ -2437,7 +2441,7 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
         Counters.TargetInMemoryBytes->Set(TargetInMemoryBytes);
         for (auto& [_, request] : Requests) {
             if (request.CollectionId == collection.Id()
-                    && request.EventCookie == KeepPreloadResultCookie) {
+                    && request.EventCookie == InMemoryPreloadResultCookie) {
                 request.Cancelled = true;
                 request.Completion->Cancel();
             }
@@ -2498,18 +2502,18 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
         }
     }
 
-        ui64 TryLoadInMemoryCollections(bool& needsKeepCredit) {
+    ui64 TryLoadInMemoryCollections(bool& needsInMemoryCredit) {
         if (PendingInMemoryPages.empty()) {
             return 0;
         }
 
-            const ui64 committedKeepBytes = LastKeepResidentBytes + KeepPreloadBytes;
-            const ui64 targetRoom = TargetInMemoryBytes > committedKeepBytes
-                ? TargetInMemoryBytes - committedKeepBytes
+        const ui64 committedInMemoryBytes = LastInMemoryEligibleResidentBytes + InFlyInMemoryBytes;
+        const ui64 targetRoom = TargetInMemoryBytes > committedInMemoryBytes
+            ? TargetInMemoryBytes - committedInMemoryBytes
             : 0;
         const ui64 currentLimit = Cache->PreloadPayloadLimit();
         ui64 payloadRoom = currentLimit - Min(currentLimit, Cache->PayloadUsage());
-            ui64 remainingBytes = Min(KeepRemainingBytes(), targetRoom);
+        ui64 remainingBytes = Min(RemainingInMemoryInFlyBytes(), targetRoom);
         ui64 growthBytes = 0;
         ui64 remainingHandles = Cache->AvailableHandleCount();
         THashSet<TLogoBlobID> waitingForInFlight;
@@ -2519,7 +2523,7 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
             while (it != PendingInMemoryPages.end()) {
                 const TCollection* candidate = FindCollection(it->first);
                 // Routed Regular collections retain known hidden offsets until a Keep owner appears.
-                    if (!KeepPreloadRetryBlocked.contains(it->first)
+                if (!InMemoryPreloadRetryBlocked.contains(it->first)
                     && !waitingForInFlight.contains(it->first)
                     && candidate
                         && candidate->GetActorState()->InMemoryOwners) {
@@ -2575,13 +2579,13 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
                         continue;
                     }
                     if (status == ECacheResultStatus::Pending
-                            || IsKeepPreloadInFlight(*collection, location.Offset)) {
+                            || IsInMemoryPreloadInFlight(*collection, location.Offset)) {
                         ++locationIt;
                         continue;
                     }
-                        const ui64 pageBytes = KeepPageBytes(location);
+                    const ui64 pageBytes = AccountedPageBytes(location);
                     // Existing hits may acquire Keep credits; exclude this batch's unsubmitted promises
-                        const auto room = cacheOp.KeepLoadRoom();
+                    const auto room = cacheOp.InMemoryTierRoom();
                     if (pageBytes > remainingBytes) {
                         budgetBlocked = true;
                         break;
@@ -2589,10 +2593,10 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
                     if (pageBytes > room.Bytes - Min(room.Bytes, requestBytes)
                             || pagesToRequest.size() >= room.Pages) {
                         if (pagesToRequest.empty()
-                                && pageBytes <= Cache->KeepLimit()
+                            && pageBytes <= Cache->InMemoryLimit()
                                 && pageBytes <= currentLimit) {
                             growthBytes = pageBytes;
-                                needsKeepCredit = true;
+                            needsInMemoryCredit = true;
                         }
                         budgetBlocked = true;
                         break;
@@ -2626,12 +2630,12 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
                 }
             }
 
-                // A trailing hit may have adopted a Keep page after the last missing-page probe
-                const auto room = Cache->BeginOperation().KeepLoadRoom();
+            // A trailing hit may have adopted an in-memory page after the last missing-page probe
+            const auto room = Cache->BeginOperation().InMemoryTierRoom();
             while (pagesToRequest.size() > room.Pages || requestBytes > room.Bytes) {
                 const auto location = pagesToRequest.back();
                 pagesToRequest.pop_back();
-                    requestBytes -= KeepPageBytes(location);
+                requestBytes -= AccountedPageBytes(location);
                 pagesToLoad.emplace(location);
                 budgetBlocked = true;
             }
@@ -2639,7 +2643,7 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
             const bool submitted = bool(pagesToRequest);
 
             if (submitted) {
-                    RequestKeepPages(
+                RequestInMemoryPages(
                     *collection, collection->PageCollection(), std::move(pagesToRequest),
                     NBlockIO::EPriority::Bulk);
             }
@@ -2760,7 +2764,7 @@ public:
             HFunc(NSharedCache::TEvRequestAnswered, Handle);
             HFunc(NSharedCache::TEvCollectionReleased, Handle);
             HFunc(NSharedCache::TEvCollectionBytesChanged, Handle);
-                HFunc(NSharedCache::TEvKeepPageEvicted, Handle);
+            HFunc(NSharedCache::TEvInMemoryPageEvicted, Handle);
             HFunc(NSharedCache::TEvResourcesAvailable, Handle);
             HFunc(NSharedCache::TEvResult, Handle);
             HFunc(NSharedCache::TEvSync, Handle);
@@ -2790,31 +2794,31 @@ public:
             Walks.Advance();
         }
         DoGC();
-            bool needsKeepCredit = false;
-            const ui64 keepGrowthBytes = TryLoadInMemoryCollections(needsKeepCredit);
-            const auto keepGrowth = std::pair{ keepGrowthBytes, needsKeepCredit };
-            if (KeepGrowthRequest != keepGrowth) {
-                KeepGrowthRequest = keepGrowth;
-                KeepGrowthScan.Reset();
-            }
-            const bool maintenance = std::exchange(KeepGrowthMaintenanceTurn, false);
-            if (RegularTransferThisTurn && !needsKeepCredit) {
-                StalledKeepGrowth = {};
-            } else if (maintenance && keepGrowthBytes) {
-                const bool reclaimed = needsKeepCredit
-                    ? Cache->ReclaimStaleKeep(keepGrowthBytes, &KeepGrowthScan)
-                    : Cache->CanReserve(keepGrowthBytes, true)
-                        || Cache->ReclaimRegularForKeep(
-                            keepGrowthBytes, Config.GetMaxLimitDecreaseStepBytes(),
-                            &KeepGrowthScan);
-                const bool retry = reclaimed || KeepGrowthScan.HasMore();
-                StalledKeepGrowth = retry ? std::pair<ui64, bool>{} : keepGrowth;
+        bool needsInMemoryCredit = false;
+        const ui64 inMemoryGrowthBytes = TryLoadInMemoryCollections(needsInMemoryCredit);
+        const auto inMemoryGrowth = std::pair{ inMemoryGrowthBytes, needsInMemoryCredit };
+        if (InMemoryGrowthRequest != inMemoryGrowth) {
+            InMemoryGrowthRequest = inMemoryGrowth;
+            InMemoryGrowthScan.Reset();
+        }
+        const bool maintenance = std::exchange(InMemoryGrowthMaintenanceTurn, false);
+        if (RegularTransferThisTurn && !needsInMemoryCredit) {
+            StalledInMemoryGrowth = {};
+        } else if (maintenance && inMemoryGrowthBytes) {
+            const bool reclaimed = needsInMemoryCredit
+                ? Cache->ReclaimStaleInMemory(inMemoryGrowthBytes, &InMemoryGrowthScan)
+                : Cache->CanReserve(inMemoryGrowthBytes, true)
+                    || Cache->ReclaimRegularForInMemory(
+                        inMemoryGrowthBytes, Config.GetMaxLimitDecreaseStepBytes(),
+                        &InMemoryGrowthScan);
+            const bool retry = reclaimed || InMemoryGrowthScan.HasMore();
+            StalledInMemoryGrowth = retry ? std::pair<ui64, bool>{} : inMemoryGrowth;
             if (retry) {
                 ScheduleLimitMaintenance();
             }
-            } else if (!keepGrowthBytes) {
-                StalledKeepGrowth = {};
-            } else if (keepGrowth != StalledKeepGrowth) {
+        } else if (!inMemoryGrowthBytes) {
+            StalledInMemoryGrowth = {};
+        } else if (inMemoryGrowth != StalledInMemoryGrowth) {
             ScheduleLimitMaintenance();
         }
         if (Walks.HasActiveWalks()) {

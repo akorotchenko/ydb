@@ -16,7 +16,7 @@ namespace NKikimr::NSharedCache {
 
 enum class ECacheHookPoint {
     AfterPageRetierClaim,
-    BeforeKeepRingPut,
+    BeforeInMemoryRingPut,
     BeforeColdEraseClaim,
     BeforeReferencedColdTicketReset,
     AfterLastColdRefReleased,
@@ -29,7 +29,7 @@ enum class ECacheHookPoint {
 
     AfterAdmissionReclaimStep, // No payload; a successful admission reclamation step has completed.
     ResourcesAvailable, // No item payload; test traits observe a resource-waiter notification.
-    BeforeKeepBytesPublished, // Payload is the collection whose contribution is being published.
+    BeforeInMemoryEligibleBytesPublished, // Payload is the collection whose contribution is being published.
     AfterPageBatchPrepared, // Payload is the collection after the batch presence checks.
     AfterPageCollectionStateChecked, // Collection, before InitializePage increments its owner count.
     BeforeInsertOwnerAcquire, // Payload is the insertion predecessor, before acquiring its structural ref.
@@ -86,8 +86,8 @@ enum class ECacheHookPoint {
 };
 
 struct TProdTraits {
-    NActors::TActorSystem* KeepEvictionActorSystem = nullptr;
-    TActorId KeepEvictionActor;
+    NActors::TActorSystem* NotificationActorSystem = nullptr;
+    TActorId NotificationActor;
 
     static Y_FORCE_INLINE void* TryGetCache() noexcept;
     static bool InstallCache(void* cache) noexcept;
@@ -101,7 +101,7 @@ struct TProdTraits {
         const TLogoBlobID& collectionId,
         TCollectionCacheItem cacheItem) const noexcept;
 
-    void NotifyKeepPageEviction(
+    void NotifyInMemoryPageEviction(
         const TLogoBlobID& collectionId,
         TCollectionCacheItem cacheItem,
         ui64 generation,
@@ -117,7 +117,7 @@ struct TTestTraits {
 
     void Invoke(ECacheHookPoint point, TCacheItem cacheItem) const noexcept;
 
-    void NotifyKeepPageEviction(
+    void NotifyInMemoryPageEviction(
         const TLogoBlobID&,
         TCollectionCacheItem,
         ui64,
@@ -161,7 +161,7 @@ struct TCachePolicy {
     ui32 MinHotSlots = 128; // Shared minimum for active tiers
     ui32 MinResizeStep = 256;
 
-    constexpr std::array<ui32, CacheTierCount> HotMinimums(bool keepActive) const noexcept;
+    constexpr std::array<ui32, CacheTierCount> HotMinimums(bool inMemoryActive) const noexcept;
 };
 
 template <class TTraits>
@@ -177,13 +177,13 @@ inline constexpr TCachePolicy CachePolicyFor<TTestTraits>{
 // Inline implementations
 
 inline constexpr std::array<ui32, CacheTierCount> TCachePolicy::HotMinimums(
-    bool keepActive) const noexcept
+    bool inMemoryActive) const noexcept
 {
-    if (!keepActive) {
+    if (!inMemoryActive) {
         return { MinHotSlots, HotLevelCount };
     }
-    const ui32 keep = Max<ui32>(HotLevelCount, MinHotSlots / CacheTierCount);
-    return { Max<ui32>(HotLevelCount, MinHotSlots - keep), keep };
+    const ui32 inMemory = Max<ui32>(HotLevelCount, MinHotSlots / CacheTierCount);
+    return { Max<ui32>(HotLevelCount, MinHotSlots - inMemory), inMemory };
 }
 
 inline void TTestTraits::Invoke(ECacheHookPoint point, TCacheItem cacheItem) const noexcept {

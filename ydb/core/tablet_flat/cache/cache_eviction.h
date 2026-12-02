@@ -16,7 +16,7 @@ class TCacheItemRefImpl;
 template <class TTraits>
 class TOperationItemRef;
 
-class TKeepReclaimScan {
+class TInMemoryReclaimScan {
 public:
     bool HasMore() const noexcept {
         return ChunksRemaining_ != 0;
@@ -54,33 +54,34 @@ public:
     }
 
     // Policy resizing and maintenance
-    bool UpdateKeepLimit(ui64 limit) noexcept;
-    ui64 KeepLimit() const noexcept;
-    ui64 KeepAllocation() const noexcept;
-    void SetKeepAllocation(ui64 bytes) noexcept;
+    bool UpdateInMemoryLimit(ui64 limit) noexcept;
+    ui64 InMemoryLimit() const noexcept;
+    ui64 InMemoryAllocation() const noexcept;
+    void SetInMemoryAllocation(ui64 bytes) noexcept;
     bool ReclaimRegularTo(
         TSpaceOperation& spaceOp,
         ui64 regularTarget,
         ui64 stepBytes,
-        TKeepReclaimScan* scan) noexcept;
-    bool ReclaimRegularForKeep(
+        TInMemoryReclaimScan* scan) noexcept;
+    bool ReclaimRegularForInMemory(
         TSpaceOperation& spaceOp,
         ui64 bytes,
         ui64 stepBytes,
-        TKeepReclaimScan* scan) noexcept;
-    bool ReclaimStaleKeep(TSpaceOperation& spaceOp, ui64 bytes, TKeepReclaimScan* scan) noexcept;
-    void RefreshKeepLimits() noexcept;
+        TInMemoryReclaimScan* scan) noexcept;
+    bool
+    ReclaimStaleInMemory(TSpaceOperation& spaceOp, ui64 bytes, TInMemoryReclaimScan* scan) noexcept;
+    void RefreshInMemoryLimits() noexcept;
 
     void MarkSoftLimitPressure() noexcept {
         SoftLimitPressure_.store(true, std::memory_order_relaxed);
     }
 
-    bool NeedsKeepTrim() const noexcept {
-        return Cache_.Memory_.InMemoryOverLimit(KeepAllocation());
+    bool NeedsInMemoryTrim() const noexcept {
+        return Cache_.Memory_.InMemoryOverLimit(InMemoryAllocation());
     }
 
-    bool HasKeepWork() const noexcept {
-        return KeepRequestedBytes_.load(std::memory_order_relaxed) != 0
+    bool HasInMemoryWork() const noexcept {
+        return InMemoryRequestedBytes_.load(std::memory_order_relaxed) != 0
             || Cache_.Memory_.InMemoryOwnedPages() != 0;
     }
 
@@ -96,10 +97,10 @@ private:
     friend class TCacheTestAccess;
 
     // Placement reconciliation
-    bool WantsKeepPage(TSpaceOperation& spaceOp, const THandle& page) noexcept;
+    bool WantsInMemoryPage(TSpaceOperation& spaceOp, const THandle& page) noexcept;
     bool ReconcilePage(TSpaceOperation& spaceOp, TCacheItemRefImpl<TTraits>& owner) noexcept;
     bool TouchPage(TSpaceOperation& spaceOp, TCacheItemRefImpl<TTraits>& owner) noexcept;
-    TInMemoryReservation ReserveKeepForDemand(TSpaceOperation& spaceOp, ui64 bytes) noexcept;
+    TInMemoryReservation ReserveInMemoryForDemand(TSpaceOperation& spaceOp, ui64 bytes) noexcept;
 
     template <bool Demand, bool Reclaim = false>
     bool ApplyPageCacheMode(
@@ -107,7 +108,7 @@ private:
         TCacheItemRefImpl<TTraits>& owner,
         bool demoteHot = true) noexcept;
     bool TryReTier(TSpaceOperation& spaceOp, TCacheItem item, THandleState source) noexcept;
-    void PutInKeep(
+    void PutInInMemory(
         TSpaceOperation& spaceOp,
         TCacheItemRefImpl<TTraits>& owner,
         THandleState moved,
@@ -169,22 +170,22 @@ private:
     }
 
     // Policy resizing and maintenance
-    bool TrimKeep(TSpaceOperation& spaceOp, TKeepReclaimScan* scan) noexcept;
-    bool ReclaimForKeepPreload(
+    bool TrimInMemory(TSpaceOperation& spaceOp, TInMemoryReclaimScan* scan) noexcept;
+    bool ReclaimForInMemoryPreload(
         TSpaceOperation& spaceOp,
         ECacheTier source,
-        TKeepReclaimScan* scan,
+        TInMemoryReclaimScan* scan,
         ui64 bytes,
         ui64 stepBytes,
         ui64 regularTarget = Max<ui64>(),
-        bool trimKeep = false) noexcept;
+        bool trimInMemory = false) noexcept;
     bool TryReclaimPage(
         TSpaceOperation& spaceOp,
         ECacheTier source,
         ui64 raw,
         bool cold,
         ui64* aged = nullptr,
-        bool trimKeep = false) noexcept;
+        bool trimInMemory = false) noexcept;
     static ui64 FractionCeil(ui64 value, double fraction) noexcept;
 
     static Y_FORCE_INLINE bool ExceedsLimit(ui64 usage, ui64 limit, ui64 bytes) noexcept {
@@ -198,7 +199,7 @@ private:
     ReclaimToLimits(TSpaceOperation& spaceOp, ui64 softLimit, ui32 step, ui64 bytes = 0) noexcept;
 
     Y_FORCE_INLINE ui32 MinimumHotSlots(ECacheTier tier) const noexcept {
-        return Cache_.Policy_.HotMinimums(HasKeepWork())[tier];
+        return Cache_.Policy_.HotMinimums(HasInMemoryWork())[tier];
     }
 
     ui32 ShrinkHotTarget(ui32 effectiveHotSlots, ui32 step, ui32 minimum) const noexcept;
@@ -221,12 +222,12 @@ private:
     TCacheColdPolicy<TTraits> ColdPolicy_;
 
     // Controller state
-    std::atomic<ui64> KeepRequestedBytes_{ 0 };
-    std::atomic<ui64> KeepAllocatedBytes_{ Max<ui64>() };
+    std::atomic<ui64> InMemoryRequestedBytes_{ 0 };
+    std::atomic<ui64> InMemoryAllocatedBytes_{ Max<ui64>() };
     std::array<std::atomic<ui64>, CacheTierCount> ColdGrowthCursor_{};
     std::array<std::atomic<ui64>, CacheTierCount> HotGrowthCursor_{};
     std::atomic<bool> SoftLimitPressure_{ false };
-    std::atomic<ui64> ObservedKeepLimit_{ 0 };
+    std::atomic<ui64> ObservedInMemoryLimit_{ 0 };
 };
 
 // Leave operation constructors implicitly instantiated
@@ -234,8 +235,8 @@ template <class TTraits>
 class TCacheEvictionOperation {
 public:
     // Placement reconciliation
-    Y_FORCE_INLINE bool WantsKeepPage(const THandle& page) noexcept {
-        return Cache_.Eviction_.WantsKeepPage(SpaceOp_, page);
+    Y_FORCE_INLINE bool WantsInMemoryPage(const THandle& page) noexcept {
+        return Cache_.Eviction_.WantsInMemoryPage(SpaceOp_, page);
     }
 
     Y_FORCE_INLINE bool ReconcilePage(TCacheItemRefImpl<TTraits>& owner) noexcept {
@@ -246,8 +247,8 @@ public:
         return Cache_.Eviction_.TouchPage(SpaceOp_, owner);
     }
 
-    Y_FORCE_INLINE TInMemoryReservation ReserveKeepForDemand(ui64 bytes) noexcept {
-        return Cache_.Eviction_.ReserveKeepForDemand(SpaceOp_, bytes);
+    Y_FORCE_INLINE TInMemoryReservation ReserveInMemoryForDemand(ui64 bytes) noexcept {
+        return Cache_.Eviction_.ReserveInMemoryForDemand(SpaceOp_, bytes);
     }
 
     // Hot routing and eviction
@@ -305,8 +306,8 @@ public:
     }
 
     // Policy resizing and maintenance
-    Y_FORCE_INLINE bool TrimKeep(TKeepReclaimScan* scan = nullptr) noexcept {
-        return Cache_.Eviction_.TrimKeep(SpaceOp_, scan);
+    Y_FORCE_INLINE bool TrimInMemory(TInMemoryReclaimScan* scan = nullptr) noexcept {
+        return Cache_.Eviction_.TrimInMemory(SpaceOp_, scan);
     }
 
     Y_FORCE_INLINE bool Reclaim(ui64 bytes = 0) noexcept {

@@ -15,29 +15,32 @@ void TCacheCollections<TTraits>::SetSkipBTreeIndexV1Shadow(TCollection& owner, b
     if (previous != skip) {
         owner.PageCollection()->SetSkipBTreeIndexV1Shadow(skip);
     }
-    PublishKeepPageBytes(owner);
+    PublishInMemoryEligibleBytes(owner);
 }
 
 template <class TTraits>
-void TCacheCollections<TTraits>::PublishKeepPageBytes(TCollection& owner) noexcept {
+void TCacheCollections<TTraits>::PublishInMemoryEligibleBytes(TCollection& owner) noexcept {
     constexpr ui32 Publishing = 1;
     constexpr ui32 Changed = 2;
-    if (owner.KeepAccountingState_.fetch_or(Publishing | Changed, std::memory_order_acq_rel)
+    if (owner.InMemoryAccountingState_.fetch_or(Publishing | Changed, std::memory_order_acq_rel)
         & Publishing) {
         return; // The active publisher will pick up this update; other cache operations do not wait.
     }
     for (;;) {
-        owner.KeepAccountingState_.fetch_and(~Changed, std::memory_order_acquire);
-        Cache_.InvokeHook(ECacheHookPoint::BeforeKeepBytesPublished, owner.CacheItem.CacheItem());
-        const bool keep = owner.GetCacheMode() == ECacheMode::TryKeepInMemory;
-        const ui64 resident = keep ? owner.InMemoryEligibleResidentBytes() : 0;
-        const ui64 active = keep ? owner.InMemoryEligibleReadyBytes() : 0;
-        Cache_.Memory_.UpdateInMemoryEligibleResidentBytes(owner.ReportedKeepResidentBytes_, resident);
-        Cache_.Memory_.UpdateInMemoryEligibleReadyBytes(owner.ReportedKeepReadyBytes_, active);
-        owner.ReportedKeepResidentBytes_ = resident;
-        owner.ReportedKeepReadyBytes_ = active;
+        owner.InMemoryAccountingState_.fetch_and(~Changed, std::memory_order_acquire);
+        Cache_.InvokeHook(
+            ECacheHookPoint::BeforeInMemoryEligibleBytesPublished, owner.CacheItem.CacheItem());
+        const bool inMemory = owner.GetCacheMode() == ECacheMode::TryKeepInMemory;
+        const ui64 resident = inMemory ? owner.InMemoryEligibleResidentBytes() : 0;
+        const ui64 active = inMemory ? owner.InMemoryEligibleReadyBytes() : 0;
+        Cache_.Memory_.UpdateInMemoryEligibleResidentBytes(
+            owner.ReportedInMemoryEligibleResidentBytes_, resident);
+        Cache_.Memory_.UpdateInMemoryEligibleReadyBytes(
+            owner.ReportedInMemoryEligibleReadyBytes_, active);
+        owner.ReportedInMemoryEligibleResidentBytes_ = resident;
+        owner.ReportedInMemoryEligibleReadyBytes_ = active;
         ui32 expected = Publishing;
-        if (owner.KeepAccountingState_.compare_exchange_strong(
+        if (owner.InMemoryAccountingState_.compare_exchange_strong(
                 expected, 0, std::memory_order_release, std::memory_order_relaxed)) {
             return;
         }
@@ -65,7 +68,7 @@ void TCacheCollections<TTraits>::AddResidentPageBytes(
     if (type == NTable::NPage::EPage::BTreeIndex) {
         add(owner.BTreeIndexV1ResidentBytes_);
     }
-    PublishKeepPageBytes(owner);
+    PublishInMemoryEligibleBytes(owner);
     if (!owner.BytesNotificationPending_.exchange(true, std::memory_order_acq_rel)) {
         Cache_.NotifyCollectionBytesChanged(owner.Id(), owner.CacheItem);
     }
@@ -84,7 +87,7 @@ void TCacheCollections<TTraits>::AddReadyPageBytes(
     if (type == NTable::NPage::EPage::BTreeIndex) {
         owner.BTreeIndexV1ReadyBytes_.fetch_add(bytes, std::memory_order_relaxed);
     }
-    PublishKeepPageBytes(owner);
+    PublishInMemoryEligibleBytes(owner);
 }
 
 template <class TTraits>
@@ -789,8 +792,10 @@ bool TCacheCollections<TTraits>::FinishStickyPromotion(
     THandle& page = spaceOp.Handles()[pageItem.Index()];
     const ECacheTier sourceTier =
         THandleState::FromRaw(page.State.load(std::memory_order_acquire)).Tier();
-    Cache_.Memory_.Residency.Hot(sourceTier).TransferBytesTo(Cache_.Memory_.Residency.Sticky(), bytes);
-    Cache_.Memory_.Residency.Hot(sourceTier).TransferPageTo(Cache_.Memory_.Residency.Sticky(), EItemKind::Page);
+    Cache_.Memory_.Residency.Hot(sourceTier)
+        .TransferBytesTo(Cache_.Memory_.Residency.Sticky(), bytes);
+    Cache_.Memory_.Residency.Hot(sourceTier)
+        .TransferPageTo(Cache_.Memory_.Residency.Sticky(), EItemKind::Page);
     TOperationItemRef<TTraits> collectionRef(spaceOp);
     if (!LinkStickyPage(spaceOp, pageItem, collectionRef.Get())) {
         ui64 claimedRaw = page.State.load(std::memory_order_relaxed);
@@ -801,7 +806,8 @@ bool TCacheCollections<TTraits>::FinishStickyPromotion(
             if (page.State.compare_exchange_weak(
                     claimedRaw, claimed.WithSticky(EStickyState::None).Raw(),
                     std::memory_order_acq_rel, std::memory_order_relaxed)) {
-                Cache_.Memory_.Residency.Sticky().TransferBytesTo(Cache_.Memory_.Residency.Hot(sourceTier), bytes);
+                Cache_.Memory_.Residency.Sticky().TransferBytesTo(
+                    Cache_.Memory_.Residency.Hot(sourceTier), bytes);
                 Cache_.Memory_.Residency.Sticky().TransferPageTo(
                     Cache_.Memory_.Residency.Hot(sourceTier), EItemKind::Page);
                 Cache_.Memory_.ReleaseStickyOwnedBytes(EItemKind::Page, bytes);
@@ -929,14 +935,14 @@ bool TCacheCollections<TTraits>::SetPagesCacheMode(
     if (previousMode == mode) {
         return true;
     }
-    const bool wasKeep = previousMode == ECacheMode::TryKeepInMemory;
-    const bool keep = mode == ECacheMode::TryKeepInMemory;
-    if (wasKeep != keep) {
-        value.KeepGeneration_.fetch_add(1, std::memory_order_acq_rel);
+    const bool wasInMemory = previousMode == ECacheMode::TryKeepInMemory;
+    const bool inMemory = mode == ECacheMode::TryKeepInMemory;
+    if (wasInMemory != inMemory) {
+        value.InMemoryGeneration_.fetch_add(1, std::memory_order_acq_rel);
     }
     value.CacheMode_.store(mode, std::memory_order_release);
-    PublishKeepPageBytes(value);
-    if (keep || (previousMode == ECacheMode::Sticky && mode == ECacheMode::Regular)) {
+    PublishInMemoryEligibleBytes(value);
+    if (inMemory || (previousMode == ECacheMode::Sticky && mode == ECacheMode::Regular)) {
         // Publish the destination mode before withdrawing the previous Sticky ownership.
         DrainStickyPages(spaceOp, value);
     }
@@ -1041,7 +1047,7 @@ void TCacheCollections<TTraits>::FinishDetach(
     Cache_.AdvanceColdMembership(handle);
     TCollection& value = *handle.Payload.Collection.Value;
     value.CacheMode_.store(ECacheMode::Regular, std::memory_order_release);
-    PublishKeepPageBytes(value);
+    PublishInMemoryEligibleBytes(value);
     DrainStickyPages(spaceOp, value);
     Y_ABORT_UNLESS(Unlink(spaceOp, registry, collectionItem, EHandleState::Sticky));
 

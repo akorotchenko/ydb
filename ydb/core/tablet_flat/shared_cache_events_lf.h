@@ -42,7 +42,7 @@ enum EEv {
     EvResult,
     EvInFlightReleased,
     EvRequestAnswered,
-    EvKeepPageEvicted,
+    EvInMemoryPageEvicted,
     EvResourcesAvailable,
     EvCollectionReleased,
     EvCollectionBytesChanged,
@@ -439,8 +439,8 @@ struct TEvCollectionReleased : public TEventLocal<TEvCollectionReleased, EvColle
     {}
 };
 
-struct TEvKeepPageEvicted : public TEventLocal<TEvKeepPageEvicted, EvKeepPageEvicted> {
-    TEvKeepPageEvicted(
+struct TEvInMemoryPageEvicted : public TEventLocal<TEvInMemoryPageEvicted, EvInMemoryPageEvicted> {
+    TEvInMemoryPageEvicted(
             const TLogoBlobID& collectionId,
             TCollectionCacheItem cacheItem,
             ui64 generation,
