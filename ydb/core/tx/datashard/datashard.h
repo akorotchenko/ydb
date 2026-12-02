@@ -1383,6 +1383,7 @@ namespace TEvDataShard {
         EStatus Status;
         TMaybe<TString> Error;
         TVector<TString> Parts;
+        TString TableShardDigest;
 
         explicit TEvChangeS3UploadStatus(const TActorId& replyTo, ui64 txId, EStatus status, TVector<TString>&& parts)
             : ReplyTo(replyTo)
@@ -1407,6 +1408,7 @@ namespace TEvDataShard {
         using TS3Upload = NDataShard::TS3Upload;
 
         TMaybe<TS3Upload> Upload;
+        TString TableShardDigest;
 
         TEvS3Upload() = default;
 
