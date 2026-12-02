@@ -371,7 +371,7 @@ bool TCache::ReclaimCollectionPagesForShrink(
         TOperationItemRef owner(spaceOp, cacheOp.TryAcquireStructural(item));
         if (owner
             && page.Key0.load(std::memory_order_relaxed) == collection.Raw()
-            && !cacheOp.Eviction().WantsKeepPage(page)
+            && !cacheOp.Eviction().WantsInMemoryPage(page)
             && cacheOp.Eviction().ReconcilePage(owner.Get())) {
             cacheOp.Eviction().RouteOwnedHot(owner.Get(), EHotLevel::L1);
             return true;

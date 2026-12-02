@@ -88,7 +88,7 @@ public:
         UNIT_ASSERT(cache.SetCollectionPagesCacheMode(Collection.CacheItem(), ECacheMode::Regular));
     }
 
-        void KeepCollection(const TActorId& owner) {
+    void InMemoryCollection(const TActorId& owner) {
         Collection->GetActorState()->InMemoryOwners.insert(owner);
         auto& cache = TCache::Get();
         UNIT_ASSERT(
@@ -107,7 +107,7 @@ public:
         TCache::TOperation BeginOperation() override {
             LookupBatches.push_back(0);
             return TCache::Get().BeginOperation();
-    }
+        }
 
         NActors::TSharedData
         FindPage(TCacheOperationView<TProdTraits>&, TCollection&, TPageOffset offset) override {
@@ -118,7 +118,7 @@ public:
             ++LookupBatches.back();
             if (const auto* page = CorePages.FindPtr(offset)) {
                 return *page;
-            }
+        }
             return {};
     }
 
@@ -219,11 +219,11 @@ Y_UNIT_TEST_SUITE_F(TCacheBTreeWalkController, ::NKikimr::NTable::NTest::TTableC
             TCacheThreadTestAccess::CurrentHazard(TCache::Get()).State.load()));
     }
 
-    Y_UNIT_TEST(CoreKeepIndexUsesPendingQueueAndParsesReadyPage) {
+    Y_UNIT_TEST(CoreInMemoryIndexUsesPendingQueueAndParsesReadyPage) {
         TWalkHostMock host;
         TCacheBTreeWalkController walks(host);
         const TActorId owner(1, TStringBuf("owner"));
-        host.KeepCollection(owner);
+        host.InMemoryCollection(owner);
 
         const auto dataPage1 = TPageLocation::FromByteOffset(2000, 10, EPage::DataPage, 1);
         const auto dataPage2 = TPageLocation::FromByteOffset(3000, 10, EPage::DataPage, 2);
@@ -277,7 +277,7 @@ Y_UNIT_TEST_SUITE_F(TCacheBTreeWalkController, ::NKikimr::NTable::NTest::TTableC
         const TActorId owner(1, TStringBuf("owner"));
         auto seed = MakeSeed(host, 0);
         seed.IndexCollectionId = host.Collection->Id();
-        host.KeepCollection(owner);
+        host.InMemoryCollection(owner);
 
         walks.UpdateSeeds(*host.Collection, owner, { seed });
         walks.Advance();
@@ -437,7 +437,7 @@ Y_UNIT_TEST_SUITE_F(TCacheBTreeWalkController, ::NKikimr::NTable::NTest::TTableC
         seed.LevelCount = 2;
         seed.QueueDataPages = true;
         seed.Sticky = true;
-        host.KeepCollection(owner);
+        host.InMemoryCollection(owner);
         const auto blocker = TPageLocation::FromByteOffset(8000, 10, EPage::DataPage, 8);
         auto& pending = host.PendingInMemoryPages[host.Collection->Id()];
         pending.emplace(blocker);
@@ -473,7 +473,7 @@ Y_UNIT_TEST_SUITE_F(TCacheBTreeWalkController, ::NKikimr::NTable::NTest::TTableC
         seed.IndexCollectionId = host.Collection->Id();
         seed.Root = TPageLocation::FromByteOffset(3000, 10, EPage::DataPage, 2);
         seed.LevelCount = 0;
-        host.KeepCollection(owner);
+        host.InMemoryCollection(owner);
         auto& pending = host.PendingInMemoryPages[host.Collection->Id()];
         pending.emplace(blocker);
 
@@ -500,7 +500,7 @@ Y_UNIT_TEST_SUITE_F(TCacheBTreeWalkController, ::NKikimr::NTable::NTest::TTableC
         seed.Root = TPageLocation::FromByteOffset(3000, 10, EPage::DataPage, 2);
         seed.LevelCount = 0;
         seed.QueueDataPages = true;
-        host.KeepCollection(owner);
+        host.InMemoryCollection(owner);
 
         walks.UpdateSeeds(*host.Collection, owner, { seed });
         walks.Advance();
@@ -550,7 +550,7 @@ Y_UNIT_TEST_SUITE_F(TCacheBTreeWalkController, ::NKikimr::NTable::NTest::TTableC
         seed.IndexCollectionId = host.Collection->Id();
         seed.Root = TPageLocation::FromByteOffset(3000, 10, EPage::DataPage, 2);
         seed.LevelCount = 0;
-        host.KeepCollection(owner);
+        host.InMemoryCollection(owner);
         auto& pending = host.PendingInMemoryPages[host.Collection->Id()];
         pending.emplace(TPageLocation::FromByteOffset(2000, 10, EPage::DataPage, 1));
 

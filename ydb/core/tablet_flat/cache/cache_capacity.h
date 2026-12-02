@@ -38,7 +38,8 @@ public:
             || Cache_.Space_->CurrentConfiguration().HandleCount() != TargetHandleCount()
             || Cache_.Space_->CurrentConfiguration().Tiers != Target_.Tiers
             || TierRebalanceRequested_.load(std::memory_order_acquire)
-            || TargetKeepActive_.load(std::memory_order_relaxed) != Cache_.Eviction_.HasKeepWork();
+            || TargetInMemoryActive_.load(std::memory_order_relaxed)
+            != Cache_.Eviction_.HasInMemoryWork();
     }
 
     ui64 TargetHandleCount() const noexcept {
@@ -86,7 +87,7 @@ private:
     TCacheCapacityConfig Target_;
     TTransition Transition_;
     std::atomic<bool> TierRebalanceRequested_{ true };
-    std::atomic<bool> TargetKeepActive_{ false };
+    std::atomic<bool> TargetInMemoryActive_{ false };
 };
 
 } // namespace NKikimr::NSharedCache

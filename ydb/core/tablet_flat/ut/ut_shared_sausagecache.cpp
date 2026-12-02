@@ -245,7 +245,7 @@ void AssertBestEffortInMemory(const THolder<TCacheCounters>& counters, ui64 targ
     UNIT_ASSERT_LE(counters->ActiveInMemoryBytes->Val(), static_cast<i64>(targetBytes));
 }
 
-void AssertKeepReads(const TRetriedCounters& retried) {
+void AssertInMemoryReads(const TRetriedCounters& retried) {
     UNIT_ASSERT_VALUES_EQUAL(retried, (TVector<ui32>{ 100 }));
 }
 
@@ -285,16 +285,11 @@ void RestartAndClearCache(TMyEnvBase& env, ui64 memoryLimit = Max<ui64>()) {
         counters->ActiveBytes->Val() + counters->PassiveBytes->Val(), 0,
         "hot="
             << (core ? core->HotBytes() : 0)
-            << " cold="
-            << (core ? core->ColdBytes() : 0)
-            << " sticky="
-            << (core ? core->StickyBytes() : 0)
-            << " keep="
-            << (core ? core->KeepColdBytes() : 0)
-            << " in-flight="
-            << counters->LoadInFlyPages->Val()
-            << " pending="
-            << counters->PendingRequests->Val());
+            << " cold=" << (core ? core->ColdBytes() : 0)
+            << " sticky=" << (core ? core->StickyBytes() : 0)
+            << " keep=" << (core ? core->InMemoryColdBytes() : 0)
+            << " in-flight=" << counters->LoadInFlyPages->Val()
+            << " pending=" << counters->PendingRequests->Val());
     env->Send(MakeSharedPageCacheId(), TActorId{}, new NMemory::TEvConsumerLimit(memoryLimit));
     WaitEvent(env, NMemory::EvConsumerLimit);
     env.FireDummyTablet(ui32(NFake::TDummy::EFlg::Comp));
@@ -1293,7 +1288,7 @@ Y_UNIT_TEST(TryKeepInMemoryMode_Basics) {
     }
 
     LogCounters(counters);
-    AssertKeepReads(retried);
+    AssertInMemoryReads(retried);
     UNIT_ASSERT_LE(counters->ActiveBytes->Val(), static_cast<i64>(32_MB));
     UNIT_ASSERT_DOUBLES_EQUAL(counters->TargetInMemoryBytes->Val(), static_cast<i64>(10_MB), static_cast<i64>(1_MB / 3));
     AssertBestEffortInMemory(counters, 10_MB);
@@ -1323,7 +1318,7 @@ Y_UNIT_TEST(TryKeepInMemoryMode_Basics) {
         env.SendSync(new NFake::TEvExecute{ new TTxReadRows(TableId, key, retried) }, true);
     }
     LogCounters(counters);
-    AssertKeepReads(retried);
+    AssertInMemoryReads(retried);
     UNIT_ASSERT_LE(counters->ActiveBytes->Val(), static_cast<i64>(32_MB));
     UNIT_ASSERT_DOUBLES_EQUAL(counters->TargetInMemoryBytes->Val(), static_cast<i64>(10_MB), static_cast<i64>(1_MB / 3));
     AssertBestEffortInMemory(counters, 10_MB);
@@ -1375,7 +1370,7 @@ Y_UNIT_TEST(TryKeepInMemoryMode_BTreeIndex_V2) {
         DoReadRows(env, new TTxReadRows(TableId, key, retried), true);
     }
 
-    AssertKeepReads(retried);
+    AssertInMemoryReads(retried);
     UNIT_ASSERT_VALUES_EQUAL(counters->CacheMissInMemoryPages->Val(), 0);
 
     RestartAndClearCache(env, cacheLimit);
@@ -1394,7 +1389,7 @@ Y_UNIT_TEST(TryKeepInMemoryMode_BTreeIndex_V2) {
         DoReadRows(env, new TTxReadRows(TableId, key, retried), true);
     }
 
-    AssertKeepReads(retried);
+    AssertInMemoryReads(retried);
 }
 
 Y_UNIT_TEST(TryKeepInMemoryMode_BTreeIndex_V2_Enabling) {
@@ -1433,7 +1428,7 @@ Y_UNIT_TEST(TryKeepInMemoryMode_BTreeIndex_V2_Enabling) {
         DoReadRows(env, new TTxReadRows(TableId, key, retried), true);
     }
 
-    AssertKeepReads(retried);
+    AssertInMemoryReads(retried);
     UNIT_ASSERT_VALUES_EQUAL(counters->CacheMissInMemoryPages->Val(), 0);
 }
 
@@ -1706,9 +1701,9 @@ void CheckTableLargerThanInMemoryTier(bool bTreeIndexV2, bool limitedRatio, bool
     }
     if (lockFree) {
         UNIT_ASSERT_LT(counters->ActiveBytes->Val(), static_cast<i64>(cacheLimit));
-        // The LF gauge also includes Regular pages of Keep-mode collections
+        // The LF gauge also includes Regular pages of collections in TryKeepInMemory mode
         auto& cache = TCache::Get();
-        const ui64 keepLimit = cache.KeepLimit();
+        const ui64 keepLimit = cache.InMemoryLimit();
         UNIT_ASSERT_LE(keepLimit, cacheLimit);
         UNIT_ASSERT_LE(cache.InMemoryOwnedBytes(), keepLimit);
     } else {
@@ -1755,7 +1750,7 @@ Y_UNIT_TEST(TryKeepInMemoryMode_ReloadEvictedPage_Touched) {
     i64 evictedPages = 0;
     i64 fetchedPages = 0;
     auto observer = env.Env.AddObserver([&](TAutoPtr<IEventHandle>& ev) {
-        if (ev->GetTypeRewrite() == TEvKeepPageEvicted::EventType) {
+        if (ev->GetTypeRewrite() == TEvInMemoryPageEvicted::EventType) {
             ++evictedPages;
         } else if (ev->GetTypeRewrite() == NBlockIO::TEvFetch::EventType) {
             fetchedPages += ev->Get<NBlockIO::TEvFetch>()->PageCount();
@@ -1790,10 +1785,10 @@ Y_UNIT_TEST(TryKeepInMemoryMode_ReloadEvictedPage_Touched) {
     WaitInFlyDrain(env, counters);
     env->SimulateSleep(TDuration::MilliSeconds(1));
     const auto& cache = TCache::Get();
-    const ui64 keepLimit = cache.KeepLimit();
+    const ui64 keepLimit = cache.InMemoryLimit();
     UNIT_ASSERT_GT(keepLimit, 0);
     UNIT_ASSERT_GT(counters->TargetInMemoryBytes->Val(), static_cast<i64>(keepLimit));
-    UNIT_ASSERT_GE(cache.KeepTierReadyBytes(), keepLimit * 3 / 4);
+    UNIT_ASSERT_GE(cache.InMemoryTierReadyBytes(), keepLimit * 3 / 4);
     UNIT_ASSERT_LE(cache.InMemoryOwnedBytes(), keepLimit);
     const i64 evictionsAfterLoad = evictedPages;
     const i64 fetchesAfterLoad = fetchedPages;
@@ -1900,7 +1895,7 @@ Y_UNIT_TEST(TryKeepInMemoryMode_Enabling) {
     }
 
     LogCounters(counters);
-    AssertKeepReads(retried);
+    AssertInMemoryReads(retried);
     UNIT_ASSERT_LE(counters->ActiveBytes->Val(), static_cast<i64>(32_MB));
     UNIT_ASSERT_DOUBLES_EQUAL(counters->TargetInMemoryBytes->Val(), static_cast<i64>(10_MB), static_cast<i64>(1_MB / 3));
     AssertBestEffortInMemory(counters, 10_MB);
@@ -1930,7 +1925,7 @@ Y_UNIT_TEST(TryKeepInMemoryMode_Enabling) {
         env.SendSync(new NFake::TEvExecute{ new TTxReadRows(TableId, key, retried) }, true);
     }
     LogCounters(counters);
-    AssertKeepReads(retried);
+    AssertInMemoryReads(retried);
     UNIT_ASSERT_LE(counters->ActiveBytes->Val(), static_cast<i64>(32_MB));
     UNIT_ASSERT_DOUBLES_EQUAL(counters->TargetInMemoryBytes->Val(), static_cast<i64>(10_MB), static_cast<i64>(1_MB / 3));
     AssertBestEffortInMemory(counters, 10_MB);
@@ -2124,7 +2119,7 @@ Y_UNIT_TEST(TryKeepInMemoryMode_AfterCompaction) {
     }
 
     LogCounters(counters);
-    AssertKeepReads(retried);
+    AssertInMemoryReads(retried);
 
     const ui64 fetchesBeforeRestart = inMemFetchesCount;
 

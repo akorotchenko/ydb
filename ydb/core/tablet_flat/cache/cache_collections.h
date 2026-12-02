@@ -30,7 +30,7 @@ public:
 
     void AddResidentPageBytes(TCollection& owner, NTable::NPage::EPage type, i64 bytes) noexcept;
     void AddReadyPageBytes(TCollection& owner, NTable::NPage::EPage type, i64 bytes) noexcept;
-    void PublishKeepPageBytes(TCollection& owner) noexcept;
+    void PublishInMemoryEligibleBytes(TCollection& owner) noexcept;
 
     void SetSkipBTreeIndexV1Shadow(TCollection& owner, bool skip) noexcept;
 

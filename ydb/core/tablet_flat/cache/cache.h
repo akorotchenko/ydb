@@ -253,8 +253,8 @@ public:
             collection, requests, recordStats, waitForMemory, EPageAdmission::Bounded);
     }
 
-    // Keep preload waits for available resources
-    Y_FORCE_INLINE bool FindOrInsertKeepPreloadBatch(
+    // In-memory preload waits for available resources
+    Y_FORCE_INLINE bool FindOrInsertInMemoryPreloadBatch(
         TCollectionCacheItem collection,
         TArrayRef<TCachePageRequestImpl<TTraits>> requests) noexcept
     {
@@ -292,34 +292,38 @@ public:
 
     Y_FORCE_INLINE bool ReclaimCold() noexcept {
         auto cacheOp = BeginOperation();
-        return cacheOp.Eviction().ReclaimCold() || cacheOp.Eviction().ReclaimCold(ECacheTier::InMemory);
+        return cacheOp.Eviction().ReclaimCold()
+            || cacheOp.Eviction().ReclaimCold(ECacheTier::InMemory);
     }
 
     bool ReclaimSpareHandle() noexcept;
     bool ReclaimForAdmission(ui64 bytes) noexcept;
 
     bool
-    ReclaimRegularForKeep(ui64 bytes, ui64 stepBytes, TKeepReclaimScan* scan = nullptr) noexcept {
+    ReclaimRegularForInMemory(
+        ui64 bytes,
+        ui64 stepBytes,
+        TInMemoryReclaimScan* scan = nullptr) noexcept {
         auto op = BeginOperation();
-        return Eviction_.ReclaimRegularForKeep(op.SpaceOperation(), bytes, stepBytes, scan);
+        return Eviction_.ReclaimRegularForInMemory(op.SpaceOperation(), bytes, stepBytes, scan);
     }
 
-    bool ReclaimStaleKeep(ui64 bytes, TKeepReclaimScan* scan = nullptr) noexcept {
+    bool ReclaimStaleInMemory(ui64 bytes, TInMemoryReclaimScan* scan = nullptr) noexcept {
         auto op = BeginOperation();
-        return Eviction_.ReclaimStaleKeep(op.SpaceOperation(), bytes, scan);
+        return Eviction_.ReclaimStaleInMemory(op.SpaceOperation(), bytes, scan);
     }
 
     bool ReclaimRegularTo(
         ui64 regularTarget,
         ui64 stepBytes,
-        TKeepReclaimScan* scan = nullptr) noexcept
+        TInMemoryReclaimScan* scan = nullptr) noexcept
     {
         auto op = BeginOperation();
         return Eviction_.ReclaimRegularTo(op.SpaceOperation(), regularTarget, stepBytes, scan);
     }
 
-    void SetKeepAllocation(ui64 bytes) noexcept {
-        Eviction_.SetKeepAllocation(bytes);
+    void SetInMemoryAllocation(ui64 bytes) noexcept {
+        Eviction_.SetInMemoryAllocation(bytes);
     }
 
     void SetPreloadPayloadLimit(ui64 bytes) noexcept {
@@ -330,22 +334,22 @@ public:
         return Min(CurrentLimit(), PreloadPayloadLimit_.load(std::memory_order_relaxed));
     }
 
-    bool NeedsKeepTrim() const noexcept {
-        return Eviction_.NeedsKeepTrim();
+    bool NeedsInMemoryTrim() const noexcept {
+        return Eviction_.NeedsInMemoryTrim();
     }
 
-    ui64 KeepTierReadyBytes() const noexcept {
+    ui64 InMemoryTierReadyBytes() const noexcept {
         return Memory_.Residency.ReadyBytes(ECacheTier::InMemory);
     }
 
-    ui64 RegularBytesWithoutKeepMoves(ui64 keepTarget) const noexcept {
+    ui64 RegularBytesAfterInMemoryMoves(ui64 inMemoryTarget) const noexcept {
         const ui64 regular = Memory_.Residency.ReadyBytes(ECacheTier::Regular);
-        const ui64 keep = KeepTierReadyBytes();
+        const ui64 inMemory = InMemoryTierReadyBytes();
         const ui64 eligible = InMemoryEligibleReadyBytes();
         // Lazy retiering can leave old pages in Keep, so this is a lower bound on possible moves
         const ui64 moving =
-            Min(regular, eligible - Min(eligible, keep),
-                keepTarget - Min(keepTarget, InMemoryOwnedBytes()));
+            Min(regular, eligible - Min(eligible, inMemory),
+                inMemoryTarget - Min(inMemoryTarget, InMemoryOwnedBytes()));
         return regular - moving;
     }
 
@@ -409,7 +413,7 @@ public:
         return cacheOp.Eviction().EnforceCurrentLimit(0);
     }
 
-    bool RunMaintenance(TKeepReclaimScan* keepTrim = nullptr) noexcept;
+    bool RunMaintenance(TInMemoryReclaimScan* inMemoryTrim = nullptr) noexcept;
 
     ui64 CurrentLimit() const noexcept {
         return Memory_.CurrentLimit();
@@ -446,11 +450,13 @@ public:
     }
 
     ui64 HotBytes() const noexcept {
-        return Memory_.Residency.Hot(ECacheTier::Regular).Bytes() + Memory_.Residency.Hot(ECacheTier::InMemory).Bytes();
+        return Memory_.Residency.Hot(ECacheTier::Regular).Bytes()
+            + Memory_.Residency.Hot(ECacheTier::InMemory).Bytes();
     }
 
     ui64 HotPages() const noexcept {
-        return Memory_.Residency.Hot(ECacheTier::Regular).Pages() + Memory_.Residency.Hot(ECacheTier::InMemory).Pages();
+        return Memory_.Residency.Hot(ECacheTier::Regular).Pages()
+            + Memory_.Residency.Hot(ECacheTier::InMemory).Pages();
     }
 
     ui64 ColdPages() const noexcept {
@@ -467,7 +473,7 @@ public:
         return Memory_.Residency.Sticky().Pages();
     }
 
-    ui64 KeepColdPages() const noexcept {
+    ui64 InMemoryColdPages() const noexcept {
         return Memory_.Residency.Cold(ECacheTier::InMemory).Pages();
     }
 
@@ -493,7 +499,7 @@ public:
         return Memory_.Residency.Sticky().Bytes();
     }
 
-    ui64 KeepColdBytes() const noexcept {
+    ui64 InMemoryColdBytes() const noexcept {
         return Memory_.Residency.Cold(ECacheTier::InMemory).Bytes();
     }
 
@@ -557,23 +563,23 @@ public:
         return Memory_.ReservedPages();
     }
 
-    Y_FORCE_INLINE bool UpdateKeepLimit(ui64 limit) noexcept {
-        return Eviction_.UpdateKeepLimit(limit);
+    Y_FORCE_INLINE bool UpdateInMemoryLimit(ui64 limit) noexcept {
+        return Eviction_.UpdateInMemoryLimit(limit);
     }
 
     ui64 EvictableByteBudget() const noexcept {
         return Eviction_.EvictableByteBudget();
     }
 
-    ui64 KeepLimit() const noexcept {
-        return Eviction_.KeepLimit();
+    ui64 InMemoryLimit() const noexcept {
+        return Eviction_.InMemoryLimit();
     }
 
     ui64 InMemoryOwnedBytes() const noexcept {
         return Memory_.InMemoryOwnedBytes();
     }
 
-    struct TKeepLoadRoom {
+    struct TInMemoryTierRoom {
         ui64 Bytes = 0;
         ui64 Pages = 0;
     };
@@ -586,7 +592,7 @@ public:
         return Memory_.Residency.Retired().Bytes();
     }
 
-    ui64 KeepPendingBytes() const noexcept {
+    ui64 InMemoryPendingBytes() const noexcept {
         return Memory_.Residency.Tier(ECacheTier::InMemory).Pending.Bytes();
     }
 
@@ -672,7 +678,7 @@ private:
             return true;
         }
 
-        TInMemoryReservation KeepReservation;
+        TInMemoryReservation InMemoryReservation;
         TCacheKey Key;
         ui64 Size = 0;
         NTable::NPage::EPage Type = NTable::NPage::EPage::Undef;
@@ -757,7 +763,7 @@ private:
         TCacheItem cacheItem,
         EHandleState readyState = EHandleState::Hot,
         TCollection* pageOwner = nullptr,
-        TInMemoryReservation* keepReservation = nullptr,
+        TInMemoryReservation* inMemoryReservation = nullptr,
         TCachePendingBuffers* pendingBuffers = nullptr) noexcept;
 
     template <class TLookup>
@@ -1013,7 +1019,7 @@ private:
     bool IsPageSticky(TPageCacheItem page) const noexcept;
 
     bool ReclaimSpareHandle(TSpaceOperation& spaceOp) noexcept;
-    TKeepLoadRoom KeepLoadRoom(TSpaceOperation& spaceOp) noexcept;
+    TInMemoryTierRoom InMemoryTierRoom(TSpaceOperation& spaceOp) noexcept;
 
     // May finalize or reclaim an item while its mappings are protected
     void ReleaseCleanup(TSpaceOperation& spaceOp, TCacheItem cacheItem) noexcept {
@@ -1088,7 +1094,7 @@ private:
     Y_FORCE_INLINE void RefreshSoftLimit() noexcept {
         const ui64 softLimit =
             Memory_.RefreshSoftLimit(Policy_.CurrentLimitGap, Policy_.MinCurrentLimitGap);
-        Eviction_.RefreshKeepLimits();
+        Eviction_.RefreshInMemoryLimits();
         if (RetainedBytes() >= softLimit) {
             Eviction_.MarkSoftLimitPressure();
         }
@@ -1169,7 +1175,7 @@ public: // Cache table operations
         return Cache_.Find(*this, TLookup{ *this, collection, offset }, ref, preload);
     }
 
-    // An owning presence probe for optional loads, using free Keep credit without reheating
+    // An owning presence probe for optional loads, using free in-memory credit without reheating
     Y_FORCE_INLINE ECacheResultStatus FindForPreload(
         TCollectionCacheItem collection,
         ui64 offset,
@@ -1274,8 +1280,8 @@ public: // Cache helpers
         return Cache_.ReclaimSpareHandle(SpaceOp_);
     }
 
-    Y_FORCE_INLINE typename TCacheImpl<TTraits>::TKeepLoadRoom KeepLoadRoom() noexcept {
-        return Cache_.KeepLoadRoom(SpaceOp_);
+    Y_FORCE_INLINE typename TCacheImpl<TTraits>::TInMemoryTierRoom InMemoryTierRoom() noexcept {
+        return Cache_.InMemoryTierRoom(SpaceOp_);
     }
 
     Y_FORCE_INLINE EAcquireStatus TryAcquire(

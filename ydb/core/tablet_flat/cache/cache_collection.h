@@ -113,8 +113,8 @@ public:
         return 0;
     }
 
-    ui64 KeepGeneration() const noexcept {
-        return KeepGeneration_.load(std::memory_order_acquire);
+    ui64 InMemoryGeneration() const noexcept {
+        return InMemoryGeneration_.load(std::memory_order_acquire);
     }
 
     ui64 ResidentPageBytes() const noexcept {
@@ -126,7 +126,7 @@ public:
         return bytes > 0 ? static_cast<ui64>(bytes) : 0;
     }
 
-    bool IsKeepAllowedPage(NTable::NPage::EPage type) const noexcept {
+    bool IsInMemoryEligiblePage(NTable::NPage::EPage type) const noexcept {
         return !NPageCollection::IsDeadPage(type, PageCollection()->SkipBTreeIndexV1Shadow());
     }
 
@@ -176,7 +176,7 @@ private:
     const ui64 MetadataBytes_;
     std::atomic<TCollectionRegistry*> Registry_{ nullptr };
     std::atomic<ECacheMode> CacheMode_;
-    std::atomic<ui64> KeepGeneration_{ 0 };
+    std::atomic<ui64> InMemoryGeneration_{ 0 };
     std::atomic<ui64> ResidentPageBytes_{ 0 };
     // Ring transitions update this estimate after publishing their page state.
     std::atomic<i64> ReadyPageBytes_{ 0 };
@@ -188,11 +188,11 @@ private:
     std::atomic<i64> BTreeIndexV1ReadyBytes_{ 0 };
 
     // A nonblocking publisher folds concurrent counter/mode changes into core totals.
-    std::atomic<ui32> KeepAccountingState_{ 0 };
+    std::atomic<ui32> InMemoryAccountingState_{ 0 };
     std::atomic<bool> BytesNotificationPending_{ false };
     // Only the current publisher accesses these contributions.
-    ui64 ReportedKeepResidentBytes_ = 0;
-    ui64 ReportedKeepReadyBytes_ = 0;
+    ui64 ReportedInMemoryEligibleResidentBytes_ = 0;
+    ui64 ReportedInMemoryEligibleReadyBytes_ = 0;
 };
 
 inline ui64 TCollectionLocation::AccountedBytes() const noexcept {
