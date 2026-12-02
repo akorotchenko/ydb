@@ -1,0 +1,187 @@
+#pragma once
+
+#include "cache_item.h"
+
+#include <util/generic/algorithm.h>
+
+#include <array>
+#include <atomic>
+
+namespace NKikimr::NSharedCache {
+
+// State transitions can overtake category accounting, temporarily making these estimates negative.
+class TCacheCategoryUsage {
+public:
+    i64 BytesEstimate() const noexcept {
+        return Bytes_.load(std::memory_order_relaxed);
+    }
+
+    i64 PagesEstimate() const noexcept {
+        return Pages_.load(std::memory_order_relaxed);
+    }
+
+    ui64 Bytes() const noexcept {
+        return static_cast<ui64>(Max<i64>(BytesEstimate(), 0));
+    }
+
+    ui64 Pages() const noexcept {
+        return static_cast<ui64>(Max<i64>(PagesEstimate(), 0));
+    }
+
+    void AddBytes(i64 bytes) noexcept {
+        Bytes_.fetch_add(bytes, std::memory_order_relaxed);
+    }
+
+    void RemoveBytes(i64 bytes) noexcept {
+        Bytes_.fetch_sub(bytes, std::memory_order_relaxed);
+    }
+
+    void AddPage(EItemKind kind) noexcept {
+        if (kind == EItemKind::Page) {
+            Pages_.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+
+    void RemovePage(EItemKind kind) noexcept {
+        if (kind == EItemKind::Page) {
+            Pages_.fetch_sub(1, std::memory_order_relaxed);
+        }
+    }
+
+    void TransferBytesTo(TCacheCategoryUsage& destination, ui64 bytes) noexcept {
+        const i64 estimatedBytes = static_cast<i64>(bytes);
+        destination.Bytes_.fetch_add(estimatedBytes, std::memory_order_relaxed);
+        Bytes_.fetch_sub(estimatedBytes, std::memory_order_relaxed);
+    }
+
+    void TransferPageTo(TCacheCategoryUsage& destination, EItemKind kind) noexcept {
+        if (kind != EItemKind::Page) {
+            return;
+        }
+        destination.Pages_.fetch_add(1, std::memory_order_relaxed);
+        Pages_.fetch_sub(1, std::memory_order_relaxed);
+    }
+
+private:
+    std::atomic<i64> Bytes_{ 0 };
+    std::atomic<i64> Pages_{ 0 };
+};
+
+struct TCacheTierUsage {
+    TCacheCategoryUsage Hot;
+    TCacheCategoryUsage Cold;
+    TCacheCategoryUsage Pending;
+    std::atomic<i64> ReclaimableBytes{ 0 };
+    std::atomic<i64> ReclaimableItems{ 0 };
+};
+
+class TCacheResidency {
+public:
+    TCacheTierUsage& Tier(ECacheTier tier) noexcept {
+        return Tiers_[tier];
+    }
+
+    const TCacheTierUsage& Tier(ECacheTier tier) const noexcept {
+        return Tiers_[tier];
+    }
+
+    TCacheCategoryUsage& Hot(ECacheTier tier = ECacheTier::Regular) noexcept {
+        return Tier(tier).Hot;
+    }
+
+    const TCacheCategoryUsage& Hot(ECacheTier tier = ECacheTier::Regular) const noexcept {
+        return Tier(tier).Hot;
+    }
+
+    TCacheCategoryUsage& Cold(ECacheTier tier = ECacheTier::Regular) noexcept {
+        return Tier(tier).Cold;
+    }
+
+    const TCacheCategoryUsage& Cold(ECacheTier tier = ECacheTier::Regular) const noexcept {
+        return Tier(tier).Cold;
+    }
+
+    TCacheCategoryUsage& Sticky() noexcept {
+        return Sticky_;
+    }
+
+    const TCacheCategoryUsage& Sticky() const noexcept {
+        return Sticky_;
+    }
+
+    TCacheCategoryUsage& Retired() noexcept {
+        return Retired_;
+    }
+
+    const TCacheCategoryUsage& Retired() const noexcept {
+        return Retired_;
+    }
+
+    TCacheCategoryUsage& ResidentCategory(EHandleState state) noexcept;
+
+    ui64 ReadyBytes(ECacheTier tier) const noexcept {
+        return Hot(tier).Bytes() + Cold(tier).Bytes();
+    }
+
+    ui64 ReadyPages(ECacheTier tier) const noexcept {
+        return Hot(tier).Pages() + Cold(tier).Pages();
+    }
+
+    ui64 ColdReclaimableBytes(ECacheTier tier) const noexcept {
+        return static_cast<ui64>(
+            Max<i64>(Tier(tier).ReclaimableBytes.load(std::memory_order_relaxed), 0));
+    }
+
+    ui64 ColdReclaimableBytes() const noexcept {
+        return ColdReclaimableBytes(ECacheTier::Regular)
+            + ColdReclaimableBytes(ECacheTier::InMemory);
+    }
+
+    ui64 ColdReclaimableItems(ECacheTier tier) const noexcept {
+        return static_cast<ui64>(
+            Max<i64>(Tier(tier).ReclaimableItems.load(std::memory_order_relaxed), 0));
+    }
+
+    ui64 ColdReclaimableItems() const noexcept {
+        return ColdReclaimableItems(ECacheTier::Regular)
+            + ColdReclaimableItems(ECacheTier::InMemory);
+    }
+
+    // Returns true when a newly unreferenced Cold item can make progress
+    bool UpdateColdReclaimable(ui64 payloadBytes, THandleState before, THandleState after) noexcept;
+
+private:
+    std::array<TCacheTierUsage, CacheTierCount> Tiers_;
+    TCacheCategoryUsage Sticky_;
+    // Retired items lose their source tier and stay charged while owners hold them
+    TCacheCategoryUsage Retired_;
+};
+
+inline bool TCacheResidency::UpdateColdReclaimable(
+    ui64 payloadBytes,
+    THandleState before,
+    THandleState after) noexcept
+{
+    const auto reclaimable = [](THandleState state) {
+        return state.IsCold() && state.IsStickyNoneField() && state.Refs() == 0;
+    };
+    const bool wasReclaimable = reclaimable(before);
+    const bool isReclaimable = reclaimable(after);
+    if (wasReclaimable == isReclaimable && (!wasReclaimable || before.Tier() == after.Tier())) {
+        return false;
+    }
+    const i64 bytes = static_cast<i64>(payloadBytes);
+    if (wasReclaimable) {
+        auto& tier = Tier(before.Tier());
+        tier.ReclaimableBytes.fetch_sub(bytes, std::memory_order_relaxed);
+        tier.ReclaimableItems.fetch_sub(1, std::memory_order_relaxed);
+    }
+    if (isReclaimable) {
+        auto& tier = Tier(after.Tier());
+        tier.ReclaimableBytes.fetch_add(bytes, std::memory_order_relaxed);
+        tier.ReclaimableItems.fetch_add(1, std::memory_order_relaxed);
+    }
+    return isReclaimable;
+}
+
+} // namespace NKikimr::NSharedCache

@@ -2,6 +2,7 @@ LIBRARY()
 
 SRCS(
     cache/cache_accounting.cpp
+    cache/cache_memory.cpp
     defs.cpp
     defs.h
     flat_backup.cpp
