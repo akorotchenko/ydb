@@ -6,6 +6,8 @@
 
 * Fixed Topic producers to retry temporary overloads within the configured limits and reroute writes from inactive partitions.
 
+* Added `SkipTableChecksumValidation()` to S3 and filesystem import settings to skip table checksum validation independently of file checksum validation.
+
 * Fixed endpoint pessimization percentages so unhealthy endpoint pools trigger discovery correctly, including pools with more than 100 endpoints.
 
 * Added draft `TTabletClient::ReassignTablets()` and `TReassignTabletsOperation`, with progress available through `TOperationClient::Get()`.
