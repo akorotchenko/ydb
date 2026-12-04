@@ -636,7 +636,8 @@ Y_UNIT_TEST_SUITE(DataShardStats) {
         for (ui32 page = 0; page < collection->Total(); ++page) {
             const auto info = collection->Page(page);
             if (info.Type == ui32(NTable::EPage::BTreeIndex)
-                || info.Type == ui32(NTable::EPage::BTreeIndexV2)) {
+                || info.Type == ui32(NTable::EPage::BTreeIndexV2))
+            {
                 pageBudget = Max(pageBudget, info.Size + NActors::TSharedData::OverheadSize);
                 indexBytes += info.Size;
             }
@@ -750,7 +751,8 @@ Y_UNIT_TEST_SUITE(DataShardStats) {
             release(initialPages);
         } else if (retry) {
             while (
-                !requests.front()->Get()->WaitPad->HasPinnedPages.load(std::memory_order_acquire)) {
+                !requests.front()->Get()->WaitPad->HasPinnedPages.load(std::memory_order_acquire))
+            {
                 requests.Unblock(1);
                 runtime.WaitFor(
                     "statistics request with a retained frontier",

@@ -20,7 +20,8 @@ bool THotResize::ClaimCapacityTransition(const TTransition& transition) noexcept
     Y_DEBUG_ABORT_UNLESS(State_.load(std::memory_order_relaxed) & Locked);
     if (CapacityAbandoned_
         || CapacityTransition_
-        || (Phase_ != EHotResizePhase::Idle && Phase_ != EHotResizePhase::Cut)) {
+        || (Phase_ != EHotResizePhase::Idle && Phase_ != EHotResizePhase::Cut))
+    {
         return false;
     }
     CapacityTransition_ = &transition;
@@ -60,7 +61,8 @@ bool TCacheSpace::BeginBucketResize(ui8 newAddressBits) noexcept {
     if (newAddressBits == oldAddressBits + 1
         && newAddressBits <= ReservedCapacity_.AddressBits
         && CacheBucketCount(newAddressBits)
-            <= NewestView().BucketsBytes / sizeof(std::atomic<ui64>)) {
+            <= NewestView().BucketsBytes / sizeof(std::atomic<ui64>))
+    {
         direction = EBucketResize::Growing;
     } else if (newAddressBits + 1 == oldAddressBits) {
         direction = EBucketResize::Shrinking;
@@ -107,7 +109,8 @@ bool TCacheSpace::PublishBucketResizeCursor(ui32 cursor) noexcept {
     if (!state
         || state.Phase() != EBucketResizePhase::Activated
         || cursor > state.PairCount()
-        || cursor < state.Cursor()) {
+        || cursor < state.Cursor())
+    {
         return false;
     }
     BucketResizeState_.store(
@@ -125,7 +128,8 @@ bool TCacheSpace::PrepareNextBucketResizePair() noexcept {
     if (!state
         || state.Cursor() >= state.PairCount()
         || (state.Phase() != EBucketResizePhase::CursorPublished
-            && state.Phase() != EBucketResizePhase::Closed)) {
+            && state.Phase() != EBucketResizePhase::Closed))
+    {
         return false;
     }
     BucketResizeState_.store(
@@ -146,7 +150,8 @@ bool TCacheSpace::FinishBucketResize() noexcept {
         || (state.Direction() == EBucketResize::Shrinking
             && state.Phase() != EBucketResizePhase::Closed)
         || (state.Direction() == EBucketResize::Growing
-            && state.Phase() != EBucketResizePhase::CursorPublished)) {
+            && state.Phase() != EBucketResizePhase::CursorPublished))
+    {
         return false;
     }
 
@@ -178,7 +183,8 @@ bool TCacheSpace::BeginHotResize(
     if (resize.Phase_ != EHotResizePhase::Idle
         || !THotRingLayout{ targetEffectiveHotSlots }.IsValid()
         || targetEffectiveHotSlots > maximumHotSlots
-        || targetEffectiveHotSlots == currentEffectiveHotSlots) {
+        || targetEffectiveHotSlots == currentEffectiveHotSlots)
+    {
         return false;
     }
 
@@ -196,7 +202,8 @@ bool TCacheSpace::BeginHotResize(
 
 bool TCacheSpace::DrainHotResize(THotResize& resize, ui32& level, ui64& raw) noexcept {
     if (resize.Phase_ != EHotResizePhase::Cut
-        || resize.NextCutSlot_ >= resize.OldEffectiveHotSlots_) {
+        || resize.NextCutSlot_ >= resize.OldEffectiveHotSlots_)
+    {
         return false;
     }
 
@@ -243,7 +250,8 @@ EPrepareResult TCacheSpace::PrepareTransitionImpl(
         || current.AllocationLimit != Capacity_.HandleCount()
         || spaceState.Resizing()
         || spaceState.AddressBits() != Capacity_.AddressBits
-        || !target.HasValidTierCapacity()) {
+        || !target.HasValidTierCapacity())
+    {
         return EPrepareResult::Rejected;
     }
 
@@ -251,7 +259,8 @@ EPrepareResult TCacheSpace::PrepareTransitionImpl(
     const ui32 generations = transfer ? 4 : 2;
     if ((transfer
          && (target.Tiers == Capacity_.Tiers || target.StaticBytes != Capacity_.StaticBytes))
-        || spaceState.Generation() > MaxSpaceGeneration - generations) {
+        || spaceState.Generation() > MaxSpaceGeneration - generations)
+    {
         return EPrepareResult::Rejected;
     }
 
@@ -263,7 +272,8 @@ EPrepareResult TCacheSpace::PrepareTransitionImpl(
         if ((old.HotSlots == 0) != (next.HotSlots == 0)
             || (!transfer
                 && (growing ? next.HotSlots < old.HotSlots || next.ColdSlots < old.ColdSlots
-                            : next.HotSlots > old.HotSlots || next.ColdSlots > old.ColdSlots))) {
+                            : next.HotSlots > old.HotSlots || next.ColdSlots > old.ColdSlots)))
+        {
             return EPrepareResult::Rejected;
         }
     }
@@ -313,21 +323,29 @@ bool TCacheSpace::PrepareMappings(TTransition& transition, TPrepareHook hook) no
             sizes[static_cast<size_t>(ESpaceMap::Buckets)])
         || !TryMappingSize(
             target.HandleCount(), sizeof(std::atomic<ui64>),
-            sizes[static_cast<size_t>(ESpaceMap::Free)])) {
+            sizes[static_cast<size_t>(ESpaceMap::Free)]))
+    {
         return false;
     }
 
-    for (auto mapping : { ESpaceMap::RegularHot, ESpaceMap::RegularCold, ESpaceMap::InMemoryHot,
-                          ESpaceMap::InMemoryCold }) {
+    for (auto mapping : {
+        ESpaceMap::RegularHot,
+        ESpaceMap::RegularCold,
+        ESpaceMap::InMemoryHot,
+        ESpaceMap::InMemoryCold,
+    })
+    {
         const auto& ring = RingStorage(view, mapping);
         if (!TryMappingSize(
-                ring.SlotCount, sizeof(std::atomic<ui64>), sizes[static_cast<size_t>(mapping)])) {
+                ring.SlotCount, sizeof(std::atomic<ui64>), sizes[static_cast<size_t>(mapping)]))
+        {
             return false;
         }
     }
 
     const auto prepare = [&](ESpaceMap mapping, TSpaceMapping& owner, size_t& bytes,
-                             auto*& slots) noexcept {
+                             auto*& slots) noexcept
+    {
         if constexpr (WithHook) {
             if (!hook.Run(mapping)) {
                 return false;
@@ -338,8 +356,13 @@ bool TCacheSpace::PrepareMappings(TTransition& transition, TPrepareHook hook) no
     };
     bool prepared = prepare(ESpaceMap::Handles, HandlesMapping_, view.HandlesBytes, view.Handles)
         && prepare(ESpaceMap::Buckets, BucketsMapping_, view.BucketsBytes, view.Buckets);
-    for (auto mapping : { ESpaceMap::RegularHot, ESpaceMap::RegularCold, ESpaceMap::InMemoryHot,
-                          ESpaceMap::InMemoryCold }) {
+    for (auto mapping : {
+        ESpaceMap::RegularHot,
+        ESpaceMap::RegularCold,
+        ESpaceMap::InMemoryHot,
+        ESpaceMap::InMemoryCold,
+    })
+    {
         auto& ring = RingStorage(view, mapping);
         if (!prepared) {
             break;
@@ -501,7 +524,8 @@ bool TCacheSpace::InitializeGrowth(TTransition& transition) noexcept {
 
 bool TCacheSpace::AppendFreeHandles(TTransition& transition) noexcept {
     if (transition.Phase_ != ETransitionPhase::AppendGrowth
-        || transition.Generation_ != CurrentSpaceState().Generation()) {
+        || transition.Generation_ != CurrentSpaceState().Generation())
+    {
         return false;
     }
 
@@ -540,7 +564,8 @@ bool TCacheSpace::PublishMigrationViewImpl(
          && transition.Phase_ != ETransitionPhase::InitializeGrowth)
         || expectedState.Resizing()
         || expectedState.AddressBits() != transition.OldConfiguration_.AddressBits
-        || expectedState.Generation() == MaxSpaceGeneration) {
+        || expectedState.Generation() == MaxSpaceGeneration)
+    {
         return false;
     }
 
@@ -587,7 +612,8 @@ bool TCacheSpace::PublishMigrationViewWithHook(
 bool TCacheSpace::TryDrainTransition(TTransition& transition) noexcept {
     if ((transition.Phase_ != ETransitionPhase::MigrationDrain
          && transition.Phase_ != ETransitionPhase::FinalDrain)
-        || transition.Generation_ != CurrentSpaceState().Generation()) {
+        || transition.Generation_ != CurrentSpaceState().Generation())
+    {
         return false;
     }
 
@@ -621,7 +647,8 @@ bool TCacheSpace::TryDrainBefore(ui32 publishedGeneration, ui32& nextHazardIndex
         hazardState |= SpaceHazardDrainWaiter;
         if (!state.compare_exchange_strong(
                 hazardState, ui64{ publishedGeneration } << 32, std::memory_order_acq_rel,
-                std::memory_order_relaxed)) {
+                std::memory_order_relaxed))
+        {
             continue;
         }
         ++nextHazardIndex;
@@ -635,7 +662,8 @@ bool TCacheSpace::PublishFinalView(TTransition& transition) noexcept {
         || transition.NextHazardIndex_ != HazardCount_
         || expectedState.Resizing()
         || expectedState.AddressBits() != transition.TargetConfiguration_.AddressBits
-        || expectedState.Generation() == MaxSpaceGeneration) {
+        || expectedState.Generation() == MaxSpaceGeneration)
+    {
         return false;
     }
 
@@ -788,7 +816,8 @@ template <bool WithHook>
 bool TCacheSpace::TryReleaseTransitionImpl(TTransition& transition, TReleaseHook hook) noexcept {
     if ((transition.Phase_ != ETransitionPhase::Release
          && transition.Phase_ != ETransitionPhase::ReleaseRetry)
-        || transition.NextHazardIndex_ != HazardCount_) {
+        || transition.NextHazardIndex_ != HazardCount_)
+    {
         return false;
     }
 
@@ -820,7 +849,8 @@ bool TCacheSpace::TryReleaseTransitionWithHook(
 
 bool TCacheSpace::CommitTransition(TTransition& transition) noexcept {
     if (transition.Phase_ != ETransitionPhase::Commit
-        || transition.ReleaseStage_ != ESpaceMap::Done) {
+        || transition.ReleaseStage_ != ESpaceMap::Done)
+    {
         return false;
     }
     Capacity_ = transition.TargetConfiguration_;
@@ -830,7 +860,8 @@ bool TCacheSpace::CommitTransition(TTransition& transition) noexcept {
 
 bool TCacheSpace::AbandonTransition(TTransition& transition) noexcept {
     if (transition.Phase_ == ETransitionPhase::Idle
-        || transition.Phase_ == ETransitionPhase::AbandonedForShutdown) {
+        || transition.Phase_ == ETransitionPhase::AbandonedForShutdown)
+    {
         return false;
     }
     if (transition.CanCancel()) {

@@ -65,7 +65,8 @@ struct TPageRequestCompletionTestAccess {
     }
 
     static void
-    PublishAfterCancel(TPageRequestCompletion& completion, ui32 index, TCachePageRef page) {
+    PublishAfterCancel(TPageRequestCompletion& completion, ui32 index, TCachePageRef page)
+    {
         const auto item = page.CacheItem();
         completion.Cancel();
         UNIT_ASSERT(!completion.PublishPage(index, page));
@@ -491,9 +492,9 @@ struct TSharedPageCacheMock {
         TIntrusivePtr<TPagesWaitPad> waitPad = {},
         bool readAhead = false)
     {
-        auto request = new TEvRequest(priority, collection, std::move(locations), ++RequestId);
-        request->WaitPad = std::move(waitPad);
-        request->ReadAhead = readAhead;
+        auto request = new TEvRequest(
+            priority, collection, std::move(locations), ++RequestId,
+            TEvRequest::TOptions{ .ReadAhead = readAhead, .WaitPad = std::move(waitPad) });
         Send(sender, request, eventCookie ? eventCookie : ui64(ERequestTypeCookie::Transaction));
 
         TWaitForFirstEvent<TEvRequest> waiter(Runtime);
@@ -587,8 +588,8 @@ struct TSharedPageCacheMock {
         const ECacheMode mode = cacheMode == ECacheMode::Regular && metadataOnly && stickyPages
             ? ECacheMode::Sticky
             : cacheMode;
-        auto attach = new TEvAttach(collection, mode, std::move(btreeSeeds), replayStickyWalk);
-        attach->OwnerStats = std::move(ownerStats);
+        auto attach = new TEvAttach(
+            collection, mode, std::move(btreeSeeds), replayStickyWalk, std::move(ownerStats));
         Send(
             sender, attach,
             1); // These tests inspect the core item in the optional acknowledgement.
@@ -819,7 +820,8 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
         previousFilter = sharedCache.Runtime.SetEventFilter(
             [&](NActors::TTestActorRuntimeBase& runtime, TAutoPtr<IEventHandle>& event) {
                 if (event->GetRecipientRewrite() == sharedCache.ActorId
-                    && event->GetTypeRewrite() == TEvCollectionReady::EventType) {
+                    && event->GetTypeRewrite() == TEvCollectionReady::EventType)
+                {
                     ++notifications;
                     const auto* msg = event->Get<TEvCollectionReady>();
                     notified = msg->CacheItem;
@@ -854,7 +856,8 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
         previousFilter = sharedCache.Runtime.SetEventFilter(
             [&](NActors::TTestActorRuntimeBase& runtime, TAutoPtr<IEventHandle>& event) {
                 if (event->GetRecipientRewrite() == sharedCache.ActorId
-                    && event->GetTypeRewrite() == TEvResourcesAvailable::EventType) {
+                    && event->GetTypeRewrite() == TEvResourcesAvailable::EventType)
+                {
                     if (!seenReady) {
                         cache.ArmResourceWait();
                         TCacheCollectionRef published;
@@ -1205,7 +1208,8 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
         update.MutableSharedCacheConfig()->SetMemoryLimit(4_MB);
         sharedCache.UpdateConfig(update);
         for (ui32 step = 0; step < 200 && core->PhysicalHandleCount() != core->TargetHandleCount();
-             ++step) {
+             ++step)
+        {
             sharedCache.Send(
                 sharedCache.Sender1, new TKikimrEvents::TEvWakeup(ui64(EWakeupTag::DoGCManual)));
             TWaitForFirstEvent<TKikimrEvents::TEvWakeup> maintenance(sharedCache.Runtime);
@@ -1398,7 +1402,8 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
         auto first = MakeIntrusive<TCollectionOwnerStats>();
         auto second = MakeIntrusive<TCollectionOwnerStats>();
         const auto attach = [&](TActorId owner, ECacheMode mode,
-                                const TIntrusivePtr<TCollectionOwnerStats>& stats) {
+                                const TIntrusivePtr<TCollectionOwnerStats>& stats)
+        {
             sharedCache.Attach(owner, sharedCache.Collection1, mode, {}, true, false, false, stats);
         };
         attach(sharedCache.Sender1, ECacheMode::Sticky, first);
@@ -2220,8 +2225,8 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
         const TPageLocation location(TPageOffset::FromPageIndex(0), raw.size(), EPage::Globs);
         const auto send = [&](TActorId sender, ui64 cookie) {
             auto request = MakeHolder<TEvRequest>(
-                EPriority::Fast, source, TVector<TPageLocation>{ location }, cookie);
-            request->LoadPseudo = true;
+                EPriority::Fast, source, TVector<TPageLocation>{ location }, cookie,
+                TEvRequest::TOptions{ .LoadPseudo = true });
             sharedCache.Send(sender, request.Release());
         };
         send(sharedCache.Sender1, 1);
@@ -2240,10 +2245,13 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
         const auto bio = fetch.GetRecipientRewrite();
         sharedCache.Fetches->clear();
 
-        auto reply = MakeHolder<NBlockIO::TEvData>(NKikimrProto::OK, source, location.Size);
-        reply->Pages.emplace_back(location.Offset, raw);
-        reply->PendingBuffers = cache.TrackMetadataBuffers();
-        reply->PendingBuffers.AccountBuffer(cache.Accounting(), raw);
+        TVector<NPageCollection::TLoadedPageData> pages;
+        pages.emplace_back(location.Offset, raw);
+        auto pendingBuffers = cache.TrackMetadataBuffers();
+        pendingBuffers.AccountBuffer(cache.Accounting(), raw);
+        auto reply = MakeHolder<NBlockIO::TEvData>(
+            NKikimrProto::OK, source, location.Size, std::move(pages), TVector<TPageFetch>{},
+            std::move(pendingBuffers));
         constexpr ui64 pseudoFetchCookie = 6;
         sharedCache.Send(bio, reply.Release(), pseudoFetchCookie);
         sharedCache.Runtime.WaitFor(
@@ -2334,7 +2342,8 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
         UNIT_ASSERT(cache.Find(descriptor->Label(), missing) == ECacheResultStatus::Miss);
 
         std::thread releasing([actorSystem = sharedCache.Runtime.GetActorSystem(0),
-                               collection = std::move(collection)]() mutable {
+                               collection = std::move(collection)]() mutable
+        {
             TCacheTestThreadContext context(*actorSystem, 1);
             collection.Drop();
         });
@@ -2970,7 +2979,8 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
             auto page = std::move(admitted.at(index + 1));
             threads.emplace_back([completion, index,
                                   actorSystem = sharedCache.Runtime.GetActorSystem(0),
-                                  page = std::move(page)]() mutable {
+                                  page = std::move(page)]() mutable
+            {
                 TCacheTestThreadContext context(*actorSystem, index + 1);
                 completion->Complete(index, std::move(page), EPageFetchCompletion::Ready);
             });
@@ -3498,7 +3508,8 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
         }
         UNIT_ASSERT_VALUES_EQUAL(probe.Releases, 2);
         if (action == ECompletionAction::CancelImmediately
-            || action == ECompletionAction::Postpone) {
+            || action == ECompletionAction::Postpone)
+        {
             completion->Complete(2, {}, EPageFetchCompletion::Failed);
         }
         sharedCache.Runtime.WaitFor(
@@ -4138,7 +4149,8 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
         held.pop_back();
         auto& cache = TCache::Get();
         for (ui32 step = 0; step < CacheTransitionWorkBatch && cache.AvailableHandleCount() == 0;
-             ++step) {
+             ++step)
+        {
             if (!cache.ReclaimForAdmission(0)) {
                 break;
             }
@@ -6007,7 +6019,8 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
     }
 
     void CheckInMemoryPreloadBatchLimit(
-        ui64 initialLimit, ui32 pageCount, bool growBeforeCompletion) {
+        ui64 initialLimit, ui32 pageCount, bool growBeforeCompletion)
+    {
         auto config = TSharedPageCacheMock::DefaultConfig();
         config.SetMemoryLimit(initialLimit);
         config.SetInMemoryInFlyLimit(1_MB);
@@ -6607,19 +6620,21 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
                 fetch.PendingPages.size()
                 <= cache.TargetHandleCount() - TCache::RequestHandleOverhead);
             ui64 bytes = 0;
-            auto response = MakeHolder<NBlockIO::TEvData>(NKikimrProto::OK, index, fetch.Cookie);
-            response->PendingPages = std::move(fetch.PendingPages);
-            for (const auto& pendingPage : response->PendingPages) {
+            TVector<NPageCollection::TLoadedPageData> pages;
+            pages.reserve(fetch.PendingPages.size());
+            for (const auto& pendingPage : fetch.PendingPages) {
                 const auto location = pendingPage.Location();
                 UNIT_ASSERT(
                     location.Offset.AsPageIndex() > 0
                     && location.Offset.AsPageIndex() <= pageCount);
                 UNIT_ASSERT(observed.insert(location.Offset).second);
                 bytes += location.Size + TSharedData::OverheadSize;
-                response->Pages.emplace_back(
-                    location.Offset, TSharedData::Copy(TString(location.Size, 'x')));
+                pages.emplace_back(location.Offset, TSharedData::Copy(TString(location.Size, 'x')));
             }
             UNIT_ASSERT(bytes <= cache.CurrentLimit());
+            auto response = MakeHolder<NBlockIO::TEvData>(
+                NKikimrProto::OK, index, fetch.Cookie, std::move(pages),
+                std::move(fetch.PendingPages));
             sharedCache.Send(event->GetRecipientRewrite(), response.Release(), ASYNC_QUEUE_COOKIE);
         }
         sharedCache.CheckFetches({});
@@ -6804,7 +6819,8 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
         for (ui32 pass = 0; pass < 400
              && sharedCache.Counters->ActivePages->Val() + sharedCache.Counters->PassivePages->Val()
                  != 0;
-             ++pass) {
+             ++pass)
+        {
             sharedCache.Wakeup();
         }
         UNIT_ASSERT_VALUES_EQUAL(
@@ -7237,7 +7253,8 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
         for (ui32 pass = 0; pass < 400
              && sharedCache.Counters->ActivePages->Val() + sharedCache.Counters->PassivePages->Val()
                  != 0;
-             ++pass) {
+             ++pass)
+        {
             sharedCache.Wakeup();
         }
         UNIT_ASSERT_VALUES_EQUAL(

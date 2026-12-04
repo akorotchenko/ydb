@@ -566,7 +566,8 @@ public:
     Y_FORCE_INLINE ~TSpaceOperation();
 
     static Y_FORCE_INLINE TSpaceOperation
-    Begin(std::atomic<ui64>& spaceState, TSpaceHazard& hazard, const TSpaceViews& views) noexcept {
+    Begin(std::atomic<ui64>& spaceState, TSpaceHazard& hazard, const TSpaceViews& views) noexcept
+    {
         return BeginImpl<false>(spaceState, hazard, views, [] {
         });
     }
@@ -577,7 +578,8 @@ public:
         TSpaceHazard& hazard,
         const TSpaceViews& views,
         TAfterIncrement&&
-            afterIncrement) noexcept(noexcept(std::forward<TAfterIncrement>(afterIncrement)())) {
+            afterIncrement) noexcept(noexcept(std::forward<TAfterIncrement>(afterIncrement)()))
+    {
         return BeginImpl<true>(
             spaceState, hazard, views, std::forward<TAfterIncrement>(afterIncrement));
     }
@@ -1022,7 +1024,8 @@ inline bool THotResize::TryAcquire() noexcept {
         const bool acquired = !(state & Locked);
         const ui8 desired = acquired ? Locked : state | NotifyOnUnlock;
         if (State_.compare_exchange_weak(
-                state, desired, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+                state, desired, std::memory_order_acq_rel, std::memory_order_relaxed))
+        {
             return acquired;
         }
     }
@@ -1063,7 +1066,8 @@ Y_FORCE_INLINE TSpaceOperation TSpaceOperation::BeginImpl(
     TSpaceHazard& hazard,
     const TSpaceViews& views,
     TAfterIncrement&&
-        afterIncrement) noexcept(noexcept(std::forward<TAfterIncrement>(afterIncrement)())) {
+        afterIncrement) noexcept(noexcept(std::forward<TAfterIncrement>(afterIncrement)()))
+{
     const ui64 hazardState = hazard.State.fetch_add(1, std::memory_order_acq_rel);
     Y_DEBUG_ABORT_UNLESS(SpaceHazardActiveCount(hazardState) != MaxSpaceHazardActiveCount);
     if (Y_LIKELY(static_cast<ui32>(hazardState) == 0)) {
@@ -1132,7 +1136,8 @@ inline bool TCacheSpace::FinalDrain(
     if (transition.Phase_ != ETransitionPhase::FinalDrain
         || transition.NextHazardIndex_ != HazardCount_
         || transition.Generation_ != CurrentSpaceState().Generation()
-        || !transition.OldView_) {
+        || !transition.OldView_)
+    {
         return false;
     }
 
@@ -1167,7 +1172,8 @@ inline bool TCacheSpace::FinalDrain(
                             && index >= targetHandleCount
                             && entry.compare_exchange_strong(
                                 expected, 0, std::memory_order_acquire,
-                                std::memory_order_relaxed)) {
+                                std::memory_order_relaxed))
+                        {
                             raw = expected;
                         }
                     } else {
@@ -1188,7 +1194,8 @@ inline bool TCacheSpace::FinalDrain(
                         static_cast<ESpaceMap>(static_cast<ui8>(mapping) + 1);
                     transition.NextWorkIndex_ = 0;
                     if (transition.FinalDrainStage_ == ESpaceMap::Free
-                        && transition.Step_ != TTransition::EStep::Capacity) {
+                        && transition.Step_ != TTransition::EStep::Capacity)
+                    {
                         transition.FinalDrainStage_ = ESpaceMap::Done;
                     } else if (transition.FinalDrainStage_ != ESpaceMap::Free) {
                         const auto next = transition.FinalDrainStage_;

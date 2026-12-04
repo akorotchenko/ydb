@@ -25,7 +25,8 @@ TInMemoryReservation TCacheEviction<TTraits>::ReserveInMemoryForDemand(
         return {};
     }
     if (InMemoryAllocatedBytes_.load(std::memory_order_relaxed) != Max<ui64>()
-        && Cache_.Memory_.InMemoryOwnedBytes() > InMemoryLimit()) {
+        && Cache_.Memory_.InMemoryOwnedBytes() > InMemoryLimit())
+    {
         return {};
     }
     for (ui32 attempt = 0; attempt < CacheTransitionWorkBatch; ++attempt) {
@@ -34,7 +35,8 @@ TInMemoryReservation TCacheEviction<TTraits>::ReserveInMemoryForDemand(
             return reservation;
         }
         if (!ReclaimCold(spaceOp, ECacheTier::InMemory)
-            && !HotPolicy_.ProcessBatch(spaceOp, spaceOp.View().Tiers[ECacheTier::InMemory])) {
+            && !HotPolicy_.ProcessBatch(spaceOp, spaceOp.View().Tiers[ECacheTier::InMemory]))
+        {
             break;
         }
     }
@@ -82,7 +84,8 @@ bool TCacheEviction<TTraits>::ApplyPageCacheMode(
             if (!item.Matches(before)
                 || !before.IsPageKind()
                 || (!before.IsHot() && !before.IsCold())
-                || !before.IsStickyNoneField()) {
+                || !before.IsStickyNoneField())
+            {
                 return false;
             }
             const ECacheTier desiredTier =
@@ -117,7 +120,8 @@ bool TCacheEviction<TTraits>::ApplyPageCacheMode(
                 ? handle.ColdVersion.load(std::memory_order_acquire) & MaxItemVersion
                 : 0;
             if (!handle.State.compare_exchange_weak(
-                    raw, after.Raw(), std::memory_order_acq_rel, std::memory_order_relaxed)) {
+                    raw, after.Raw(), std::memory_order_acq_rel, std::memory_order_relaxed))
+            {
                 continue;
             }
             Cache_.InvokeHook(ECacheHookPoint::AfterPageRetierClaim, item);
@@ -166,7 +170,8 @@ bool TCacheEviction<TTraits>::TryReTier(
 {
     if (!source.IsPageKind()
         || (source.Tier() == ECacheTier::Regular
-            && (!HasInMemoryWork() || !Cache_.Memory_.CanReserveInMemory(1, 1, InMemoryLimit())))) {
+            && (!HasInMemoryWork() || !Cache_.Memory_.CanReserveInMemory(1, 1, InMemoryLimit()))))
+    {
         return false;
     }
     auto op = Cache_.BindOperation(spaceOp);
@@ -179,7 +184,8 @@ bool TCacheEviction<TTraits>::TryReTier(
     if (!item.Matches(before)
         || before.State() != source.State()
         || (source.Tier() == ECacheTier::InMemory) == WantsInMemoryPage(spaceOp, handle)
-        || !ApplyPageCacheMode<false, true>(spaceOp, owner.Get(), false)) {
+        || !ApplyPageCacheMode<false, true>(spaceOp, owner.Get(), false))
+    {
         return false;
     }
     const auto after = THandleState::FromRaw(
@@ -235,7 +241,8 @@ void TCacheEviction<TTraits>::PutInInMemory(
             ui64 raw = item.Raw();
             if (inMemory.IsAllowedHotSlot(slot)
                 || !slot->compare_exchange_strong(
-                    raw, 0, std::memory_order_relaxed, std::memory_order_relaxed)) {
+                    raw, 0, std::memory_order_relaxed, std::memory_order_relaxed))
+            {
                 return;
             }
         }
@@ -291,7 +298,8 @@ bool TCacheEviction<TTraits>::TryEvictHot(
     ui64 raw = before.Raw();
     const auto after = before.WithState(THandleState::ColdState(before.Tier())).WithFrequency(0);
     if (!handle.State.compare_exchange_strong(
-            raw, after.Raw(), std::memory_order_relaxed, std::memory_order_relaxed)) {
+            raw, after.Raw(), std::memory_order_relaxed, std::memory_order_relaxed))
+    {
         return false;
     }
     Cache_.InvokeHook(ECacheHookPoint::AfterHotEvictionPublished, owner.CacheItem());
@@ -329,7 +337,8 @@ bool TCacheEviction<TTraits>::EvictFromHot(
         const auto state = THandleState::FromRaw(handle.State.load(std::memory_order_acquire));
         if (!item.Matches(state)
             || !state.IsHotInTier(expectedTier)
-            || !state.IsStickyNoneField()) {
+            || !state.IsStickyNoneField())
+        {
             return false;
         }
         if (TryEvictHot(handle, state, ref.Get())) {
@@ -352,8 +361,7 @@ bool TCacheEviction<TTraits>::PromoteCold(
         if (!item.Matches(before) || !before.IsCold() || !before.IsStickyNoneField()) {
             return false;
         }
-        const ECacheTier tier =
-            !force && WantsInMemoryPage(spaceOp, handle) ? ECacheTier::InMemory
+        const ECacheTier tier = !force && WantsInMemoryPage(spaceOp, handle) ? ECacheTier::InMemory
                                                                              : ECacheTier::Regular;
         const ui64 bytes = TCacheItems<TTraits>::PageBytes(handle);
         if (tier == ECacheTier::InMemory && Cache_.Memory_.InMemoryOverLimit(InMemoryLimit())) {
@@ -374,7 +382,8 @@ bool TCacheEviction<TTraits>::PromoteCold(
         }
         const auto after = before.WithState(THandleState::HotState(tier)).WithFrequency(0);
         if (handle.State.compare_exchange_weak(
-                raw, after.Raw(), std::memory_order_acq_rel, std::memory_order_relaxed)) {
+                raw, after.Raw(), std::memory_order_acq_rel, std::memory_order_relaxed))
+        {
             Cache_.AdvanceColdMembership(handle);
             Cache_.Memory_.Residency.Cold(before.Tier())
                 .TransferBytesTo(Cache_.Memory_.Residency.Hot(tier), bytes);
@@ -405,7 +414,8 @@ void TCacheEviction<TTraits>::FinishPageErase(
     Cache_.InvokeHook(ECacheHookPoint::AfterTombstoneOwnerClaim, cacheItem);
     if (TCollection* owner = cacheOp.Collections().PageCollection(handle); owner
         && owner->GetCacheMode() == ECacheMode::TryKeepInMemory
-        && owner->IsInMemoryEligiblePage(handle.Metadata.Page.Type)) {
+        && owner->IsInMemoryEligiblePage(handle.Metadata.Page.Type))
+    {
         Cache_.NotifyInMemoryPageEviction(
             owner->Id(), owner->CacheItem, owner->InMemoryGeneration(),
             NTable::NPage::TPageLocation(
@@ -428,7 +438,8 @@ bool TCacheEviction<TTraits>::EraseCold(
 
     THandle& handle = spaceOp.Handles()[coldItem.Index()];
     if ((handle.ColdVersion.load(std::memory_order_acquire) & MaxItemVersion)
-        != coldItem.ColdVersion()) {
+        != coldItem.ColdVersion())
+    {
         return false;
     }
     TCollection* pageCollection = nullptr;
@@ -439,7 +450,8 @@ bool TCacheEviction<TTraits>::EraseCold(
     if (expected.IsColdInTier(expectedTier)
         && expected.IsStickyNoneField()
         && (handle.ColdVersion.load(std::memory_order_acquire) & MaxItemVersion)
-            == coldItem.ColdVersion()) {
+            == coldItem.ColdVersion())
+    {
         const auto item = TCacheItem::Make(expected.Version(), coldItem.Index());
         const bool moved = TryReTier(spaceOp, item, expected);
         expected = THandleState::FromRaw(handle.State.load(std::memory_order_relaxed));
@@ -457,7 +469,8 @@ bool TCacheEviction<TTraits>::EraseCold(
         if (!expected.IsColdInTier(expectedTier)
             || !expected.IsStickyNoneField()
             || (handle.ColdVersion.load(std::memory_order_acquire) & MaxItemVersion)
-                != coldItem.ColdVersion()) {
+                != coldItem.ColdVersion())
+        {
             return false;
         }
         const TCacheItem cacheItem = TCacheItem::Make(expected.Version(), coldItem.Index());
@@ -470,7 +483,8 @@ bool TCacheEviction<TTraits>::EraseCold(
                     THandleState::FromRaw(handle.State.load(std::memory_order_acquire));
                 if (cacheItem.Matches(current)
                     && current.IsColdInTier(expectedTier)
-                    && current.IsStickyNoneField()) {
+                    && current.IsStickyNoneField())
+                {
                     ui32 membership = coldItem.ColdVersion() | ColdTicketOwnedMask;
                     handle.ColdVersion.compare_exchange_strong(
                         membership, AdvanceColdVersion(coldItem.ColdVersion()),
@@ -510,7 +524,8 @@ bool TCacheEviction<TTraits>::EraseCold(
     if (coldState.IsPageKind()
         && pageCollection
         && pageCollection->GetCacheMode() == ECacheMode::TryKeepInMemory
-        && pageCollection->IsInMemoryEligiblePage(handle.Metadata.Page.Type)) {
+        && pageCollection->IsInMemoryEligiblePage(handle.Metadata.Page.Type))
+    {
         Cache_.NotifyInMemoryPageEviction(
             pageCollection->Id(), pageCollection->CacheItem, pageCollection->InMemoryGeneration(),
             NTable::NPage::TPageLocation(

@@ -68,8 +68,7 @@ namespace NMem {
             return ref;
         }
 
-        void Assign(TArrayRef<TSharedData> pages)
-        {
+        void Assign(TArrayRef<TSharedData> pages) {
             Y_ENSURE(pages.size() == Store.size());
             for (size_t index = 0; index < pages.size(); ++index) {
                 Store[index].Data = std::move(pages[index]);

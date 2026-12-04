@@ -42,8 +42,7 @@ namespace NFwd {
             Y_ENSURE(Edge.size() == Tags.size(), "Invalid edges vector");
         }
 
-        ~TBlobsImpl()
-        {
+        ~TBlobsImpl() {
         }
 
         TResult Get(IPageLoadingQueue *head, TPageOffset offset, EPage, ui64 lower) override
@@ -158,8 +157,7 @@ namespace NFwd {
             return rel.Tag;
         }
 
-        TBlobsImpl& Preload(IPageLoadingQueue* head, ui64 upper)
-        {
+        TBlobsImpl& Preload(IPageLoadingQueue* head, ui64 upper) {
             auto until = [this, upper]() { return OnHold + OnFetch < upper; };
 
             while (Grow != Max<TPageId>() && (Grow < Upper || until())) {
@@ -215,8 +213,7 @@ namespace NFwd {
             }
         }
 
-        TBlobsImpl& Rewind(TPageId until)
-        {
+        TBlobsImpl& Rewind(TPageId until) {
             for (; Position < Pages.size(); Position++) {
                 auto &page = Pages.at(Position);
 
@@ -235,8 +232,7 @@ namespace NFwd {
             return *this;
         }
 
-        TBlobsImpl& Shrink(bool force = false)
-        {
+        TBlobsImpl& Shrink(bool force = false) {
             for (; Position && (Pages[0].Ready() || force); Position--) {
 
                 if (Trace && Pages.front().Usage == EUsage::Seen) {

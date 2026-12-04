@@ -564,7 +564,8 @@ class TExecutor
     void UtilizeSubset(const NTable::TSubset&, const NTable::NFwd::TSeen&,
         THashSet<TLogoBlobID> reusedBundles, TLogCommit *commit);
     void UtilizeSubset(const NTable::TSubset&, TLogCommit *commit);
-    bool PrepareExternalPart(TPendingPartSwitch& partSwitch, NTable::TPartComponents&& pc, ui32 level);
+    bool
+    PrepareExternalPart(TPendingPartSwitch& partSwitch, NTable::TPartComponents&& pc, ui32 level);
     TPendingPartSwitch& NewPartSwitch(ui32 step);
     void ActivateMetadataWorkingSet(TPendingPartSwitch& partSwitch);
     void StartPendingMetadata();

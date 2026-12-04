@@ -233,7 +233,8 @@ public:
 
     // Finds and attaches a Ready collection without inserting on a miss
     Y_FORCE_INLINE ECacheCollectionLookupStatus
-    FindCollection(const TLogoBlobID& id, TCacheCollectionRefImpl<TTraits>& collection) noexcept {
+    FindCollection(const TLogoBlobID& id, TCacheCollectionRefImpl<TTraits>& collection) noexcept
+    {
         return FindCollection(Collections_.Registry(), id, collection);
     }
 
@@ -299,11 +300,11 @@ public:
     bool ReclaimSpareHandle() noexcept;
     bool ReclaimForAdmission(ui64 bytes) noexcept;
 
-    bool
-    ReclaimRegularForInMemory(
+    bool ReclaimRegularForInMemory(
         ui64 bytes,
         ui64 stepBytes,
-        TInMemoryReclaimScan* scan = nullptr) noexcept {
+        TInMemoryReclaimScan* scan = nullptr) noexcept
+    {
         auto op = BeginOperation();
         return Eviction_.ReclaimRegularForInMemory(op.SpaceOperation(), bytes, stepBytes, scan);
     }
@@ -1081,7 +1082,8 @@ private:
     }
 
     Y_FORCE_INLINE void
-    UpdateColdReclaimable(ui64 payloadBytes, THandleState before, THandleState after) noexcept {
+    UpdateColdReclaimable(ui64 payloadBytes, THandleState before, THandleState after) noexcept
+    {
         if (Memory_.Residency.UpdateColdReclaimable(payloadBytes, before, after)) {
             NotifyResourcesAvailable();
         }
@@ -1151,7 +1153,8 @@ public: // Cache table operations
     }
 
     Y_FORCE_INLINE ECacheResultStatus
-    FindPage(TCollectionCacheItem collection, ui64 offset, NDetail::TFoundItem& found) noexcept {
+    FindPage(TCollectionCacheItem collection, ui64 offset, NDetail::TFoundItem& found) noexcept
+    {
         return Cache_.Table_.FindPage(SpaceOp_, collection, offset, found);
     }
 
@@ -1167,7 +1170,8 @@ public: // Cache table operations
             ui64 Offset;
 
             Y_FORCE_INLINE ECacheResultStatus
-            operator()(NDetail::TFoundItem& found) const noexcept {
+            operator()(NDetail::TFoundItem& found) const noexcept
+            {
                 return CacheOp.FindPage(Collection, Offset, found);
             }
         };
@@ -1185,18 +1189,21 @@ public: // Cache table operations
     }
 
     Y_FORCE_INLINE ECacheResultStatus
-    FindCollection(const TLogoBlobID& id, NDetail::TFoundItem& found) noexcept {
+    FindCollection(const TLogoBlobID& id, NDetail::TFoundItem& found) noexcept
+    {
         return Cache_.Table_.FindCollection(SpaceOp_, id, found);
     }
 
     Y_FORCE_INLINE ECacheResultStatus
-    FindCollection(const TLogoBlobID& id, TCacheItemRefImpl<TTraits>& ref) noexcept {
+    FindCollection(const TLogoBlobID& id, TCacheItemRefImpl<TTraits>& ref) noexcept
+    {
         struct TLookup {
             TCacheOperationView& CacheOp;
             const TLogoBlobID& Id;
 
             Y_FORCE_INLINE ECacheResultStatus
-            operator()(NDetail::TFoundItem& found) const noexcept {
+            operator()(NDetail::TFoundItem& found) const noexcept
+            {
                 return CacheOp.FindCollection(Id, found);
             }
         };
@@ -1206,7 +1213,8 @@ public: // Cache table operations
 
     template <class TKeyedCandidate>
     Y_FORCE_INLINE ECacheResultStatus
-    FindForInsert(const TKeyedCandidate& candidate, TInsertPosition& found) noexcept {
+    FindForInsert(const TKeyedCandidate& candidate, TInsertPosition& found) noexcept
+    {
         if constexpr (TKeyedCandidate::IsPageKind()) {
             return Cache_.Table_.FindPageForInsert(SpaceOp_, candidate.Key, found);
         } else {
@@ -1401,7 +1409,8 @@ public: // Cache helpers
     }
 
     Y_FORCE_INLINE void
-    DiscardCandidate(TCacheItem cacheItem, EItemKind kind, ui64 reservedBytes = 0) noexcept {
+    DiscardCandidate(TCacheItem cacheItem, EItemKind kind, ui64 reservedBytes = 0) noexcept
+    {
         Items().DiscardCandidate(cacheItem, kind, reservedBytes);
     }
 
@@ -1625,7 +1634,8 @@ Y_FORCE_INLINE typename TCacheImpl<TTraits>::TOperationView TCacheImpl<TTraits>:
 
 template <class TTraits>
 Y_FORCE_INLINE typename TCacheImpl<TTraits>::TOperation
-TCacheImpl<TTraits>::BeginOperation() noexcept {
+TCacheImpl<TTraits>::BeginOperation() noexcept
+{
     return TOperation(*this, Space_->BeginOperation());
 }
 

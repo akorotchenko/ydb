@@ -81,7 +81,8 @@ bool TCacheCapacityConfig::HasValidTierCapacity() const noexcept {
         if ((tier.HotSlots != 0 && !THotRingLayout{ tier.HotSlots }.IsValid())
             || tier.HotSlots > HotSlotCount()
             || tier.ColdSlots == 0
-            || tier.ColdSlots > HandleCount()) {
+            || tier.ColdSlots > HandleCount())
+        {
             return false;
         }
         hot += tier.HotSlots;
@@ -107,7 +108,8 @@ bool TCacheSpace::IsCurrentFreeWord(const TSpaceView& view, ui64 raw) const noex
         || cacheItem.IsFrozen()
         || cacheItem.Index() < 2
         || cacheItem.Index() >= view.AllocationLimit
-        || cacheItem.Index() >= view.HandleCount) {
+        || cacheItem.Index() >= view.HandleCount)
+    {
         return false;
     }
     const THandleState state = THandleState::FromRaw(
@@ -131,7 +133,8 @@ TCacheItem TCacheSpace::TakeSpareForShrink(ui64 allocationLimit) noexcept {
                 return TCacheItem{};
             }
             if (hazard.SpareItem.compare_exchange_weak(
-                    raw, 0, std::memory_order_acquire, std::memory_order_relaxed)) {
+                    raw, 0, std::memory_order_acquire, std::memory_order_relaxed))
+            {
                 return cacheItem;
             }
         }
@@ -156,7 +159,8 @@ bool TryCalculateCacheFootprint(
 {
     if (addressBits < MinCacheAddressBits
         || addressBits > MaxCacheAddressBits
-        || expectedPageSize == 0) {
+        || expectedPageSize == 0)
+    {
         return false;
     }
 
@@ -184,7 +188,8 @@ bool TryCalculateCacheFootprint(
         || !TryAccumulateProduct(handleCount / 2, sizeof(std::atomic<ui64>), staticBytes)
         || !TryAccumulateProduct(handleCount / 2, sizeof(std::atomic<ui64>), staticBytes)
         || !TryAccumulateProduct(handleCount, sizeof(std::atomic<ui64>), staticBytes)
-        || !TryAccumulateProduct(Max<ui64>(hazardCount, 1), sizeof(TSpaceHazard), staticBytes)) {
+        || !TryAccumulateProduct(Max<ui64>(hazardCount, 1), sizeof(TSpaceHazard), staticBytes))
+    {
         return false;
     }
 
@@ -224,11 +229,13 @@ bool TryCalculateCacheCapacity(
     bool found = false;
     TCacheCapacityConfig best;
     for (ui32 addressBits = MinCacheAddressBits; addressBits <= MaxCacheAddressBits;
-         ++addressBits) {
+         ++addressBits)
+    {
         TCacheCapacityConfig footprint;
         if (!TryCalculateCacheFootprint(
                 static_cast<ui8>(addressBits), expectedPageSize, fixedBytes, hazardCount, footprint)
-            || footprint.TotalBytes > limit) {
+            || footprint.TotalBytes > limit)
+        {
             break;
         }
         best = footprint;
@@ -270,7 +277,8 @@ bool TCacheSpace::Initialize(
         || reserved.Limit < reserved.TotalBytes
         || reserved.Limit < current.Limit
         || !current.HasValidTierCapacity()
-        || !reserved.HasValidTierCapacity()) {
+        || !reserved.HasValidTierCapacity())
+    {
         return false;
     }
 
@@ -286,7 +294,8 @@ bool TCacheSpace::Initialize(
         || !TryMappingSize(reserved.HandleCount(), sizeof(THandle), reservedHandlesBytes)
         || !TryMappingSize(reserved.BucketCount(), sizeof(std::atomic<ui64>), reservedBucketsBytes)
         || !TryMappingSize(reserved.HotSlotCount(), sizeof(std::atomic<ui64>), reservedHotBytes)
-        || !TryMappingSize(reserved.HandleCount(), sizeof(std::atomic<ui64>), reservedSlotsBytes)) {
+        || !TryMappingSize(reserved.HandleCount(), sizeof(std::atomic<ui64>), reservedSlotsBytes))
+    {
         return false;
     }
 
@@ -306,8 +315,13 @@ bool TCacheSpace::Initialize(
         return false;
     }
 
-    for (auto mapping : { ESpaceMap::RegularHot, ESpaceMap::RegularCold, ESpaceMap::InMemoryHot,
-                          ESpaceMap::InMemoryCold }) {
+    for (auto mapping : {
+        ESpaceMap::RegularHot,
+        ESpaceMap::RegularCold,
+        ESpaceMap::InMemoryHot,
+        ESpaceMap::InMemoryCold,
+    })
+    {
         auto& ring = RingStorage(*view, mapping);
         if (ring.SlotCount == 0) {
             continue;
@@ -395,7 +409,8 @@ TSpaceOperation TSpaceOperation::BeginSlow(
             activeCount ? hazardState + 1 : PackHazardState(entryState.Generation(), 1);
         if (!hazard.State.compare_exchange_weak(
                 hazardState, registeredState, std::memory_order_acq_rel,
-                std::memory_order_relaxed)) {
+                std::memory_order_relaxed))
+        {
             continue;
         }
         const TSpaceView& view = views[entryState.Generation() % SpaceViewBankCount];
@@ -432,7 +447,8 @@ bool TCacheSpace::ReclaimSpareHandle(TSpaceOperation& spaceOp) noexcept {
             continue;
         }
         if (!spare.compare_exchange_strong(
-                raw, 0, std::memory_order_acquire, std::memory_order_relaxed)) {
+                raw, 0, std::memory_order_acquire, std::memory_order_relaxed))
+        {
             continue;
         }
         THandle& handle = spaceOp.Handles()[cacheItem.Index()];
@@ -455,7 +471,8 @@ bool TCacheSpace::ReclaimSpareHandle(TSpaceOperation& spaceOp) noexcept {
 
 template <bool WithHook>
 Y_FORCE_INLINE ui32
-TCacheSpace::TryAllocateHandleImpl(TSpaceOperation& spaceOp, TFreeExchangeHook hook) noexcept {
+TCacheSpace::TryAllocateHandleImpl(TSpaceOperation& spaceOp, TFreeExchangeHook hook) noexcept
+{
     for (;;) {
         const TSpaceState attemptState = CurrentSpaceState();
         const TSpaceView& attemptView = SpaceView(attemptState);
@@ -482,7 +499,8 @@ TCacheSpace::TryAllocateHandleImpl(TSpaceOperation& spaceOp, TFreeExchangeHook h
         }
         if (cacheItem.IsNull()
             || cacheItem.IsFrozen()
-            || cacheItem.Index() >= attemptView.AllocationLimit) {
+            || cacheItem.Index() >= attemptView.AllocationLimit)
+        {
             continue;
         }
 
@@ -498,7 +516,8 @@ TCacheSpace::TryAllocateHandleImpl(TSpaceOperation& spaceOp, TFreeExchangeHook h
                                          .WithFrequency(0)
                                          .WithSticky(EStickyState::None);
         if (handle.State.compare_exchange_strong(
-                expectedRaw, desired.Raw(), std::memory_order_acquire, std::memory_order_relaxed)) {
+                expectedRaw, desired.Raw(), std::memory_order_acquire, std::memory_order_relaxed))
+        {
             Y_DEBUG_ABORT_UNLESS(cacheItem.Index() < spaceOp.AccessibleHandleCount());
             return cacheItem.Index();
         }
@@ -552,14 +571,16 @@ Y_FORCE_INLINE bool TCacheSpace::ReturnFreeHandleImpl(
             currentView = &SpaceView(currentState);
             if (cacheItem.IsNull()
                 || cacheItem.IsFrozen()
-                || cacheItem.Index() >= currentView->AllocationLimit) {
+                || cacheItem.Index() >= currentView->AllocationLimit)
+            {
                 break;
             }
             const THandleState handleState = THandleState::FromRaw(
                 currentView->Handles[cacheItem.Index()].State.load(std::memory_order_acquire));
             if (!cacheItem.Matches(handleState)
                 || !handleState.IsFree()
-                || handleState.Refs() != 0) {
+                || handleState.Refs() != 0)
+            {
                 break;
             }
 

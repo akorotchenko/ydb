@@ -62,7 +62,8 @@ void TCacheEviction<TTraits>::RefreshInMemoryLimits() noexcept {
 template <class TTraits>
 bool TCacheEviction<TTraits>::TrimInMemory(
     TSpaceOperation& spaceOp,
-    TInMemoryReclaimScan* scan) noexcept {
+    TInMemoryReclaimScan* scan) noexcept
+{
     if (!NeedsInMemoryTrim()) {
         return false;
     }
@@ -125,7 +126,8 @@ bool TCacheEviction<TTraits>::ReclaimForInMemoryPreload(
     if (bytes > limit
         || (source == ECacheTier::InMemory
             && !trimInMemory
-            && (bytes > InMemoryLimit() || NeedsInMemoryTrim()))) {
+            && (bytes > InMemoryLimit() || NeedsInMemoryTrim())))
+    {
         if (scan) {
             scan->Reset();
         }
@@ -180,7 +182,8 @@ bool TCacheEviction<TTraits>::ReclaimForInMemoryPreload(
         }
     }
     for (ui64 attempt = 0; attempt < Min<ui64>(coldSlots, CacheTransitionWorkBatch) && needsWork();
-         ++attempt) {
+         ++attempt)
+    {
         const ui64 position = scan
             ? scan->ColdPosition_++
             : ColdGrowthCursor_[source].fetch_add(1, std::memory_order_relaxed);
@@ -188,7 +191,8 @@ bool TCacheEviction<TTraits>::ReclaimForInMemoryPreload(
         ui64 raw = slot.load(std::memory_order_acquire);
         if (TryReclaimPage(spaceOp, source, raw, true, nullptr, trimInMemory)
             && slot.compare_exchange_strong(
-                raw, 0, std::memory_order_relaxed, std::memory_order_relaxed)) {
+                raw, 0, std::memory_order_relaxed, std::memory_order_relaxed))
+        {
             tier.Rings->RemoveColdEntry();
         }
     }
@@ -246,7 +250,8 @@ bool TCacheEviction<TTraits>::TryReclaimPage(
     if (cold) {
         if (!state.IsColdInTier(source)
             || (handle.ColdVersion.load(std::memory_order_acquire) & MaxItemVersion)
-                != TColdCacheItem::FromRaw(raw).ColdVersion()) {
+                != TColdCacheItem::FromRaw(raw).ColdVersion())
+        {
             return false;
         }
     } else {
@@ -259,7 +264,8 @@ bool TCacheEviction<TTraits>::TryReclaimPage(
                     expected, state.WithFrequency(0).Raw(), std::memory_order_relaxed,
                     std::memory_order_relaxed)
                 && aged
-                && *aged == 0) {
+                && *aged == 0)
+            {
                 *aged = raw;
             }
             return false;
@@ -302,14 +308,17 @@ bool TCacheEviction<TTraits>::ReclaimToLimits(
     bool progress = false;
     for (ui32 attempt = 0; attempt < step; ++attempt) {
         if (ExceedsLimit(Cache_.Memory_.PayloadUsage(), Cache_.Memory_.CurrentLimit(), bytes)
-            || (softLimit == 0 && Cache_.Memory_.Residency.ColdReclaimableItems() != 0)) {
+            || (softLimit == 0 && Cache_.Memory_.Residency.ColdReclaimableItems() != 0))
+        {
             if (!ReclaimCold(spaceOp, ECacheTier::Regular)
-                && !ReclaimCold(spaceOp, ECacheTier::InMemory)) {
+                && !ReclaimCold(spaceOp, ECacheTier::InMemory))
+            {
                 break;
             }
         } else if (Cache_.Memory_.RetainedBytes() > softLimit) {
             if (!ProcessHotAtMinimum(spaceOp, ECacheTier::Regular)
-                && !ProcessHotAtMinimum(spaceOp, ECacheTier::InMemory)) {
+                && !ProcessHotAtMinimum(spaceOp, ECacheTier::InMemory))
+            {
                 break;
             }
         } else {
@@ -417,7 +426,8 @@ bool TCacheEviction<TTraits>::EnforceCurrentLimit(
                     || low
                     || (tier == ECacheTier::InMemory
                         && InMemoryAllocatedBytes_.load(std::memory_order_relaxed) == Max<ui64>()
-                        && NeedsInMemoryTrim())) {
+                        && NeedsInMemoryTrim()))
+                {
                     target = ShrinkHotTarget(slots, step, minimum);
                     if (!target) {
                         progress = ProcessHotAtMinimum(current, tier) || progress;
@@ -460,8 +470,7 @@ template bool TCacheEviction<TProdTraits>::ReclaimRegularForInMemory(
     ui64,
     ui64,
     TInMemoryReclaimScan*) noexcept;
-template bool
-TCacheEviction<TProdTraits>::ReclaimStaleInMemory(
+template bool TCacheEviction<TProdTraits>::ReclaimStaleInMemory(
     TSpaceOperation&,
     ui64,
     TInMemoryReclaimScan*) noexcept;
@@ -497,8 +506,7 @@ template bool TCacheEviction<TTestTraits>::ReclaimRegularForInMemory(
     ui64,
     ui64,
     TInMemoryReclaimScan*) noexcept;
-template bool
-TCacheEviction<TTestTraits>::ReclaimStaleInMemory(
+template bool TCacheEviction<TTestTraits>::ReclaimStaleInMemory(
     TSpaceOperation&,
     ui64,
     TInMemoryReclaimScan*) noexcept;

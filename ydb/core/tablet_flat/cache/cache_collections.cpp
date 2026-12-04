@@ -23,7 +23,8 @@ void TCacheCollections<TTraits>::PublishInMemoryEligibleBytes(TCollection& owner
     constexpr ui32 Publishing = 1;
     constexpr ui32 Changed = 2;
     if (owner.InMemoryAccountingState_.fetch_or(Publishing | Changed, std::memory_order_acq_rel)
-        & Publishing) {
+        & Publishing)
+    {
         return; // The active publisher will pick up this update; other cache operations do not wait.
     }
     for (;;) {
@@ -41,7 +42,8 @@ void TCacheCollections<TTraits>::PublishInMemoryEligibleBytes(TCollection& owner
         owner.ReportedInMemoryEligibleReadyBytes_ = active;
         ui32 expected = Publishing;
         if (owner.InMemoryAccountingState_.compare_exchange_strong(
-                expected, 0, std::memory_order_release, std::memory_order_relaxed)) {
+                expected, 0, std::memory_order_release, std::memory_order_relaxed))
+        {
             return;
         }
         // An update raced with this snapshot. Clearing Changed and resampling prevents a lost delta.
@@ -108,7 +110,8 @@ bool TCacheCollections<TTraits>::Link(
 
     TCollectionRegistry* expectedRegistry = nullptr;
     if (!handle.Payload.Collection.Value->Registry_.compare_exchange_strong(
-            expectedRegistry, &registry, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            expectedRegistry, &registry, std::memory_order_acq_rel, std::memory_order_acquire))
+    {
         return false;
     }
 
@@ -117,7 +120,8 @@ bool TCacheCollections<TTraits>::Link(
         handle.NextInOwner.store(head, std::memory_order_release);
         if (registry.CollectionListHead.compare_exchange_weak(
                 head, collectionItem.Index(), std::memory_order_release,
-                std::memory_order_relaxed)) {
+                std::memory_order_relaxed))
+        {
             return true;
         }
     }
@@ -150,7 +154,8 @@ bool TCacheCollections<TTraits>::Unlink(
                     return false;
                 }
                 if (!link->compare_exchange_weak(
-                        current, next, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                        current, next, std::memory_order_acq_rel, std::memory_order_acquire))
+                {
                     break;
                 }
                 handle.NextInOwner.store(0, std::memory_order_release);
@@ -190,7 +195,8 @@ bool TCacheCollections<TTraits>::Unlink(
         || !state.IsStickyField()
         || !handle.Payload.Collection.Value
         || handle.Payload.Collection.Value->Registry_.load(std::memory_order_acquire)
-            != &registry) {
+            != &registry)
+    {
         return false;
     }
 
@@ -241,7 +247,8 @@ void TCacheCollections<TTraits>::SetPageAttachment(
         }
         const auto desired = state.WithPageAttachment(attached);
         if (handle.State.compare_exchange_weak(
-                raw, desired.Raw(), std::memory_order_acq_rel, std::memory_order_acquire)) {
+                raw, desired.Raw(), std::memory_order_acq_rel, std::memory_order_acquire))
+        {
             if (!attached) {
                 Cache_.InvokeHook(
                     ECacheHookPoint::AfterPageAttachmentWithdrawn, owner.CacheItem.CacheItem());
@@ -278,7 +285,8 @@ void TCacheCollections<TTraits>::DropPageReference(
         if (references > 1) {
             if (owner.PageReferences.compare_exchange_weak(
                     references, references - 1, std::memory_order_acq_rel,
-                    std::memory_order_acquire)) {
+                    std::memory_order_acquire))
+            {
                 break;
             }
             continue;
@@ -286,7 +294,8 @@ void TCacheCollections<TTraits>::DropPageReference(
         // Withdraw before zero becomes visible; the reference guard retains metadata through the handoff
         SetPageAttachment(spaceOp, owner, false);
         if (owner.PageReferences.compare_exchange_strong(
-                references, 0, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                references, 0, std::memory_order_acq_rel, std::memory_order_acquire))
+        {
             break;
         }
         // A new page joined before the last-page CAS; restore its attachment before releasing the guard
@@ -332,7 +341,8 @@ void TCacheCollections<TTraits>::FinishCollectionRetain(
                                          .WithPageAttachment(expected.HasPageAttachment())
                                          .WithShrinkWaiter(expected.HasShrinkWaiter());
         if (handle.State.compare_exchange_weak(
-                expectedRaw, desired.Raw(), std::memory_order_release, std::memory_order_relaxed)) {
+                expectedRaw, desired.Raw(), std::memory_order_release, std::memory_order_relaxed))
+        {
             return;
         }
     }
@@ -367,14 +377,16 @@ bool TCacheCollections<TTraits>::TryBeginAttach(
         }
         if ((!expected.IsSticky() && !expected.IsHot() && !expected.IsCold())
             || !expected.IsStickyNoneField()
-            || handle.Payload.Collection.Value->Registry_.load(std::memory_order_acquire)) {
+            || handle.Payload.Collection.Value->Registry_.load(std::memory_order_acquire))
+        {
             return false;
         }
 
         const THandleState claimed = expected.WithSticky(EStickyState::Transition);
         Cache_.InvokeHook(ECacheHookPoint::BeforeCollectionAttachClaim, collectionItem);
         if (handle.State.compare_exchange_weak(
-                expectedRaw, claimed.Raw(), std::memory_order_acq_rel, std::memory_order_relaxed)) {
+                expectedRaw, claimed.Raw(), std::memory_order_acq_rel, std::memory_order_relaxed))
+        {
             Cache_.UpdateColdReclaimable(handle.Metadata.PayloadBytes, expected, claimed);
             attachState = claimed;
             return true;
@@ -413,7 +425,8 @@ void TCacheCollections<TTraits>::FinishAttach(
                                          .WithShrinkWaiter(expected.HasShrinkWaiter());
         Cache_.InvokeHook(ECacheHookPoint::BeforeCollectionAttachPublished, collectionItem);
         if (handle.State.compare_exchange_weak(
-                expectedRaw, desired.Raw(), std::memory_order_release, std::memory_order_relaxed)) {
+                expectedRaw, desired.Raw(), std::memory_order_release, std::memory_order_relaxed))
+        {
             return;
         }
     }
@@ -459,7 +472,8 @@ TCacheItemRefImpl<TTraits> TCacheCollections<TTraits>::AcquireSticky(
     if (!collectionItem.Matches(state)
         || !state.IsSticky()
         || !state.IsStickyField()
-        || !collection.Payload.Collection.Value) {
+        || !collection.Payload.Collection.Value)
+    {
         return {};
     }
     collectionValue = collection.Payload.Collection.Value;
@@ -549,7 +563,8 @@ void TCacheCollections<TTraits>::DrainStickyPages(
             }
             if (!page.State.compare_exchange_weak(
                     expectedRaw, desired.Raw(), std::memory_order_acq_rel,
-                    std::memory_order_relaxed)) {
+                    std::memory_order_relaxed))
+            {
                 continue;
             }
 
@@ -616,13 +631,15 @@ bool TCacheCollections<TTraits>::LinkStickyPage(
     for (;;) {
         page.NextInOwner.store(head, std::memory_order_release);
         if (collectionValue->StickyPageListHead.compare_exchange_weak(
-                head, pageItem.Index(), std::memory_order_acq_rel, std::memory_order_relaxed)) {
+                head, pageItem.Index(), std::memory_order_acq_rel, std::memory_order_relaxed))
+        {
             break;
         }
     }
     Cache_.InvokeHook(ECacheHookPoint::AfterStickyPageLinked, pageItem);
     if (!allowsSticky()
-        || collectionValue->CacheMode_.load(std::memory_order_acquire) != modeAtAdmission) {
+        || collectionValue->CacheMode_.load(std::memory_order_acquire) != modeAtAdmission)
+    {
         DrainStickyPages(spaceOp, *collectionValue);
     }
     return true;
@@ -644,7 +661,8 @@ void TCacheCollections<TTraits>::CancelStickyLink(
                 && expected.IsStickyField()));
         const THandleState desired = expected.WithSticky(EStickyState::None);
         if (page.State.compare_exchange_weak(
-                expectedRaw, desired.Raw(), std::memory_order_release, std::memory_order_relaxed)) {
+                expectedRaw, desired.Raw(), std::memory_order_release, std::memory_order_relaxed))
+        {
             if (expected.IsHot()) {
                 Cache_.Memory_.Residency.Sticky().TransferBytesTo(
                     Cache_.Memory_.Residency.Hot(expected.Tier()),
@@ -705,7 +723,8 @@ void TCacheCollections<TTraits>::UnlinkPendingStickyPage(
                 THandleState::FromRaw(spaceOp.Handles()[collection->CacheItem.Index()].State.load(
                     std::memory_order_acquire));
             if (!owner.IsStickyField()
-                || collection->CacheMode_.load(std::memory_order_acquire) != mode) {
+                || collection->CacheMode_.load(std::memory_order_acquire) != mode)
+            {
                 DrainStickyPages(spaceOp, *collection);
             }
         }
@@ -718,7 +737,8 @@ void TCacheCollections<TTraits>::UnlinkPendingStickyPage(
                 }
                 if (target.State.compare_exchange_weak(
                         expectedRaw, expected.WithSticky(EStickyState::None).Raw(),
-                        std::memory_order_acq_rel, std::memory_order_relaxed)) {
+                        std::memory_order_acq_rel, std::memory_order_relaxed))
+                {
                     Cache_.Memory_.ReleaseStickyOwnedBytes(EItemKind::Page, bytes);
                     return;
                 }
@@ -766,7 +786,8 @@ bool TCacheCollections<TTraits>::MakePageSticky(
         Cache_.Memory_.AddStickyOwnedBytes(bytes);
         const THandleState claimed = expected.WithSticky(EStickyState::Sticky);
         if (page.State.compare_exchange_weak(
-                expectedRaw, claimed.Raw(), std::memory_order_acq_rel, std::memory_order_relaxed)) {
+                expectedRaw, claimed.Raw(), std::memory_order_acq_rel, std::memory_order_relaxed))
+        {
             if (pending) {
                 TOperationItemRef<TTraits> collectionRef(spaceOp);
                 LinkStickyPage(spaceOp, pageItem, collectionRef.Get());
@@ -805,7 +826,8 @@ bool TCacheCollections<TTraits>::FinishStickyPromotion(
                 pageItem.Matches(claimed) && claimed.IsHot() && claimed.IsStickyField());
             if (page.State.compare_exchange_weak(
                     claimedRaw, claimed.WithSticky(EStickyState::None).Raw(),
-                    std::memory_order_acq_rel, std::memory_order_relaxed)) {
+                    std::memory_order_acq_rel, std::memory_order_relaxed))
+            {
                 Cache_.Memory_.Residency.Sticky().TransferBytesTo(
                     Cache_.Memory_.Residency.Hot(sourceTier), bytes);
                 Cache_.Memory_.Residency.Sticky().TransferPageTo(
@@ -826,7 +848,8 @@ bool TCacheCollections<TTraits>::FinishStickyPromotion(
         const THandleState desired =
             claimed.WithState(EHandleState::Sticky).WithSticky(EStickyState::Sticky);
         if (page.State.compare_exchange_weak(
-                claimedRaw, desired.Raw(), std::memory_order_release, std::memory_order_relaxed)) {
+                claimedRaw, desired.Raw(), std::memory_order_release, std::memory_order_relaxed))
+        {
             if (sourceTier == ECacheTier::InMemory) {
                 Cache_.Memory_.ReleaseInMemory(bytes);
                 Cache_.NotifyResourcesAvailable();
@@ -848,7 +871,8 @@ void TCacheCollections<TTraits>::PublishPageUnsticky(THandle& page, THandleState
             && expected.IsStickyField());
         const THandleState desired = expected.WithSticky(EStickyState::Transition);
         if (page.State.compare_exchange_weak(
-                expectedRaw, desired.Raw(), std::memory_order_release, std::memory_order_relaxed)) {
+                expectedRaw, desired.Raw(), std::memory_order_release, std::memory_order_relaxed))
+        {
             return;
         }
     }
@@ -969,12 +993,14 @@ bool TCacheCollections<TTraits>::TryBeginDetach(
             || !expected.IsStickyField()
             || !handle.Payload.Collection.Value
             || handle.Payload.Collection.Value->Registry_.load(std::memory_order_acquire)
-                != &registry) {
+                != &registry)
+        {
             return false;
         }
         const THandleState claimed = expected.WithSticky(EStickyState::Transition);
         if (handle.State.compare_exchange_weak(
-                expectedRaw, claimed.Raw(), std::memory_order_acq_rel, std::memory_order_relaxed)) {
+                expectedRaw, claimed.Raw(), std::memory_order_acq_rel, std::memory_order_relaxed))
+        {
             return true;
         }
     }
@@ -1009,12 +1035,14 @@ bool TCacheCollections<TTraits>::DetachReleased(
             || !state.IsStickyField()
             || state.Refs() != 1
             || handle.Payload.Collection.Value->Registry_.load(std::memory_order_acquire)
-                != &registry) {
+                != &registry)
+        {
             return false;
         }
         const auto claimed = state.WithSticky(EStickyState::Transition);
         if (handle.State.compare_exchange_weak(
-                raw, claimed.Raw(), std::memory_order_acq_rel, std::memory_order_relaxed)) {
+                raw, claimed.Raw(), std::memory_order_acq_rel, std::memory_order_relaxed))
+        {
             break;
         }
     }
@@ -1025,7 +1053,8 @@ bool TCacheCollections<TTraits>::DetachReleased(
             const auto state = THandleState::FromRaw(raw);
             const auto restored = state.WithSticky(EStickyState::Sticky);
             if (handle.State.compare_exchange_weak(
-                    raw, restored.Raw(), std::memory_order_release, std::memory_order_relaxed)) {
+                    raw, restored.Raw(), std::memory_order_release, std::memory_order_relaxed))
+            {
                 break;
             }
         }
@@ -1064,7 +1093,8 @@ void TCacheCollections<TTraits>::FinishDetach(
                                          .WithPageAttachment(expected.HasPageAttachment())
                                          .WithShrinkWaiter(expected.HasShrinkWaiter());
         if (handle.State.compare_exchange_weak(
-                expectedRaw, desired.Raw(), std::memory_order_release, std::memory_order_relaxed)) {
+                expectedRaw, desired.Raw(), std::memory_order_release, std::memory_order_relaxed))
+        {
             break;
         }
     }
@@ -1090,14 +1120,16 @@ bool TCacheCollections<TTraits>::TryClaimDeletion(
             || !expected.IsCollectionKind()
             || !handle.Payload.Collection.Value
             || handle.Payload.Collection.Value->StickyPageListHead.load(std::memory_order_acquire)
-                != 0) {
+                != 0)
+        {
             return false;
         }
         TCollectionRegistry* registry =
             handle.Payload.Collection.Value->Registry_.load(std::memory_order_acquire);
         if (expected.HasPageAttachment()
             || handle.Payload.Collection.Value->PageReferences.load(std::memory_order_acquire)
-                != 0) {
+                != 0)
+        {
             return false;
         }
         const bool stickySource =
@@ -1129,7 +1161,8 @@ bool TCacheCollections<TTraits>::Erase(
     TOperationItemRef<TTraits> deletionOwner(spaceOp);
     THandleState sourceState;
     if (!TryClaimDeletion(
-            spaceOp, expectedRegistry, collectionItem, sourceState, deletionOwner.Get())) {
+            spaceOp, expectedRegistry, collectionItem, sourceState, deletionOwner.Get()))
+    {
         return false;
     }
 
@@ -1171,7 +1204,8 @@ bool TCacheCollections<TTraits>::MoveRegistry(
         || !state.IsSticky()
         || !state.IsStickyField()
         || !handle.Payload.Collection.Value
-        || handle.Payload.Collection.Value->Registry_.load(std::memory_order_acquire) != &source) {
+        || handle.Payload.Collection.Value->Registry_.load(std::memory_order_acquire) != &source)
+    {
         return false;
     }
     if (&source == &destination) {

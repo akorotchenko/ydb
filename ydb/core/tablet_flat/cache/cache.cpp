@@ -187,7 +187,8 @@ TIntrusivePtr<TCache> TCache::Create(THolder<TCacheSpace> space, ui64 hardLimit,
 }
 
 CACHE_TEMPLATE
-TCache::~TCacheImpl() {
+TCache::~TCacheImpl()
+{
     // The actor system may already be destroyed when terminal sweeping releases payloads
     Memory_.DisarmResourceWait();
     const TSpaceView& space = Space_->SpaceView(Space_->CurrentSpaceState());
@@ -254,7 +255,8 @@ ui32 TCache::AdvanceColdMembership(THandle& handle) noexcept {
     for (;;) {
         const ui32 desired = AdvanceColdVersion(expected & MaxItemVersion);
         if (handle.ColdVersion.compare_exchange_weak(
-                expected, desired, std::memory_order_release, std::memory_order_relaxed)) {
+                expected, desired, std::memory_order_release, std::memory_order_relaxed))
+        {
             return desired;
         }
     }
@@ -371,7 +373,8 @@ bool TCache::WorkingSetExceedsCapacity(
         if (collection.Matches(state)
             && state.IsCollectionKind()
             && !state.IsFree()
-            && state.Refs() > 0) {
+            && state.Refs() > 0)
+        {
             collections.insert(collection.Raw());
         }
     }
@@ -387,7 +390,8 @@ bool TCache::WorkingSetExceedsCapacity(
             NDetail::TFoundItem current;
             if (cacheOp.FindCollection(requirement.CollectionId, current)
                     == ECacheResultStatus::Miss
-                || !collections.contains(current.Item.Raw())) {
+                || !collections.contains(current.Item.Raw()))
+            {
                 ++stats.CollectionHandles;
                 exceeds |= ++handles > handleLimit;
             }
@@ -581,7 +585,8 @@ void TCache::MakeReadyState(
         }
         const auto after = before.WithState(destination).WithFrequency(0);
         if (!handle.State.compare_exchange_weak(
-                raw, after.Raw(), std::memory_order_release, std::memory_order_relaxed)) {
+                raw, after.Raw(), std::memory_order_release, std::memory_order_relaxed))
+        {
             continue;
         }
         if (useInMemory) {
@@ -716,7 +721,8 @@ ECacheCollectionLookupStatus TCache::FindCollection(
                     if (found.Item.Matches(state)
                         && state.IsCollectionKind()
                         && state.IsReady()
-                        && state.IsTransitionField()) {
+                        && state.IsTransitionField())
+                    {
                         return ECacheCollectionLookupStatus::Pending;
                     }
                     continue;
@@ -741,7 +747,8 @@ bool TCache::AttachCollection(
         handle.Payload.Collection.Value->Registry_.load(std::memory_order_acquire);
     if (owner
         && owner != &registry
-        && !cacheOp.Collections().MoveRegistry(*owner, registry, item)) {
+        && !cacheOp.Collections().MoveRegistry(*owner, registry, item))
+    {
         return false;
     }
     return cacheOp.Collections().Attach(registry, item);
@@ -754,7 +761,8 @@ bool TCache::PrepareCandidate(TSpaceOperation& spaceOp, TPageInsertCandidate& ca
     bool reserved = true;
     TCacheItem cacheItem;
     if (candidate.Admission == EPageAdmission::Written
-        || candidate.Admission == EPageAdmission::ReadAhead) {
+        || candidate.Admission == EPageAdmission::ReadAhead)
+    {
         Memory_.AccountPageReservation(reservedBytes, 1);
         cacheItem = cacheOp.Allocate();
         if (cacheItem.IsNull()) {
@@ -920,7 +928,8 @@ ECacheResultStatus TCache::FindOrInsertPage(
             if (status == ECacheResultStatus::Pending) {
                 TCollection* collection = cacheOp.Collections().PageCollection(handle);
                 if (candidate.Sticky == EStickyState::Sticky
-                    || (collection && Collections_.WantsStickyPage(*collection))) {
+                    || (collection && Collections_.WantsStickyPage(*collection)))
+                {
                     cacheOp.Collections().MakePageSticky(cacheItem);
                 }
             }
@@ -1114,7 +1123,8 @@ bool TCache::FindOrInsertBatch(
     if (!collection.Matches(collectionState)
         || !collectionState.IsSticky()
         || !collectionState.IsStickyField()
-        || !collectionHandle.Payload.Collection.Value) {
+        || !collectionHandle.Payload.Collection.Value)
+    {
         return false;
     }
     TCollection& owner = *collectionHandle.Payload.Collection.Value;
@@ -1127,7 +1137,8 @@ bool TCache::FindOrInsertBatch(
         THandleState::FromRaw(collectionHandle.State.load(std::memory_order_acquire));
     if (!collection.Matches(admittedState)
         || !admittedState.IsSticky()
-        || !admittedState.IsStickyField()) {
+        || !admittedState.IsStickyField())
+    {
         return false;
     }
     if (!PreparePageBatch(spaceOp, owner, requests, candidates, reservedBytes)) {
@@ -1408,15 +1419,18 @@ bool TCache::UpdateHardLimit(ui64 limit) noexcept {
     TCacheCapacityConfig target;
     ui8 minimumAddressBits = MinCacheAddressBits;
     while (TCacheCapacityConfig{ .AddressBits = minimumAddressBits }.HotSlotCount()
-           < Policy_.MinHotSlots) {
+           < Policy_.MinHotSlots)
+    {
         ++minimumAddressBits;
     }
     if (!TryCalculateCacheCapacity(
             limit, current.ExpectedPageSize, current.FixedBytes, Space_->HazardCount(), target)
-        || target.AddressBits < minimumAddressBits) {
+        || target.AddressBits < minimumAddressBits)
+    {
         if (!TryCalculateCacheFootprint(
                 minimumAddressBits, current.ExpectedPageSize, current.FixedBytes,
-                Space_->HazardCount(), target)) {
+                Space_->HazardCount(), target))
+        {
             return false;
         }
     }
@@ -1520,7 +1534,8 @@ void TCache::ReleaseReplacing(TSpaceOperation& spaceOp, TCacheItem cacheItem) no
         Y_ABORT_UNLESS(expected.IsReplacing() && expected.Refs() > 1);
         const THandleState desired = expected.DecrementRefs();
         if (handle.State.compare_exchange_weak(
-                expectedRaw, desired.Raw(), std::memory_order_release, std::memory_order_relaxed)) {
+                expectedRaw, desired.Raw(), std::memory_order_release, std::memory_order_relaxed))
+        {
             return;
         }
     }
@@ -1542,7 +1557,8 @@ void TCache::ReleaseReplaced(TSpaceOperation& spaceOp, TCacheItem cacheItem) noe
             const THandleState desired = expected.DecrementRefs();
             if (handle.State.compare_exchange_weak(
                     expectedRaw, desired.Raw(), std::memory_order_release,
-                    std::memory_order_relaxed)) {
+                    std::memory_order_relaxed))
+            {
                 return; // existing reference defer cleanup
             }
             continue;
@@ -1558,7 +1574,8 @@ void TCache::ReleaseReplaced(TSpaceOperation& spaceOp, TCacheItem cacheItem) noe
                                          .WithRefs(0);
         TCollection* owner = cacheOp.Collections().PageCollection(handle);
         if (handle.State.compare_exchange_weak(
-                expectedRaw, desired.Raw(), std::memory_order_acq_rel, std::memory_order_relaxed)) {
+                expectedRaw, desired.Raw(), std::memory_order_acq_rel, std::memory_order_relaxed))
+        {
             TOperationItemRef replacementRef(
                 spaceOp,
                 TCacheItem::FromRaw(handle.Next.load(std::memory_order_acquire)).WithoutFrozen());

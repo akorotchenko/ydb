@@ -52,8 +52,7 @@ namespace NFwd {
             return Offset < offset;
         }
 
-        ui32 Settle(TPageRef&& page)
-        {
+        ui32 Settle(TPageRef&& page) {
             const auto was = std::exchange(Fetch, EFetch::Done);
 
             if (Offset != page.GetOffset()) {
@@ -71,8 +70,7 @@ namespace NFwd {
             return SharedPageRef.size();
         }
 
-        const TPageRef* Touch(TPageOffset offset, TStat& stat)
-        {
+        const TPageRef* Touch(TPageOffset offset, TStat& stat) {
             if (Offset != offset || (!SharedPageRef && Fetch == EFetch::Done)) {
                 Y_TABLET_ERROR("Touching page that doesn't fit to this action");
             } else {
@@ -85,8 +83,7 @@ namespace NFwd {
             return SharedPageRef ? &SharedPageRef : nullptr;
         }
 
-        ui64 Release()
-        {
+        ui64 Release() {
             Fetch = Max(Fetch, EFetch::Drop);
             const ui64 bytes = SharedPageRef.size();
             SharedPageRef.Drop();

@@ -229,8 +229,7 @@ public:
         return GrabEdgeEvent<NMon::TEvRemoteHttpInfoRes>()->Get()->Html;
     }
 
-    void MinimizeSharedCache()
-    {
+    void MinimizeSharedCache() {
         auto config = MakeHolder<NConsole::TEvConsole::TEvConfigNotificationRequest>();
         auto* sharedCache = config->Record.MutableConfig()->MutableSharedCacheConfig();
         sharedCache->SetMemoryLimit(8_MB);
@@ -246,7 +245,8 @@ public:
         allocation.Wait();
         auto* core = &NSharedCache::TCache::Get();
         for (ui32 step = 0; step < 400 && (core->HotPages() != 0 || core->ColdRingEntries() != 0);
-             ++step) {
+             ++step)
+        {
             TWaitForFirstEvent<TKikimrEvents::TEvWakeup> maintenance(Env);
             Env.Send(
                 NSharedCache::MakeSharedPageCacheId(), TActorId{},

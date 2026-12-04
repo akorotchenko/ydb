@@ -355,7 +355,8 @@ TExecutorBootLogic::EOpResult TExecutorBootLogic::Receive(::NActors::IEventHandl
         }
 
     } else if (TPageCacheMetadataResult metadata;
-               ev.HasEvent() && protocol.ReadMetadataResult(ev, metadata)) {
+               ev.HasEvent() && protocol.ReadMetadataResult(ev, metadata))
+    {
         if (Cancelled || ev.Cookie != BootAttempt) {
             return OpResultUnhandled;
         }

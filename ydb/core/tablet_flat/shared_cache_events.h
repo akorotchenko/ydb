@@ -103,10 +103,14 @@ namespace NKikimr::NSharedCache::NLegacy {
                 EPriority priority,
                 TIntrusiveConstPtr<NPageCollection::IPageCollection> pageCollection,
                 TVector<TPageLocation> pages,
-            ui64 cookie = 0)
+                ui64 cookie = 0,
+                TIntrusivePtr<NPageCollection::TPagesWaitPad> waitPad = {},
+                NWilson::TTraceId traceId = {})
             : Priority(priority)
             , PageCollection(std::move(pageCollection))
             , Pages(std::move(pages))
+            , WaitPad(std::move(waitPad))
+            , TraceId(std::move(traceId))
             , Cookie(cookie)
         { }
 
@@ -120,12 +124,6 @@ namespace NKikimr::NSharedCache::NLegacy {
 
     struct TEvResult : public TEventLocal<TEvResult, EvResult> {
         using EStatus = NKikimrProto::EReplyStatus;
-
-        TEvResult(TIntrusiveConstPtr<NPageCollection::IPageCollection> pageCollection, EStatus status, ui64 cookie)
-            : Status(status)
-            , PageCollection(std::move(pageCollection))
-            , Cookie(cookie)
-        { }
 
         void Describe(IOutputStream& out) const {
             out
@@ -159,6 +157,19 @@ namespace NKikimr::NSharedCache::NLegacy {
             size_t Size;
             TSharedPageRef Page;
         };
+
+        TEvResult(
+                TIntrusiveConstPtr<NPageCollection::IPageCollection> pageCollection,
+                EStatus status,
+                ui64 cookie,
+                TVector<TLoaded> pages = {},
+                TIntrusivePtr<NPageCollection::TPagesWaitPad> waitPad = {})
+            : Status(status)
+            , PageCollection(std::move(pageCollection))
+            , Pages(std::move(pages))
+            , WaitPad(std::move(waitPad))
+            , Cookie(cookie)
+        {}
 
         const EStatus Status;
         const TIntrusiveConstPtr<NPageCollection::IPageCollection> PageCollection;

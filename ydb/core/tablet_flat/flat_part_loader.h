@@ -128,7 +128,8 @@ namespace NTable {
 
         virtual TIntrusiveConstPtr<NPage::TExtBlobs> GetBlobs(
             const TSharedData& data,
-            const TLogoBlobID& label) {
+            const TLogoBlobID& label)
+        {
             return MakeIntrusiveConst<NPage::TExtBlobs>(data, label);
         }
         virtual TPartStore* CreatePart(TPart::TParams params, TPart::TStat stat) = 0;
@@ -235,7 +236,9 @@ namespace NTable {
 
             ~TLoaderEnv() override;
 
-            bool BeginMetadata(TArrayRef<TPageCollectionComponents> components, const TMetadataLoadContext& context,
+            bool BeginMetadata(
+                TArrayRef<TPageCollectionComponents> components,
+                const TMetadataLoadContext& context,
                 TFunctionRef<bool(ui32 attachedSlot)> prepareRoot) override;
             EMetadataLoadResult AcceptMetadata(
                 ui32 slot,
@@ -344,7 +347,8 @@ namespace NTable {
 
                     if (savedPage == savedPages.end() || !savedPage->second) {
                         if (auto page = Collections()[slot]->TryGetPage(
-                                cacheOp, location, ShouldKeepSticky(location.Type))) {
+                                cacheOp, location, ShouldKeepSticky(location.Type)))
+                        {
                             // Retain the page while decoding, even if its cache entry is withdrawn.
                             AddSavedPage(slot, location.Offset, std::move(page));
                             savedPage = savedPages.find(location.Offset);
@@ -424,8 +428,7 @@ namespace NTable {
                 OpBatch_.reset();
             }
 
-            void AddSavedPage(ui32 slot, TPageOffset offset, TCachePageRef&& page)
-            {
+            void AddSavedPage(ui32 slot, TPageOffset offset, TCachePageRef&& page) {
                 SavedPages[slot][offset] = std::move(page);
             }
 

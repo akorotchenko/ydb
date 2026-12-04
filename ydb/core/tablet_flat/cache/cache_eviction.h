@@ -153,12 +153,14 @@ private:
     bool EraseCold(TSpaceOperation& spaceOp, TColdCacheItem item, ECacheTier expectedTier) noexcept;
 
     Y_FORCE_INLINE void
-    PublishCold(TSpaceOperation& spaceOp, TCacheItem item, ECacheTier tier) noexcept {
+    PublishCold(TSpaceOperation& spaceOp, TCacheItem item, ECacheTier tier) noexcept
+    {
         ColdPolicy_.PublishCold(spaceOp, spaceOp.View().Tiers[tier], item);
     }
 
     Y_FORCE_INLINE void
-    RouteCold(TSpaceOperation& spaceOp, ECacheTier tier, TColdCacheItem item) noexcept {
+    RouteCold(TSpaceOperation& spaceOp, ECacheTier tier, TColdCacheItem item) noexcept
+    {
         ColdPolicy_.RouteCold(spaceOp, spaceOp.View().Tiers[tier], item);
     }
 

@@ -66,8 +66,7 @@ bool TLoader::PrepareMetadataRoot(ui32 attachedSlot) {
     return HasOuterCollection();
 }
 
-void TLoader::ApplyIndexSelection(ui32 slot)
-{
+void TLoader::ApplyIndexSelection(ui32 slot) {
     const auto slots = GetSlots();
     if (slot >= slots.SlotsCount()) {
         return;
@@ -261,8 +260,7 @@ void TLoader::PrepareRoot(bool preferBTreeIndex)
     RootPrepared = true;
 }
 
-void TLoader::StageParseMeta(bool preferBTreeIndex)
-{
+void TLoader::StageParseMeta(bool preferBTreeIndex) {
     PrepareRoot(preferBTreeIndex);
     const ui32 metaPages = LoaderEnv->GetCollection(0)->MetaPages();
     bool isOuterSlot = HasOuterCollection();
@@ -356,7 +354,8 @@ TLoader::TFetch TLoader::StageCreatePartView(bool preloadIndex)
         }
 
         for (auto pageId :
-             { SchemeId, GlobsId, SmallId, LargeId, ByKeyId, GarbageStatsId, TxIdStatsId }) {
+             { SchemeId, GlobsId, SmallId, LargeId, ByKeyId, GarbageStatsId, TxIdStatsId })
+        {
             Y_DEBUG_ABORT_UNLESS(
                 pageId == Max<TPageId>()
                 || NeedIn(
@@ -557,7 +556,8 @@ TLoader::TFetch TLoader::StagePreloadData()
                 }
 
                 if (item.Walker->Step(
-                        PartView.Part.Get(), LoaderEnv.Get(), item.GroupId, item.SkipDataPages)) {
+                        PartView.Part.Get(), LoaderEnv.Get(), item.GroupId, item.SkipDataPages))
+                {
                     item.Walker.Reset();
                 } else {
                     anyMissed = true;

@@ -132,13 +132,15 @@ Y_FORCE_INLINE bool TCacheTable::SelectGrowthBucket(
         }
     } else if (
         resize.Phase() != EBucketResizePhase::Prepared
-        && resize.Phase() != EBucketResizePhase::Activated) {
+        && resize.Phase() != EBucketResizePhase::Activated)
+    {
         return false;
     }
     if (route.FollowsSplitSuffix
         && route.Bucket == route.BaseBucket
         && !link.SawSplit
-        && route.BaseBucket == resize.Cursor()) {
+        && route.BaseBucket == resize.Cursor())
+    {
         route.Bucket = route.BaseBucket | resize.SplitBit();
         return true;
     }
@@ -272,7 +274,8 @@ TCacheItem TCacheTable::FreezeNext(const TSpaceOperation& spaceOp, TCacheItem ca
         }
         const TCacheItem desired = next.WithFrozen();
         if (handle.Next.compare_exchange_weak(
-                nextRaw, desired.Raw(), std::memory_order_release, std::memory_order_relaxed)) {
+                nextRaw, desired.Raw(), std::memory_order_release, std::memory_order_relaxed))
+        {
             return desired;
         }
         nextRaw = handle.Next.load(std::memory_order_acquire);
@@ -510,7 +513,8 @@ bool TCacheTable::TryBeginErase(
                                      .WithShrinkWaiter(expected.HasShrinkWaiter());
     ui64 expectedRaw = expected.Raw();
     if (!spaceOp.Handles()[cacheItem.Index()].State.compare_exchange_strong(
-            expectedRaw, desired.Raw(), std::memory_order_acquire, std::memory_order_relaxed)) {
+            expectedRaw, desired.Raw(), std::memory_order_acquire, std::memory_order_relaxed))
+    {
         expected = THandleState::FromRaw(expectedRaw);
         return false;
     }
@@ -544,7 +548,8 @@ bool TCacheTable::TryBeginErase(
                                      .WithShrinkWaiter(expected.HasShrinkWaiter());
     ui64 expectedRaw = expected.Raw();
     if (!handle.State.compare_exchange_strong(
-            expectedRaw, desired.Raw(), std::memory_order_acq_rel, std::memory_order_relaxed)) {
+            expectedRaw, desired.Raw(), std::memory_order_acq_rel, std::memory_order_relaxed))
+    {
         expected = THandleState::FromRaw(expectedRaw);
         return false;
     }

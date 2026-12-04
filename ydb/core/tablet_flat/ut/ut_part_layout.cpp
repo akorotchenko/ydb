@@ -618,7 +618,8 @@ namespace {
             for (const auto& written : result.PageCollections) {
                 TCacheCollectionRef previous;
                 if (cache.Find(written.PageCollection->Label(), previous)
-                    == NSharedCache::ECacheResultStatus::Hit) {
+                    == NSharedCache::ECacheResultStatus::Hit)
+                {
                     previous->DrainStickyPages();
                     UNIT_ASSERT(cache.DetachCollection(previous.CacheItem()));
                     for (ui64 step = 0; previous->HasPageItems(); ++step) {

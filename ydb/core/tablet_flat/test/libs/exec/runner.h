@@ -193,8 +193,7 @@ namespace NFake {
             }
         }
 
-        void SetupModelServices(ui64 sharedCacheLimit)
-        {
+        void SetupModelServices(ui64 sharedCacheLimit) {
             { /*_ Blob storage proxies mock factory */
                 auto *actor = new NFake::TWarden(StorageGroupCount);
 

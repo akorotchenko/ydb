@@ -345,7 +345,8 @@ namespace NActors {
             TInstant deadline,
             TAutoPtr<IEventHandle> event,
             ISchedulerCookie* cookie,
-            TWorkerId workerId) {
+            TWorkerId workerId)
+        {
             Y_UNUSED(workerId);
 
             TAppDataCleanupScope cleanup(Node->GetAppData());
@@ -1723,7 +1724,8 @@ namespace NActors {
     void TTestActorRuntimeBase::SendInternal(
         TAutoPtr<IEventHandle> event,
         ui32 nodeIndex,
-        bool viaActorSystem) {
+        bool viaActorSystem)
+    {
         Y_ABORT_UNLESS(nodeIndex < NodeCount);
         ui32 nodeId = FirstNodeId + nodeIndex;
         TNodeDataBase* node = Nodes[nodeId].Get();

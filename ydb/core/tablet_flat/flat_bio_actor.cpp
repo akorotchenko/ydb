@@ -241,20 +241,21 @@ void TBlockIO::Terminate(EStatus code)
             << ", " << BlockStates.size() << " pages";
     }
 
-    auto *ev = new TEvData(code, PageCollection, RequestCookie);
-    if (code == NKikimrProto::OK) {
-        ev->PendingBuffers = std::move(PendingBuffers);
-    } else if (PendingBuffers) {
+    if (code != NKikimrProto::OK && PendingBuffers) {
         PendingBuffers.Reset(NSharedCache::TCache::Get().Accounting());
     }
 
-    ev->Pages.reserve(BlockStates.size());
+    TVector<NPageCollection::TLoadedPageData> pages;
+    pages.reserve(BlockStates.size());
     const TPageLocations locations{ *this };
     for (auto index : xrange(BlockStates.size())) {
         auto data = (code == NKikimrProto::OK) ? std::move(BlockStates[index].Data) : TSharedData{};
-        ev->Pages.emplace_back(locations[index].Offset, std::move(data));
+        pages.emplace_back(locations[index].Offset, std::move(data));
     }
-    ev->PendingPages = std::move(PendingPages);
+    auto* ev = new TEvData(
+        code, std::move(PageCollection), RequestCookie, std::move(pages), std::move(PendingPages),
+        code == NKikimrProto::OK ? std::move(PendingBuffers)
+                                 : NSharedCache::TCachePendingBuffers{});
 
     if (StatActorId)
         Send(StatActorId, new TEvStat(EDir::Read, Priority, PagesToBlobsConverter->OnHold, TotalOps, std::move(GroupBytes), std::move(GroupOps)));

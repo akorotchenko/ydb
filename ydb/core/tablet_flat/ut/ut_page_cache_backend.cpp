@@ -312,12 +312,13 @@ Y_UNIT_TEST_SUITE_F(TLFPageCacheBackend, ::NKikimr::NTable::NTest::TTableCacheTe
         UNIT_ASSERT(native.CastAsLocal<NSharedCache::TEvRequest>());
         UNIT_ASSERT(!native.CastAsLocal<TLegacyRequest>());
 
-        auto result = MakeHolder<TLegacyResult>(collection, NKikimrProto::OK, 19);
         auto waitPad = MakeIntrusive<NPageCollection::TPagesWaitPad>();
-        result->WaitPad = waitPad;
         auto page = NSharedCache::TSharedPageRef::MakePrivate(TSharedData::Copy("page", 4));
         page.SetType(location.Type);
-        result->Pages.emplace_back(location.Offset, location.Size, std::move(page));
+        TVector<TLegacyResult::TLoaded> pages;
+        pages.emplace_back(location.Offset, location.Size, std::move(page));
+        auto result =
+            MakeHolder<TLegacyResult>(collection, NKikimrProto::OK, 19, std::move(pages), waitPad);
         NActors::IEventHandle legacy({}, {}, result.Release(), 0, 22);
         UNIT_ASSERT(!legacy.CastAsLocal<NSharedCache::TEvResult>());
         const auto* message = legacy.CastAsLocal<TLegacyResult>();

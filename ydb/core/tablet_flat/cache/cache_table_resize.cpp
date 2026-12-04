@@ -52,7 +52,8 @@ typename TCacheTable::EResizeStep TCacheTable::FindSplitBoundary(
         if (state.IsReplacing() || state.IsReplaced()) {
             if (!next.IsFrozen()
                 || next.WithoutFrozen().IsNull()
-                || next.WithoutFrozen() == result.Item) {
+                || next.WithoutFrozen() == result.Item)
+            {
                 return EResizeStep::Retry;
             }
             result.Item = next.WithoutFrozen();
@@ -111,7 +112,8 @@ bool TCacheTable::PrepareSplitMarker(const TSpaceOperation& spaceOp, TCacheItem 
                                      .WithSticky(EStickyState::None)
                                      .WithRefs(1);
     if (!marker.State.compare_exchange_strong(
-            expectedRaw, desired.Raw(), std::memory_order_release, std::memory_order_relaxed)) {
+            expectedRaw, desired.Raw(), std::memory_order_release, std::memory_order_relaxed))
+    {
         return false;
     }
     return true;
@@ -137,7 +139,8 @@ bool TCacheTable::TransitionSplitMarkerToTombstone(
         }
         const THandleState desired = expected.WithState(EHandleState::Tombstone).WithFrequency(0);
         if (handle.State.compare_exchange_weak(
-                expectedRaw, desired.Raw(), std::memory_order_acq_rel, std::memory_order_acquire)) {
+                expectedRaw, desired.Raw(), std::memory_order_acq_rel, std::memory_order_acquire))
+        {
             return true;
         }
     }
@@ -238,7 +241,8 @@ typename TCacheTable::EResizeStep TCacheTable::ActivateBucketSplit(
             spaceOp.Handles()[boundary.Owner.Index()].State.load(std::memory_order_relaxed));
         if (!boundary.Owner.Matches(ownerState)
             || ownerState.IsFree()
-            || boundary.Link->load(std::memory_order_acquire) != boundary.Item.Raw()) {
+            || boundary.Link->load(std::memory_order_acquire) != boundary.Item.Raw())
+        {
             return EResizeStep::Retry;
         }
         if (ownerState.IsTombstone()) {
@@ -251,13 +255,15 @@ typename TCacheTable::EResizeStep TCacheTable::ActivateBucketSplit(
     ui64 expectedPeer = 0;
     if (!spaceOp.Buckets()[bucket | resize.SplitBit()].compare_exchange_strong(
             expectedPeer, marker.Raw(), std::memory_order_release, std::memory_order_acquire)
-        && expectedPeer != marker.Raw()) {
+        && expectedPeer != marker.Raw())
+    {
         return EResizeStep::Retry;
     }
     Cache_.InvokeHook(ECacheHookPoint::AfterGrowthBucketPublished, marker);
     ui64 expected = boundary.Item.Raw();
     if (!boundary.Link->compare_exchange_strong(
-            expected, marker.Raw(), std::memory_order_release, std::memory_order_acquire)) {
+            expected, marker.Raw(), std::memory_order_release, std::memory_order_acquire))
+    {
         return EResizeStep::Retry;
     }
     Cache_.InvokeHook(ECacheHookPoint::AfterBucketSplitActivated, marker);
@@ -285,14 +291,16 @@ typename TCacheTable::EResizeStep TCacheTable::ActivateBucketMerge(
     if (boundary.Item != marker) {
         ui64 expected = boundary.Item.Raw();
         if (!boundary.Link->compare_exchange_strong(
-                expected, marker.Raw(), std::memory_order_release, std::memory_order_acquire)) {
+                expected, marker.Raw(), std::memory_order_release, std::memory_order_acquire))
+        {
             return EResizeStep::Retry;
         }
     }
     ui64 expectedHigh = highHead.Raw();
     if (!spaceOp.Buckets()[bucket | resize.SplitBit()].compare_exchange_strong(
             expectedHigh, marker.Raw(), std::memory_order_release, std::memory_order_acquire)
-        && expectedHigh != marker.Raw()) {
+        && expectedHigh != marker.Raw())
+    {
         return EResizeStep::Retry;
     }
     Cache_.InvokeHook(ECacheHookPoint::AfterBucketSplitActivated, marker);
@@ -308,7 +316,8 @@ typename TCacheTable::EResizeStep TCacheTable::PublishBucketSplit(
     const TBucketResizeState resize = Cache_.Space_->BucketResizeState();
     if (!resize
         || resize.Phase() != EBucketResizePhase::Activated
-        || resize.Cursor() >= resize.PairCount()) {
+        || resize.Cursor() >= resize.PairCount())
+    {
         return EResizeStep::Blocked;
     }
     if (!Cache_.Space_->PublishBucketResizeCursor(resize.Cursor() + 1)) {
@@ -327,7 +336,8 @@ typename TCacheTable::EResizeStep TCacheTable::CloseBucketSplit(TSpaceOperation&
     if (!resize
         || resize.Direction() != EBucketResize::Shrinking
         || resize.Phase() != EBucketResizePhase::CursorPublished
-        || resize.Cursor() == 0) {
+        || resize.Cursor() == 0)
+    {
         return EResizeStep::Blocked;
     }
     const ui32 bucket = resize.Cursor() - 1;
@@ -340,7 +350,8 @@ typename TCacheTable::EResizeStep TCacheTable::CloseBucketSplit(TSpaceOperation&
     if (!spaceOp.Buckets()[bucket | resize.SplitBit()].compare_exchange_strong(
             expected, TCacheItem::ClosedBucketHead().Raw(), std::memory_order_release,
             std::memory_order_acquire)
-        && expected != TCacheItem::ClosedBucketHead().Raw()) {
+        && expected != TCacheItem::ClosedBucketHead().Raw())
+    {
         return EResizeStep::Retry;
     }
     Cache_.InvokeHook(ECacheHookPoint::AfterShrinkBucketClosed, marker);
@@ -360,7 +371,8 @@ typename TCacheTable::EResizeStep TCacheTable::RemoveBucketSplit(
             && resize.Phase() != EBucketResizePhase::Closed)
         || (resize.Direction() == EBucketResize::Growing
             && resize.Phase() != EBucketResizePhase::CursorPublished)
-        || resize.Cursor() == 0) {
+        || resize.Cursor() == 0)
+    {
         return EResizeStep::Blocked;
     }
 
@@ -372,7 +384,8 @@ typename TCacheTable::EResizeStep TCacheTable::RemoveBucketSplit(
     const TCacheItem markerIdentity = TCacheItem::Make(markerState.Version(), ResizeMarkerIndex);
 
     const auto unlinkMarker = [&](const TFoundItem& markerLink, TCacheItem successor,
-                                  TOperationItemRef& ownerRef) noexcept {
+                                  TOperationItemRef& ownerRef) noexcept
+    {
         Cache_.InvokeHook(ECacheHookPoint::BeforeBucketSplitLinkClaim, markerLink.Owner);
         if (!markerLink.Owner.IsNull()) {
             ownerRef.Get() = TryAcquire(spaceOp, markerLink.Owner);
@@ -408,7 +421,8 @@ typename TCacheTable::EResizeStep TCacheTable::RemoveBucketSplit(
     }
     // A Tombstone marker must have only one incoming link, so ordinary helpers can retire it safely.
     if (!TransitionSplitMarkerToTombstone(spaceOp, markerIdentity)
-        || !SplitMarkerIsSoleOwner(spaceOp, markerIdentity)) {
+        || !SplitMarkerIsSoleOwner(spaceOp, markerIdentity))
+    {
         return EResizeStep::Blocked;
     }
     Cache_.InvokeHook(ECacheHookPoint::AfterBucketSplitOwnerCheck, markerIdentity);

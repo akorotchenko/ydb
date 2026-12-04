@@ -164,8 +164,11 @@ TCacheCollectionRef AdmitReadCollection(const TBundle::TResult& written) {
 
 TVector<const NPageCollection::TPageData*> DataPages(const TBundle::TResult& written) {
     TVector<const NPageCollection::TPageData*> result;
-        for (const auto* pages : { &written.PageCollections.front().StickyPages,
-                                   &written.PageCollections.front().RegularPages }) {
+    for (const auto* pages : {
+        &written.PageCollections.front().StickyPages,
+        &written.PageCollections.front().RegularPages,
+    })
+    {
         for (const auto& page : *pages) {
             if (page.Location.Type == EPage::DataPage) {
                 result.push_back(&page);
@@ -260,8 +263,7 @@ struct TMetadataHost {
         UNIT_FAIL("LF metadata must be requested through the shared cache");
     }
 
-        bool
-        SendMetadataRequest(ui32 slot, const void* identity, THolder<NActors::IEventBase> event) {
+    bool SendMetadataRequest(ui32 slot, const void* identity, THolder<NActors::IEventBase> event) {
         const auto* request = CheckedCast<NSharedCache::TEvCollectionRequest*>(event.Get());
         UNIT_ASSERT(request->Request.Get() == identity);
         UNIT_ASSERT(Requests.emplace(slot, request->Request).second);
@@ -338,7 +340,8 @@ struct TColdFixture {
         PreviousFilter = Runtime.SetEventFilter(
             [this](
                 NActors::TTestActorRuntimeBase& runtime,
-                                                        TAutoPtr<NActors::IEventHandle>& event) {
+                TAutoPtr<NActors::IEventHandle>& event)
+            {
                 switch (event->GetTypeRewrite()) {
                     case NSharedCache::TEvCollectionRequest::EventType:
                         ++Requests;

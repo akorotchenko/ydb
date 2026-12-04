@@ -395,7 +395,8 @@ Y_UNIT_TEST_SUITE(DataShardFollowers) {
             "{ items { uint32_value: 3 } items { uint32_value: 33 } }");
 
         size_t preloadedDataPages = 0;
-        auto observer = runtime.AddObserver<NLegacy::TEvRequest>([&](NLegacy::TEvRequest::TPtr& ev) {
+        auto observer =
+            runtime.AddObserver<NLegacy::TEvRequest>([&](NLegacy::TEvRequest::TPtr& ev) {
             if (ev->Cookie == ui64(NLegacy::ERequestTypeCookie::PendingInit)) {
                 for (const auto& location : ev->Get()->Pages) {
                     preloadedDataPages += location.Type == NTable::NPage::EPage::DataPage;
@@ -597,7 +598,8 @@ Y_UNIT_TEST_SUITE(DataShardFollowers) {
             "{ items { uint32_value: 3 } items { uint32_value: 33 } }");
 
         TVector<THolder<IEventHandle>> blockedReads;
-        auto observer = runtime.AddObserver<NLegacy::TEvRequest>([&](NLegacy::TEvRequest::TPtr& ev) {
+        auto observer =
+            runtime.AddObserver<NLegacy::TEvRequest>([&](NLegacy::TEvRequest::TPtr& ev) {
             NLegacy::TEvRequest* msg = ev->Get();
             for (auto& location : msg->Pages) {
                 auto type = location.Type;
@@ -726,7 +728,8 @@ Y_UNIT_TEST_SUITE(DataShardFollowers) {
             "{ items { uint32_value: 3 } items { uint32_value: 33 } }");
 
         TVector<THolder<IEventHandle>> blockedReads;
-        auto observer = runtime.AddObserver<NLegacy::TEvRequest>([&](NLegacy::TEvRequest::TPtr& ev) {
+        auto observer =
+            runtime.AddObserver<NLegacy::TEvRequest>([&](NLegacy::TEvRequest::TPtr& ev) {
             NLegacy::TEvRequest* msg = ev->Get();
             for (auto& location : msg->Pages) {
                 auto type = location.Type;

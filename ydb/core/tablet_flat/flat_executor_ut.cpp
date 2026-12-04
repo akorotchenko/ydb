@@ -642,7 +642,8 @@ void WakeupSharedCache(TMyEnvBase& env) {
 Y_UNIT_TEST_SUITE(TFlatTableExecutor_PageCacheBackend) {
     Y_UNIT_TEST(StartupSelectionKeepsWriterAndScanOnTheSameBackend) {
         for (std::optional<bool> lockFreePageCache :
-             { std::optional<bool>{}, std::optional<bool>{ true } }) {
+             { std::optional<bool>{}, std::optional<bool>{ true } })
+        {
             const bool useLockFreePageCache = lockFreePageCache.value_or(false);
             TMyEnvBase env(8_MB, std::nullopt, lockFreePageCache);
             auto& appData = env->GetAppData();
@@ -4909,7 +4910,8 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Cold) {
         auto observer = env->AddObserver<NSharedCache::TEvRequest>([&](const auto& event) {
             const auto* request = event->Get();
             if (event->Cookie != ui64(ERequestTypeCookie::PendingInit)
-                || request->PageCollection->Label().TabletID() != sourceTablet) {
+                || request->PageCollection->Label().TabletID() != sourceTablet)
+            {
                 return;
             }
             UNIT_ASSERT_VALUES_EQUAL(request->Sticky.size(), request->Pages.size());
@@ -8002,7 +8004,8 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_StickyPages) {
         std::deque<NSharedCache::TEvResult::TPtr> blockedSticky;
         auto stickyBlocker = env->AddObserver<NSharedCache::TEvResult>([&](auto& ev) {
             if (ev->GetRecipientRewrite() != leaderExecutor
-                && ev->Cookie == ui64(NSharedCache::ERequestTypeCookie::StickyPages)) {
+                && ev->Cookie == ui64(NSharedCache::ERequestTypeCookie::StickyPages))
+            {
                 blockedSticky.push_back(std::move(ev));
             }
         });
@@ -8048,7 +8051,8 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_StickyPages) {
             if (ev->Sender == followerExecutor && ev->Cookie == ui64(NSharedCache::ERequestTypeCookie::StickyPages)) {
                 for (const auto& location : ev->Get()->Pages) {
                     if (location.Type == NTable::NPage::EPage::BTreeIndexV2
-                        || location.Type == NTable::NPage::EPage::DataPage) {
+                        || location.Type == NTable::NPage::EPage::DataPage)
+                    {
                         ++walkStickyRequests;
                         break;
                     }
@@ -8431,7 +8435,8 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_TryKeepInMemory) {
         auto counters = GetSharedPageCounters(env);
         for (ui32 pass = 0;
              pass < 400 && counters->ActiveBytes->Val() + counters->PassiveBytes->Val() != 0;
-             ++pass) {
+             ++pass)
+        {
             WakeupSharedCache(env);
         }
         UNIT_ASSERT_VALUES_EQUAL(counters->ActiveBytes->Val() + counters->PassiveBytes->Val(), 0);

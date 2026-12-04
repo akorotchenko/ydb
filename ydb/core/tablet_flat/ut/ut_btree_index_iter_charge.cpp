@@ -644,7 +644,8 @@ Y_UNIT_TEST_SUITE_F(TPageReadScope, ::NKikimr::NTable::NTest::TTableCacheTest) {
             if (cacheOp.FindPage(
                     stored.PageCollections.front().CacheItem(), static_cast<ui64>(missing.Offset),
                     found)
-                == NSharedCache::ECacheResultStatus::Hit) {
+                == NSharedCache::ECacheResultStatus::Hit)
+            {
                 NSharedCache::TOperationItemRef<NSharedCache::TProdTraits> owner(
                     cacheOp.SpaceOperation(), cacheOp.TryAcquireStructural(found.Item));
                 UNIT_ASSERT(owner);

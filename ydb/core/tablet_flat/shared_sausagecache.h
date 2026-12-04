@@ -34,8 +34,7 @@ ui64 GetInMemoryRatioLimit(ui64 cacheLimit, double ratio) noexcept;
 IActor* CreateSharedPageCache(
     const TSharedCacheConfig& config,
     const TIntrusivePtr<::NMonitoring::TDynamicCounters>& counters,
-    ui64 expectedPageSize = 0
-);
+    ui64 expectedPageSize = 0);
 
 inline TActorId MakeSharedPageCacheId(ui64 id = 0) {
     char x[12] = { 's', 'h', 's', 'c' };

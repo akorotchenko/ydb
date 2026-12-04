@@ -290,7 +290,8 @@ public:
     }
 
     Y_FORCE_INLINE bool
-    Unlink(TCollectionRegistry& registry, TCacheItem item, EHandleState expectedState) noexcept {
+    Unlink(TCollectionRegistry& registry, TCacheItem item, EHandleState expectedState) noexcept
+    {
         return Cache_.Collections_.Unlink(SpaceOp_, registry, item, expectedState);
     }
 

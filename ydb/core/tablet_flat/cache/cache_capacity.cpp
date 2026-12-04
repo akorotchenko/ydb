@@ -70,7 +70,8 @@ bool TCacheCapacity<TTraits>::PublishFinalView(TTransition& transition) noexcept
     }
     if (published
         && transition.TargetConfiguration().HandleCount()
-            > transition.OldConfiguration().HandleCount()) {
+            > transition.OldConfiguration().HandleCount())
+    {
         Cache_.NotifyResourcesAvailable();
     }
     return published;
@@ -126,7 +127,8 @@ bool TCacheCapacity<TTraits>::StartTransition() noexcept {
     TCacheCapacityConfig next;
     if (!TryCalculateCacheFootprint(
             nextBits, current.ExpectedPageSize, current.FixedBytes, Cache_.Space_->HazardCount(),
-            next)) {
+            next))
+    {
         return false;
     }
     // Capacity changes stay monotone; the following same-address transfer adjusts the share

@@ -22,7 +22,8 @@ THandle* TCachePageFetches<TTraits>::TryGetPendingHandle(
     THandle& handle = spaceOp.Handles()[cacheItem.Index()];
     const THandleState state = THandleState::FromRaw(handle.State.load(std::memory_order_acquire));
     if (!MatchesPendingFetch(handle, state, cacheItem, fetch)
-        || fetch.Completion() != EPageFetchCompletion::Pending) {
+        || fetch.Completion() != EPageFetchCompletion::Pending)
+    {
         return nullptr;
     }
     return &handle;
@@ -39,7 +40,8 @@ bool TCachePageFetches<TTraits>::Complete(
     THandle* handle = TryGetPendingHandle(owner, fetch);
     if (!handle
         || THandleState::FromRaw(handle->State.load(std::memory_order_acquire))
-               .IsWaitingForMemory()) {
+               .IsWaitingForMemory())
+    {
         return false;
     }
     Y_DEBUG_ABORT_UNLESS(
@@ -89,7 +91,8 @@ void TCachePageFetches<TTraits>::Release(
             expected.Refs() == 1 && fetch.Completion() != EPageFetchCompletion::Pending;
         if (finish
             && expected.IsStickyField()
-            && fetch.Completion() == EPageFetchCompletion::Failed) {
+            && fetch.Completion() == EPageFetchCompletion::Failed)
+        {
             // List owners may need this pending predecessor while withdrawing Sticky siblings
             Cache_.Collections_.BindOperation(spaceOp).UnlinkPendingStickyPage(cacheItem);
             expectedRaw = handle.State.load(std::memory_order_relaxed);
@@ -101,7 +104,8 @@ void TCachePageFetches<TTraits>::Release(
         const std::memory_order successOrder =
             finish ? std::memory_order_acq_rel : std::memory_order_release;
         if (!handle.State.compare_exchange_weak(
-                expectedRaw, desired.Raw(), successOrder, std::memory_order_relaxed)) {
+                expectedRaw, desired.Raw(), successOrder, std::memory_order_relaxed))
+        {
             continue;
         }
         if (finish) {
@@ -199,7 +203,8 @@ void TCachePageFetches<TTraits>::Finish(
     Cache_.InvokeHook(ECacheHookPoint::BeforeReadyReconcile, current.CacheItem());
     auto eviction = Cache_.Eviction_.BindOperation(spaceOp);
     if (current
-        && (preload ? eviction.ReconcilePage(current.Get()) : eviction.TouchPage(current.Get()))) {
+        && (preload ? eviction.ReconcilePage(current.Get()) : eviction.TouchPage(current.Get())))
+    {
         const auto state = THandleState::FromRaw(
             spaceOp.Handles()[current.CacheItem().Index()].State.load(std::memory_order_acquire));
         if (state.IsHot()) {
@@ -245,7 +250,8 @@ bool TCachePageFetches<TTraits>::TryReserveBatch(
                 MatchesPendingFetch(handle, state, item, *fetch) && state.IsWaitingForMemory());
             if (handle.State.compare_exchange_weak(
                     raw, state.WithState(EHandleState::Begin).Raw(), std::memory_order_release,
-                    std::memory_order_relaxed)) {
+                    std::memory_order_relaxed))
+            {
                 fetch->InMemoryReservation_.MarkPending();
                 break;
             }
@@ -278,7 +284,8 @@ bool TCachePageFetches<TTraits>::Dispatch(
             expected.IsQueued() ? EHandleState::QueuedRequested : EHandleState::Requested;
         const THandleState desired = expected.WithState(requested);
         if (handle.State.compare_exchange_weak(
-                expectedRaw, desired.Raw(), std::memory_order_release, std::memory_order_relaxed)) {
+                expectedRaw, desired.Raw(), std::memory_order_release, std::memory_order_relaxed))
+        {
             return true;
         }
     }

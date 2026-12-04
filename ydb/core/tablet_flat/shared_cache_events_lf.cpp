@@ -139,7 +139,8 @@ bool TPageRequestCompletion::PublishPage(ui32 index, TCachePageRef& page) noexce
     const TCacheItem item = page.TakeItemRef();
     ui64 expected = 0;
     if (!ReadyPages_[index].compare_exchange_strong(
-            expected, item.Raw(), std::memory_order_release, std::memory_order_relaxed)) {
+            expected, item.Raw(), std::memory_order_release, std::memory_order_relaxed))
+    {
         page = TCachePageRef::AdoptItemRef(item);
         return false;
     }
@@ -189,7 +190,8 @@ TPageRequestCompletion::TAction TPageRequestCompletion::Update(
         }
         if (desired == expected
             || Control_.compare_exchange_weak(
-                expected, desired, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                expected, desired, std::memory_order_acq_rel, std::memory_order_acquire))
+        {
             return result;
         }
     }
@@ -231,27 +233,41 @@ void TPageRequestCompletion::ReleasePages() noexcept {
 
 void TPageRequestCompletion::NotifyResourcesReady() noexcept {
     auto* result = new TEvResult(
-        PageCollection(), NKikimrProto::OK, Cookie_, ExecutorGeneration_, RequestId_, CoreRoute_);
-    result->WaitPad = WaitPad_;
-    result->ResourcesReady = true;
+        PageCollection(), NKikimrProto::OK, Cookie_,
+        TEvResult::TOptions{
+            .ResourcesReady = true,
+            .WaitPad = WaitPad_,
+            .ExecutorGeneration = ExecutorGeneration_,
+            .RequestId = RequestId_,
+            .CoreRoute = CoreRoute_,
+        });
     ActorSystem_->Send(ReplyTo_, result, 0, EventCookie_);
 }
 
 void TPageRequestCompletion::NotifyWorkingSetTooLarge() noexcept {
     auto* result = new TEvResult(
-        PageCollection(), NKikimrProto::ERROR, Cookie_, ExecutorGeneration_, RequestId_,
-        CoreRoute_);
-    result->WaitPad = WaitPad_;
-    result->WorkingSetTooLarge = true;
+        PageCollection(), NKikimrProto::ERROR, Cookie_,
+        TEvResult::TOptions{
+            .WorkingSetTooLarge = true,
+            .WaitPad = WaitPad_,
+            .ExecutorGeneration = ExecutorGeneration_,
+            .RequestId = RequestId_,
+            .CoreRoute = CoreRoute_,
+        });
     ActorSystem_->Send(ReplyTo_, result, 0, EventCookie_);
 }
 
 THolder<TEvResult> TPageRequestCompletion::TakeResult(ui64 reply) noexcept {
     const TEvResult::EStatus status = Status(reply);
     auto result = MakeHolder<TEvResult>(
-        PageCollection(), status, Cookie_, ExecutorGeneration_, RequestId_, CoreRoute_);
-    result->WaitPad = WaitPad_;
-    result->ResourcePressure = reply & ResourcePressureMask;
+        PageCollection(), status, Cookie_,
+        TEvResult::TOptions{
+            .ResourcePressure = (reply & ResourcePressureMask) != 0,
+            .WaitPad = WaitPad_,
+            .ExecutorGeneration = ExecutorGeneration_,
+            .RequestId = RequestId_,
+            .CoreRoute = CoreRoute_,
+        });
     if (status == NKikimrProto::OK) {
         result->Pages.reserve(Locations_.size());
         for (ui32 index = 0; index < Locations_.size(); ++index) {

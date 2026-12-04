@@ -91,7 +91,8 @@ public:
     }
 
     NTable::EMetadataLoadResult
-        HandleMetadata(ui32 slot, const TPageCacheMetadataResult& result, IEventBase&) override {
+    HandleMetadata(ui32 slot, const TPageCacheMetadataResult& result, IEventBase&) override
+    {
         UNIT_ASSERT(Requests.at(slot).Get() == result.Request);
         State.Slots.push_back(slot);
         return Fail && result.Status != NKikimrProto::OK ? NTable::EMetadataLoadResult::Error
