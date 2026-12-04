@@ -6,6 +6,7 @@
 #include <ydb/core/base/blobstorage.h>
 
 #include <ydb/library/actors/core/actorid.h>
+#include <ydb/library/actors/util/shared_data.h>
 
 #include <util/generic/array_ref.h>
 #include <util/generic/function_ref.h>
@@ -22,11 +23,14 @@ class TBtreeIndexNode;
 }
 
 namespace NKikimr::NSharedCache {
+
 class TSharedCachePages;
 
 using TPageLocation = NTable::NPage::TPageLocation;
 
 using TPendingInMemoryPages = THashMap<TLogoBlobID, TSet<NTable::NPage::TPageLocation>>;
+
+inline constexpr size_t MaxPreloadBatchLocations = 1024;
 
 // One B-tree being walked by the cache itself, one index level at a time in write order.
 struct TCacheBTreeWalk {
@@ -66,7 +70,7 @@ struct TCacheBTreeWalk {
             }
 
             PrepareIndexBatch();
-            if (!advanceIndex(CurrentLevel[Next])) {
+            if (!advanceIndex()) {
                 return;
             }
         }
@@ -160,6 +164,7 @@ struct TWalkCollectionState {
 
     TMap<TActorId, TVector<NPageCollection::TBtreeSeed>> SeedsByOwner;
     TLogoBlobID IndexCollectionId;
+    bool HasIndexOnlySeed = false;
     std::optional<TWalkRun> Run;
     EWalkControllerState ControllerState = EWalkControllerState::Idle;
 };
@@ -309,20 +314,59 @@ private:
     bool ContinuationNeeded = false;
 };
 
-} // namespace NKikimr::NSharedCache
+enum class EWalkIndexPage {
+    Ready,
+    Waiting,
+    Missing,
+};
 
-namespace NKikimr::NSharedCache::NLegacy {
+template <class TBeginOperation, class TFindPage>
+EWalkIndexPage ReadWalkIndexBatch(
+    TArrayRef<const TPageLocation> batch,
+    TVector<TPageLocation>& missing,
+    bool readChildren,
+    TFunctionRef<void(const NActors::TSharedData&)> read,
+    TBeginOperation&& beginOperation,
+    TFindPage&& findPage)
+{
+    NActors::TSharedData data;
+    {
+        auto operation = beginOperation();
+        data = findPage(operation, batch.front().Offset);
+        if (!data) {
+            for (const auto& location : batch) {
+                if (!findPage(operation, location.Offset)) {
+                    missing.push_back(location);
+                }
+            }
+            return EWalkIndexPage::Missing;
+        }
+    }
+    if (readChildren) {
+        read(data);
+    }
+    return EWalkIndexPage::Ready;
+}
 
-struct TCollection;
-
+template <class TCollection>
 class ICacheBTreeWalkHost {
 public:
+    using TReadIndexPage = TFunctionRef<void(const NActors::TSharedData&)>;
+
     virtual ~ICacheBTreeWalkHost() = default;
 
     virtual TCollection* FindWalkCollection(const TLogoBlobID& id) = 0;
-    virtual TPendingInMemoryPages& PendingWalkPages() = 0;
-    virtual TSharedCachePages* WalkCachePages() = 0;
-    // Regular-mode index reads; in-memory index reads go through PendingWalkPages.
+    // Visit readable data while it is pinned. If the first page is missing, collect missing locations.
+    virtual EWalkIndexPage ReadWalkIndexPage(
+        TCollection& collection,
+        TArrayRef<const TPageLocation> batch,
+        TVector<TPageLocation>& missing,
+        bool readChildren,
+        TReadIndexPage read) = 0;
+    virtual bool QueueWalkInMemoryPages(
+        TCollection& collection,
+        TArrayRef<const TPageLocation> locations) = 0;
+    // Regular-mode index reads; in-memory index reads go through QueueWalkInMemoryPages.
     virtual void FetchWalkIndexLevel(TCollection& collection, TVector<NTable::NPage::TPageLocation>&& locations,
         const TLogoBlobID& walkCollectionId) = 0;
     virtual void SendWalkStickyPages(
@@ -332,6 +376,7 @@ public:
     virtual void ScheduleWalkContinuation() = 0;
 };
 
+template <class TCollection>
 class TCacheBTreeWalkController : private TWalkScheduler<TWalkCollectionState> {
 public:
     using TWalkScheduler::EraseCollection;
@@ -339,7 +384,7 @@ public:
     using TWalkScheduler::IndexPagesChanged;
     using TWalkScheduler::IsIdle;
 
-    explicit TCacheBTreeWalkController(ICacheBTreeWalkHost& host)
+    explicit TCacheBTreeWalkController(ICacheBTreeWalkHost<TCollection>& host)
         : Host(host)
     {}
 
@@ -353,6 +398,7 @@ public:
     void FetchStarted(const TLogoBlobID& walkCollectionId);
     void InvalidateRun(const TLogoBlobID& walkCollectionId);
     void InvalidateDataCollection(const TLogoBlobID& collectionId);
+    void InvalidateIndexCollection(const TLogoBlobID& collectionId);
     void DropForIndexCollection(const TLogoBlobID& indexCollectionId);
     void RestartForIndexCollection(const TLogoBlobID& indexCollectionId);
     void DropIndexOnlyWalks(const TLogoBlobID& indexCollectionId);
@@ -367,10 +413,11 @@ private:
     void CancelWalkRun(TCollection& collection);
     void RestartWalkRun(TCollection& collection);
     void InvalidateWalkRun(TCollection& collection);
-    bool QueueInMemoryPages(TCollection& collection, TArrayRef<const TPageLocation> locations);
     void AdvanceWalk(TCacheBTreeWalk& walk, const TLogoBlobID& walkCollectionId);
-    bool AdvanceIndexPage(TCacheBTreeWalk& walk, TCollection& indexCollection, const TLogoBlobID& walkCollectionId,
-        TPageLocation location);
+    bool AdvanceIndexPage(
+        TCacheBTreeWalk& walk,
+        TCollection& indexCollection,
+        const TLogoBlobID& walkCollectionId);
     void HandOverIndexLevel(TCacheBTreeWalk& walk, TArrayRef<const NTable::NPage::TPageLocation> locations, ui32 level);
     EBatchResult FlushDataPageBatch(TCacheBTreeWalk& walk, TCollection& dataCollection);
     bool AddNodeDataPagesToBatch(TCacheBTreeWalk& walk, TCollection& dataCollection);
@@ -379,7 +426,25 @@ private:
     void FlushPagesToNotify(TCacheBTreeWalk& walk);
 
 private:
-    ICacheBTreeWalkHost& Host;
+    ICacheBTreeWalkHost<TCollection>& Host;
 };
 
-} // namespace NKikimr::NSharedCache::NLegacy
+namespace NLegacy {
+
+struct TCollection;
+
+EWalkIndexPage ReadLegacyWalkIndexPage(
+    TCollection& collection,
+    TArrayRef<const TPageLocation> batch,
+    TVector<TPageLocation>& missing,
+    bool readChildren,
+    ICacheBTreeWalkHost<TCollection>::TReadIndexPage read,
+    TSharedCachePages& cachePages);
+bool QueueLegacyWalkInMemoryPages(
+    TCollection& collection,
+    TArrayRef<const TPageLocation> locations,
+    TPendingInMemoryPages& pendingPages);
+
+} // namespace NLegacy
+
+} // namespace NKikimr::NSharedCache

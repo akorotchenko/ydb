@@ -5,7 +5,8 @@
 #include <library/cpp/testing/unittest/registar.h>
 
 #include <flat_page_btree_index_writer.h>
-#include <shared_cache_btree_walk_lf.h>
+#include <shared_cache_btree_walk.h>
+#include <shared_cache_events_lf.h>
 #include <ydb/core/tablet_flat/cache/cache.h>
 #include <shared_sausagecache_state_lf.h>
 
@@ -66,7 +67,7 @@ private:
     TLogoBlobID Id;
 };
 
-    class TWalkHostMock final : public ICacheBTreeWalkHost {
+class TWalkHostMock final : public ICacheBTreeWalkHost<TCollection> {
 public:
     TCacheCollectionRef Collection;
     TPendingInMemoryPages PendingInMemoryPages;
@@ -95,34 +96,51 @@ public:
             cache.SetCollectionPagesCacheMode(Collection.CacheItem(), ECacheMode::TryKeepInMemory));
     }
 
-        TCollection* FindCollection(const TLogoBlobID& id) override {
+    TCollection* FindWalkCollection(const TLogoBlobID& id) override {
         ++CollectionLookups;
         return id == Collection->Id() ? Collection.Get() : nullptr;
     }
 
-        TPendingInMemoryPages& PendingPages() override {
-            return PendingInMemoryPages;
+    bool QueueWalkInMemoryPages(TCollection& collection, TArrayRef<const TPageLocation> locations)
+        override
+    {
+        auto& queue = PendingInMemoryPages[collection.Id()];
+        bool queued = false;
+        for (const auto& location : locations) {
+            if (queue.emplace(location).second) {
+                queued = true;
+            }
         }
-
-        TCache::TOperation BeginOperation() override {
-            LookupBatches.push_back(0);
-            return TCache::Get().BeginOperation();
-        }
-
-        NActors::TSharedData
-        FindPage(TCacheOperationView<TProdTraits>&, TCollection&, TPageOffset offset) override {
-            UNIT_ASSERT_VALUES_EQUAL(
-                SpaceHazardActiveCount(
-                    TCacheThreadTestAccess::CurrentHazard(TCache::Get()).State.load()),
-                1);
-            ++LookupBatches.back();
-            if (const auto* page = CorePages.FindPtr(offset)) {
-                return *page;
-        }
-            return {};
+        return queued;
     }
 
-        void FetchIndexLevel(
+    EWalkIndexPage ReadWalkIndexPage(
+        TCollection&,
+        TArrayRef<const TPageLocation> batch,
+        TVector<TPageLocation>& missing,
+        bool readChildren,
+        TReadIndexPage read) override
+    {
+        return ReadWalkIndexBatch(
+            batch, missing, readChildren, read,
+            [&] {
+                LookupBatches.push_back(0);
+                return TCache::Get().BeginOperation();
+            },
+            [&](auto&, TPageOffset offset) -> NActors::TSharedData {
+                UNIT_ASSERT_VALUES_EQUAL(
+                    SpaceHazardActiveCount(
+                        TCacheThreadTestAccess::CurrentHazard(TCache::Get()).State.load()),
+                    1);
+                ++LookupBatches.back();
+                if (const auto* page = CorePages.FindPtr(offset)) {
+                    return *page;
+                }
+                return {};
+            });
+    }
+
+    void FetchWalkIndexLevel(
         TCollection&,
         TVector<TPageLocation>&&,
         const TLogoBlobID& walkCollectionId) override
@@ -133,15 +151,13 @@ public:
         FetchWalkCollectionId = walkCollectionId;
     }
 
-        void RequestStickyPages(
-            TCollection&,
-            const TActorId&,
-            const TVector<TPageLocation>& locations) override
+    void SendWalkStickyPages(TCollection&, const TActorId&, const TVector<TPageLocation>& locations)
+        override
     {
         StickyBatches.push_back(locations);
     }
 
-        void CancelQueuedRequestsAndPump(const TLogoBlobID&) override {
+    void CancelQueuedWalkRequestsAndPump(const TLogoBlobID&) override {
         ++CancelledRequests;
     }
 
@@ -149,7 +165,7 @@ public:
         ++ExpiredChecks;
     }
 
-        void ScheduleContinuation() override {
+    void ScheduleWalkContinuation() override {
         ++ScheduledContinuations;
     }
 

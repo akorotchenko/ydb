@@ -19,7 +19,7 @@
 #include <flat_page_btree_index_writer.h>
 #include <flat_page_other.h>
 #include <ydb/core/tablet_flat/cache/cache.h>
-#include <shared_cache_btree_walk_lf.h>
+#include <shared_cache_btree_walk.h>
 #include <shared_cache_counters.h>
 #include <shared_cache_events_lf.h>
 #include <shared_sausagecache.h>

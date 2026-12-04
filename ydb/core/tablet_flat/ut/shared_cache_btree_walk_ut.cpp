@@ -64,7 +64,7 @@ namespace {
         TLogoBlobID Id;
     };
 
-    class TWalkHostMock final : public ICacheBTreeWalkHost {
+    class TWalkHostMock final : public ICacheBTreeWalkHost<TCollection> {
     public:
         TCollection Collection;
         TPendingInMemoryPages PendingPages;
@@ -87,12 +87,22 @@ namespace {
             return id == Collection.Id ? &Collection : nullptr;
         }
 
-        TPendingInMemoryPages& PendingWalkPages() override {
-            return PendingPages;
+        EWalkIndexPage ReadWalkIndexPage(
+            TCollection& collection,
+            TArrayRef<const TPageLocation> batch,
+            TVector<TPageLocation>& missing,
+            bool readChildren,
+            TReadIndexPage read) override
+        {
+            return ReadLegacyWalkIndexPage(
+                collection, batch, missing, readChildren, read, *CachePages);
         }
 
-        TSharedCachePages* WalkCachePages() override {
-            return CachePages.Get();
+        bool QueueWalkInMemoryPages(
+            TCollection& collection,
+            TArrayRef<const TPageLocation> locations) override
+        {
+            return QueueLegacyWalkInMemoryPages(collection, locations, PendingPages);
         }
 
         void FetchWalkIndexLevel(TCollection&, TVector<TPageLocation>&&, const TLogoBlobID& walkCollectionId) override {
