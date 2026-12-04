@@ -213,7 +213,9 @@ static bool DoTraceLog() {
     }
 }
 
-class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>, private ICacheBTreeWalkHost {
+class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
+                         private ICacheBTreeWalkHost<TCollection>
+{
     using ELnLev = NUtil::ELnLev;
 
     TActorId Owner;
@@ -223,7 +225,7 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>, private IC
     TSharedPageCacheCounters Counters;
 
     THashMap<TLogoBlobID, TCollection> Collections;
-    TCacheBTreeWalkController Walks{ *this };
+    TCacheBTreeWalkController<TCollection> Walks{ *this };
 
     struct TFetchInfo {
         TLogoBlobID DataCollectionId; // Set for B-tree walk fetches
@@ -256,18 +258,27 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>, private IC
         return Collections.FindPtr(id);
     }
 
-    TPendingInMemoryPages& PendingWalkPages() override {
-        return PendingInMemoryPages;
+    EWalkIndexPage ReadWalkIndexPage(
+        TCollection& collection,
+        TArrayRef<const TPageLocation> batch,
+        TVector<TPageLocation>& missing,
+        bool readChildren,
+        TReadIndexPage read) override
+    {
+        return ReadLegacyWalkIndexPage(
+            collection, batch, missing, readChildren, read, *SharedCachePages);
+    }
+
+    bool QueueWalkInMemoryPages(TCollection& collection, TArrayRef<const TPageLocation> locations)
+        override
+    {
+        return QueueLegacyWalkInMemoryPages(collection, locations, PendingInMemoryPages);
     }
 
     void ScheduleWalkContinuation() override {
         if (!std::exchange(WalkContinuationScheduled, true)) {
             Send(SelfId(), new TKikimrEvents::TEvWakeup(static_cast<ui64>(EWakeupTag::ContinueBTreeWalk)));
         }
-    }
-
-    TSharedCachePages* WalkCachePages() override {
-        return SharedCachePages.Get();
     }
 
     void FetchWalkIndexLevel(

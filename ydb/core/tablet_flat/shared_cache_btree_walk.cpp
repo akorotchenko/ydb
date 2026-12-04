@@ -1,3 +1,4 @@
+#include "cache/cache_collection.h"
 #include "flat_page_btree_index.h"
 #include "shared_cache_btree_walk.h"
 #include "shared_cache_pages.h"
@@ -5,22 +6,42 @@
 
 #include <util/generic/algorithm.h>
 
+#include <type_traits>
 #include <utility>
 
 namespace NKikimr::NSharedCache {
 
 namespace {
     constexpr ui64 MaxWalkBatchBytes = NTabletFlatExecutor::NBlockIO::BlockSize;
+
+    const TLogoBlobID& WalkCollectionId(const NLegacy::TCollection& collection) {
+        return collection.Id;
+    }
+
+    const TLogoBlobID& WalkCollectionId(const TCollection& collection) {
+        return collection.Id();
+    }
+
+    bool HasWalkPageCollection(const NLegacy::TCollection& collection) {
+        return bool(collection.PageCollection);
+    }
+
+    bool HasWalkPageCollection(const TCollection& collection) {
+        return bool(collection.PageCollection());
+    }
+
 }
 
 void TWalkCollectionState::UpdateWalkIndex(
     const TLogoBlobID& collectionId, THashMap<TLogoBlobID, TVector<TLogoBlobID>>& walksByIndex)
 {
     TLogoBlobID indexCollectionId;
+    HasIndexOnlySeed = false;
     // Check every owner; production owners have at most two seeds (current and historic).
     for (const auto& [_, seeds] : SeedsByOwner) {
         for (const auto& seed : seeds) {
             Y_ENSURE(seed.DataCollectionId == collectionId);
+            HasIndexOnlySeed |= !seed.QueueDataPages && !seed.Sticky && !seed.IndexCollectionSticky;
             if (!indexCollectionId) {
                 indexCollectionId = seed.IndexCollectionId;
             } else {
@@ -73,18 +94,18 @@ bool TWalkCollectionState::StartWalkRun() {
     return true;
 }
 
-namespace NLegacy {
-
-    void TCacheBTreeWalkController::FinishWalkRunIfDrained(TLogoBlobID collectionId) {
-        if (FinishDrainedRun(collectionId)) {
-            if (auto* current = Host.FindWalkCollection(collectionId)) {
-                Host.TryDropExpiredCollection(*current);
-            }
+template <class TCollection>
+void TCacheBTreeWalkController<TCollection>::FinishWalkRunIfDrained(TLogoBlobID collectionId) {
+    if (FinishDrainedRun(collectionId)) {
+        if (auto* current = Host.FindWalkCollection(collectionId)) {
+            Host.TryDropExpiredCollection(*current);
         }
     }
+}
 
-void TCacheBTreeWalkController::CancelWalkRun(TCollection& collection) {
-    const TLogoBlobID collectionId = collection.Id;
+template <class TCollection>
+void TCacheBTreeWalkController<TCollection>::CancelWalkRun(TCollection& collection) {
+    const TLogoBlobID collectionId = WalkCollectionId(collection);
     if (CancelRun(collectionId, [&] {
             Host.CancelQueuedWalkRequestsAndPump(collectionId);
         })) {
@@ -92,14 +113,20 @@ void TCacheBTreeWalkController::CancelWalkRun(TCollection& collection) {
     }
 }
 
-void TCacheBTreeWalkController::UpdateSeeds(
+template <class TCollection>
+void TCacheBTreeWalkController<TCollection>::UpdateSeeds(
     TCollection& collection,
     const TActorId& owner,
-    TVector<TEvAttach::TBtreeSeed> seeds,
+    TVector<NPageCollection::TBtreeSeed> seeds,
     bool replayStickyWalk)
 {
-    const TLogoBlobID dataId = collection.Id;
-    auto& state = State(dataId);
+    const TLogoBlobID collectionId = WalkCollectionId(collection);
+    // Attach seeds describe both endpoints and may include the V1 tree for preload selection
+    EraseIf(seeds, [&](const auto& seed) {
+        return seed.DataCollectionId != collectionId
+            || seed.Version != NPageCollection::TBtreeSeed::EVersion::V2;
+    });
+    auto& state = State(collectionId);
     const auto* current = state.SeedsByOwner.FindPtr(owner);
     // Production seeds are ordered current then historic, with at most two per owner.
     const bool same = current ? *current == seeds : seeds.empty();
@@ -115,9 +142,9 @@ void TCacheBTreeWalkController::UpdateSeeds(
     }
     state.ControllerState = EWalkControllerState::Pending;
     const TLogoBlobID oldIndexId = state.IndexCollectionId;
-    UpdateWalkIndex(dataId);
+    UpdateWalkIndex(collectionId);
     const bool recheckOldIndex =
-        oldIndexId && oldIndexId != dataId && oldIndexId != state.IndexCollectionId;
+        oldIndexId && oldIndexId != collectionId && oldIndexId != state.IndexCollectionId;
     CancelWalkRun(collection);
     if (recheckOldIndex) {
         if (auto* oldIndex = Host.FindWalkCollection(oldIndexId)) {
@@ -126,44 +153,55 @@ void TCacheBTreeWalkController::UpdateSeeds(
     }
 }
 
-void TCacheBTreeWalkController::RestartWalkRun(TCollection& collection) {
-    State(collection.Id).ControllerState = EWalkControllerState::Pending;
+template <class TCollection>
+void TCacheBTreeWalkController<TCollection>::RestartWalkRun(TCollection& collection) {
+    State(WalkCollectionId(collection)).ControllerState = EWalkControllerState::Pending;
     CancelWalkRun(collection);
 }
 
-void TCacheBTreeWalkController::InvalidateWalkRun(TCollection& collection) {
-    State(collection.Id).ControllerState = EWalkControllerState::Blocked;
+template <class TCollection>
+void TCacheBTreeWalkController<TCollection>::InvalidateWalkRun(TCollection& collection) {
+    State(WalkCollectionId(collection)).ControllerState = EWalkControllerState::Blocked;
     CancelWalkRun(collection);
 }
 
-void TCacheBTreeWalkController::FinishFetch(const TLogoBlobID& walkCollectionId) {
+template <class TCollection>
+void TCacheBTreeWalkController<TCollection>::FinishFetch(const TLogoBlobID& walkCollectionId) {
     if (!walkCollectionId) {
         return;
     }
 
     // A run outlives every fetch it starts; the last arriving fetch may finish the run.
     auto* collection = Host.FindWalkCollection(walkCollectionId);
-    Y_ENSURE(collection && State(collection->Id).Run);
-    auto& run = *State(collection->Id).Run;
+    Y_ENSURE(collection && State(walkCollectionId).Run);
+    auto& run = *State(walkCollectionId).Run;
     Y_ENSURE(run.FetchesInFlight > 0);
     --run.FetchesInFlight;
 
-    FinishWalkRunIfDrained(collection->Id);
+    FinishWalkRunIfDrained(walkCollectionId);
 }
 
-void TCacheBTreeWalkController::FetchStarted(const TLogoBlobID& walkCollectionId) {
+template <class TCollection>
+void TCacheBTreeWalkController<TCollection>::FetchStarted(const TLogoBlobID& walkCollectionId) {
     auto* collection = Host.FindWalkCollection(walkCollectionId);
-    Y_ENSURE(collection && State(collection->Id).Run && State(collection->Id).Run->State != EWalkRunState::Cancelled);
-    ++State(collection->Id).Run->FetchesInFlight;
+    Y_ENSURE(
+        collection
+        && State(walkCollectionId).Run
+        && State(walkCollectionId).Run->State != EWalkRunState::Cancelled);
+    ++State(walkCollectionId).Run->FetchesInFlight;
 }
 
-void TCacheBTreeWalkController::InvalidateRun(const TLogoBlobID& walkCollectionId) {
+template <class TCollection>
+void TCacheBTreeWalkController<TCollection>::InvalidateRun(const TLogoBlobID& walkCollectionId) {
     auto* collection = Host.FindWalkCollection(walkCollectionId);
     Y_ENSURE(collection);
     InvalidateWalkRun(*collection);
 }
 
-void TCacheBTreeWalkController::InvalidateDataCollection(const TLogoBlobID& collectionId) {
+template <class TCollection>
+void TCacheBTreeWalkController<TCollection>::InvalidateDataCollection(
+    const TLogoBlobID& collectionId)
+{
     if (auto* collection = Host.FindWalkCollection(collectionId)) {
         if (HasWalkRun(collectionId)) {
             InvalidateWalkRun(*collection);
@@ -171,7 +209,14 @@ void TCacheBTreeWalkController::InvalidateDataCollection(const TLogoBlobID& coll
     }
 }
 
-} // namespace NLegacy
+template <class TCollection>
+void TCacheBTreeWalkController<TCollection>::InvalidateIndexCollection(
+    const TLogoBlobID& collectionId)
+{
+    for (const TLogoBlobID& id : GetWalkCollections(collectionId)) {
+        InvalidateDataCollection(id);
+    }
+}
 
 void TCacheBTreeWalk::PrepareIndexBatch() {
     if (Next >= BatchEnd) {
@@ -201,12 +246,14 @@ TVector<TPageLocation> TCacheBTreeWalk::ReadChildren(const NTable::NPage::TBtree
     return children;
 }
 
-namespace NLegacy {
-
-void TCacheBTreeWalkController::AdvanceWalk(TCacheBTreeWalk& walk, const TLogoBlobID& walkCollectionId) {
+template <class TCollection>
+void TCacheBTreeWalkController<TCollection>::AdvanceWalk(
+    TCacheBTreeWalk& walk,
+    const TLogoBlobID& walkCollectionId)
+{
     auto* indexCollection = Host.FindWalkCollection(walk.Seed.IndexCollectionId);
     auto* dataCollection = Host.FindWalkCollection(walk.Seed.DataCollectionId);
-    if (!indexCollection || !indexCollection->PageCollection || !dataCollection) {
+    if (!indexCollection || !HasWalkPageCollection(*indexCollection) || !dataCollection) {
         // Only an attach creates a walk, so a missing collection means the part is gone.
         walk.Invalid = true;
         walk.Done = true;
@@ -223,8 +270,8 @@ void TCacheBTreeWalkController::AdvanceWalk(TCacheBTreeWalk& walk, const TLogoBl
         [&] {
             return AddNodeDataPagesToBatch(walk, *dataCollection);
         },
-        [&](const TPageLocation& location) {
-            return AdvanceIndexPage(walk, *indexCollection, walkCollectionId, location);
+        [&] {
+            return AdvanceIndexPage(walk, *indexCollection, walkCollectionId);
         },
         [&] {
             if (FlushDataPageBatch(walk, *dataCollection) != EBatchResult::Flushed) {
@@ -235,54 +282,81 @@ void TCacheBTreeWalkController::AdvanceWalk(TCacheBTreeWalk& walk, const TLogoBl
         });
 }
 
-bool TCacheBTreeWalkController::AdvanceIndexPage(
-    TCacheBTreeWalk& walk, TCollection& indexCollection, const TLogoBlobID& walkCollectionId, TPageLocation location) {
-    auto* page = indexCollection.PageSet.FindPage(location.Offset);
-    if (!page || page->State == PageStateNo) {
-        TVector<TPageLocation> toRequest;
-        for (size_t i = walk.Next; i < walk.BatchEnd; ++i) {
-            const auto& batchLocation = walk.CurrentLevel[i];
-            auto* batchPage = indexCollection.PageSet.FindPage(batchLocation.Offset);
-            if (!batchPage || batchPage->State == PageStateNo) {
-                toRequest.push_back(batchLocation);
-            }
-        }
+template <class TCollection>
+bool TCacheBTreeWalkController<TCollection>::AdvanceIndexPage(
+    TCacheBTreeWalk& walk,
+    TCollection& indexCollection,
+    const TLogoBlobID& walkCollectionId)
+{
+    const bool childrenAreData = walk.Level + 1 >= walk.Seed.LevelCount;
+    const bool readChildren = !childrenAreData || walk.Seed.QueueDataPages || walk.Seed.Sticky;
+    const TArrayRef<const TPageLocation> batch(
+        walk.CurrentLevel.data() + walk.Next, walk.BatchEnd - walk.Next);
+    TVector<TPageLocation> toRequest;
+    const auto status = Host.ReadWalkIndexPage(
+        indexCollection, batch, toRequest, readChildren, [&](const NActors::TSharedData& data) {
+            NTable::NPage::TBtreeIndexNode node(data, /*v2Format=*/true);
+            walk.AcceptChildren(
+                node, childrenAreData, [&](TArrayRef<const TPageLocation> children, ui32 level) {
+                    HandOverIndexLevel(walk, children, level);
+                });
+        });
+    if (status == EWalkIndexPage::Ready) {
+        ++walk.Next;
+        return true;
+    }
 
+    if (status == EWalkIndexPage::Missing) {
         // Index pages always live in the main group; its mode decides how they are fetched.
         if (indexCollection.GetCacheMode() == ECacheMode::TryKeepInMemory) {
-            QueueInMemoryPages(indexCollection, toRequest);
+            Host.QueueWalkInMemoryPages(indexCollection, toRequest);
             // Sticky owners fetch and pin these index pages even when the preload tier is full.
             // Hand over their locations before waiting for a page to arrive.
             FlushPagesToNotify(walk);
         } else {
             Host.FetchWalkIndexLevel(indexCollection, std::move(toRequest), walkCollectionId);
         }
-        return false; // wait for the pages to arrive, the next drive continues the walk
+    }
+    return false; // wait for the pages to arrive, the next drive continues the walk
+}
+
+EWalkIndexPage NLegacy::ReadLegacyWalkIndexPage(
+    TCollection& collection,
+    TArrayRef<const TPageLocation> batch,
+    TVector<TPageLocation>& missing,
+    bool readChildren,
+    ICacheBTreeWalkHost<TCollection>::TReadIndexPage read,
+    TSharedCachePages& cachePages)
+{
+    auto* page = collection.PageSet.FindPage(batch.front().Offset);
+    if (!page || page->State == PageStateNo) {
+        for (const auto& location : batch) {
+            auto* batchPage = collection.PageSet.FindPage(location.Offset);
+            if (!batchPage || batchPage->State == PageStateNo) {
+                missing.push_back(location);
+            }
+        }
+        return EWalkIndexPage::Missing;
     }
 
     if (page->State != PageStateLoaded && page->State != PageStateEvicted) {
-        return false;
+        return EWalkIndexPage::Waiting;
     }
-    ++walk.Next;
-
-    const bool childrenAreData = (walk.Level + 1 >= walk.Seed.LevelCount);
-    if (childrenAreData && !walk.Seed.QueueDataPages && !walk.Seed.Sticky) {
-        // This walk only keeps the index level resident, its data pages are of no use.
-        return true;
+    if (readChildren) {
+        auto ref = TSharedPageRef::MakeUsed(page, cachePages.GCList, page->Type);
+        Y_DEBUG_ABORT_UNLESS(ref.IsUsed(), "walked B-tree page cannot be used");
+        TPinnedPageRef pinned(ref);
+        read(pinned.GetData());
     }
-
-    auto ref = TSharedPageRef::MakeUsed(page, Host.WalkCachePages()->GCList, page->Type);
-    Y_DEBUG_ABORT_UNLESS(ref.IsUsed(), "walked B-tree page cannot be used");
-    NTable::NPage::TBtreeIndexNode node(TPinnedPageRef(ref).GetData(), /*v2Format=*/true);
-
-    walk.AcceptChildren(node, childrenAreData, [&](TArrayRef<const TPageLocation> children, ui32 level) {
-        HandOverIndexLevel(walk, children, level);
-    });
-    return true;
+    return EWalkIndexPage::Ready;
 }
 
-void TCacheBTreeWalkController::HandOverIndexLevel(
-    TCacheBTreeWalk& walk, TArrayRef<const TPageLocation> locations, ui32 level) {
+template <class TCollection>
+void TCacheBTreeWalkController<TCollection>::HandOverIndexLevel(
+    TCacheBTreeWalk& walk,
+    TArrayRef<const TPageLocation> locations,
+    ui32 level)
+{
     if ((!walk.Seed.Sticky && !walk.Seed.IndexCollectionSticky) || level >= walk.Seed.LevelCount) {
         return; // not sticky, or these are the data pages
     }
@@ -292,8 +366,12 @@ void TCacheBTreeWalkController::HandOverIndexLevel(
     }
 }
 
-bool TCacheBTreeWalkController::QueueInMemoryPages(TCollection& collection, TArrayRef<const TPageLocation> locations) {
-    auto& queue = Host.PendingWalkPages()[collection.Id];
+bool NLegacy::QueueLegacyWalkInMemoryPages(
+    TCollection& collection,
+    TArrayRef<const TPageLocation> locations,
+    TPendingInMemoryPages& pendingPages)
+{
+    auto& queue = pendingPages[collection.Id];
     bool queued = false;
     for (const auto& location : locations) {
         auto* page = collection.PageSet.FindPage(location.Offset);
@@ -306,8 +384,11 @@ bool TCacheBTreeWalkController::QueueInMemoryPages(TCollection& collection, TArr
     return queued;
 }
 
-TCacheBTreeWalkController::EBatchResult TCacheBTreeWalkController::FlushDataPageBatch(
-    TCacheBTreeWalk& walk, TCollection& dataCollection) {
+template <class TCollection>
+auto TCacheBTreeWalkController<TCollection>::FlushDataPageBatch(
+    TCacheBTreeWalk& walk,
+    TCollection& dataCollection) -> EBatchResult
+{
     if (!walk.DataPageBatch) {
         return EBatchResult::Flushed;
     }
@@ -315,7 +396,8 @@ TCacheBTreeWalkController::EBatchResult TCacheBTreeWalkController::FlushDataPage
     const bool queueDataPages =
         walk.Seed.QueueDataPages && dataCollection.GetCacheMode() == ECacheMode::TryKeepInMemory;
     // Like V1's mode-switch scan, keep discovering locations while the loader is out of cache budget.
-    const bool queued = queueDataPages && QueueInMemoryPages(dataCollection, walk.DataPageBatch);
+    const bool queued =
+        queueDataPages && Host.QueueWalkInMemoryPages(dataCollection, walk.DataPageBatch);
 
     if (walk.Seed.Sticky) {
         // Index notifications are parents-first; flush them before handing over data pages.
@@ -326,12 +408,10 @@ TCacheBTreeWalkController::EBatchResult TCacheBTreeWalkController::FlushDataPage
     walk.DataPageBatch.clear();
     walk.DataPageBatchBytes = 0;
     if (queued) {
-        ContinueWalk(dataCollection.Id);
+        ContinueWalk(WalkCollectionId(dataCollection));
     }
     return queued ? EBatchResult::Queued : EBatchResult::Flushed;
 }
-
-} // namespace NLegacy
 
 bool TCacheBTreeWalk::AppendNodeDataPages(bool queueDataPages, TFunctionRef<bool()> flush) {
     if (!Seed.Sticky && !queueDataPages) {
@@ -365,9 +445,11 @@ bool TCacheBTreeWalk::AppendNodeDataPages(bool queueDataPages, TFunctionRef<bool
     return true;
 }
 
-namespace NLegacy {
-
-bool TCacheBTreeWalkController::AddNodeDataPagesToBatch(TCacheBTreeWalk& walk, TCollection& dataCollection) {
+template <class TCollection>
+bool TCacheBTreeWalkController<TCollection>::AddNodeDataPagesToBatch(
+    TCacheBTreeWalk& walk,
+    TCollection& dataCollection)
+{
     const bool queueDataPages =
         walk.Seed.QueueDataPages && dataCollection.GetCacheMode() == ECacheMode::TryKeepInMemory;
     return walk.AppendNodeDataPages(queueDataPages, [&] {
@@ -375,20 +457,25 @@ bool TCacheBTreeWalkController::AddNodeDataPagesToBatch(TCacheBTreeWalk& walk, T
     });
 }
 
-void TCacheBTreeWalkController::AppendPageToNotify(
-    TCacheBTreeWalk& walk, const TLogoBlobID& collectionId, const TPageLocation& location) {
+template <class TCollection>
+void TCacheBTreeWalkController<TCollection>::AppendPageToNotify(
+    TCacheBTreeWalk& walk,
+    const TLogoBlobID& collectionId,
+    const TPageLocation& location)
+{
     if (walk.NotifyCollectionId != collectionId) {
         FlushPagesToNotify(walk);
         walk.NotifyCollectionId = collectionId;
     }
 
     walk.PagesToNotify.push_back(location);
-    if (walk.PagesToNotify.size() >= TEvStickyCollectionPages::MaxBatchLocations) {
+    if (walk.PagesToNotify.size() >= MaxPreloadBatchLocations) {
         FlushPagesToNotify(walk);
     }
 }
 
-void TCacheBTreeWalkController::FlushPagesToNotify(TCacheBTreeWalk& walk) {
+template <class TCollection>
+void TCacheBTreeWalkController<TCollection>::FlushPagesToNotify(TCacheBTreeWalk& walk) {
     if (walk.PagesToNotify.empty()) {
         return;
     }
@@ -400,24 +487,27 @@ void TCacheBTreeWalkController::FlushPagesToNotify(TCacheBTreeWalk& walk) {
     walk.NotifyCollectionId = TLogoBlobID();
 }
 
-void TCacheBTreeWalkController::Advance() {
+template <class TCollection>
+void TCacheBTreeWalkController<TCollection>::Advance() {
     const bool schedule = AdvanceRuns(
         [&](const TLogoBlobID& id) {
             auto* collection = Host.FindWalkCollection(id);
-            Y_ENSURE(collection && State(collection->Id).Run);
-            auto& run = *State(collection->Id).Run;
+            Y_ENSURE(collection && State(id).Run);
+            auto& run = *State(id).Run;
             const auto result = run.Advance([&](TCacheBTreeWalk& walk) {
-                AdvanceWalk(walk, collection->Id);
+                AdvanceWalk(walk, id);
             });
-            if (result == TWalkRun::EAdvanceResult::Draining) {
-                // Another read may have supplied pages the walk still has queued
-                const auto& indexId = run.Walks.front().Seed.IndexCollectionId;
-                if (auto* index = Host.FindWalkCollection(indexId)) {
-                    index->Requests.ForEach([&](TRequest* request) {
-                        if (request->DataCollectionId == id) {
-                            request->RetireQueuedWalk();
-                        }
-                    });
+            if constexpr (std::is_same_v<TCollection, NLegacy::TCollection>) {
+                if (result == TWalkRun::EAdvanceResult::Draining) {
+                    // Another read may have supplied pages the walk still has queued
+                    const auto& indexId = run.Walks.front().Seed.IndexCollectionId;
+                    if (auto* index = Host.FindWalkCollection(indexId)) {
+                        index->Requests.ForEach([&](NLegacy::TRequest* request) {
+                            if (request->DataCollectionId == id) {
+                                request->RetireQueuedWalk();
+                            }
+                        });
+                    }
                 }
             }
             return result;
@@ -432,31 +522,32 @@ void TCacheBTreeWalkController::Advance() {
     }
 }
 
-void TCacheBTreeWalkController::FinishReady() {
+template <class TCollection>
+void TCacheBTreeWalkController<TCollection>::FinishReady() {
     FinishReadyRuns([&](const TLogoBlobID& id) {
-        if (auto* collection = Host.FindWalkCollection(id)) {
-            FinishWalkRunIfDrained(collection->Id);
+        if (Host.FindWalkCollection(id)) {
+            FinishWalkRunIfDrained(id);
         }
     });
 }
 
-void TCacheBTreeWalkController::DropIndexOnlyWalks(const TLogoBlobID& indexCollectionId) {
+template <class TCollection>
+void TCacheBTreeWalkController<TCollection>::DropIndexOnlyWalks(
+    const TLogoBlobID& indexCollectionId)
+{
     for (const TLogoBlobID& id : GetWalkCollections(indexCollectionId)) {
         auto* collection = Host.FindWalkCollection(id);
         Y_ENSURE(collection);
-        const bool hasIndexOnlyWalk = AnyOf(State(collection->Id).SeedsByOwner, [&](const auto& item) {
-            return AnyOf(item.second, [&](const auto& seed) {
-                return !seed.QueueDataPages && !seed.Sticky && !seed.IndexCollectionSticky &&
-                       seed.IndexCollectionId == indexCollectionId;
-            });
-        });
-        if (hasIndexOnlyWalk) {
+        if (State(id).HasIndexOnlySeed) {
             InvalidateWalkRun(*collection);
         }
     }
 }
 
-void TCacheBTreeWalkController::DropForIndexCollection(const TLogoBlobID& indexCollectionId) {
+template <class TCollection>
+void TCacheBTreeWalkController<TCollection>::DropForIndexCollection(
+    const TLogoBlobID& indexCollectionId)
+{
     for (const TLogoBlobID& id : GetWalkCollections(indexCollectionId)) {
         auto* collection = Host.FindWalkCollection(id);
         Y_ENSURE(collection);
@@ -464,7 +555,10 @@ void TCacheBTreeWalkController::DropForIndexCollection(const TLogoBlobID& indexC
     }
 }
 
-void TCacheBTreeWalkController::RestartForIndexCollection(const TLogoBlobID& indexCollectionId) {
+template <class TCollection>
+void TCacheBTreeWalkController<TCollection>::RestartForIndexCollection(
+    const TLogoBlobID& indexCollectionId)
+{
     for (const TLogoBlobID& id : GetWalkCollections(indexCollectionId)) {
         auto* collection = Host.FindWalkCollection(id);
         Y_ENSURE(collection);
@@ -472,6 +566,7 @@ void TCacheBTreeWalkController::RestartForIndexCollection(const TLogoBlobID& ind
     }
 }
 
-} // namespace NLegacy
+template class TCacheBTreeWalkController<NLegacy::TCollection>;
+template class TCacheBTreeWalkController<TCollection>;
 
 } // namespace NKikimr::NSharedCache

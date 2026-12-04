@@ -103,8 +103,6 @@ SRCS(
     shared_cache_collections.cpp
     shared_cache_btree_walk.cpp
     shared_cache_btree_walk.h
-    shared_cache_btree_walk_lf.cpp
-    shared_cache_btree_walk_lf.h
     shared_cache_pages.h
     shared_sausagecache_state.h
     shared_sausagecache_state_lf.h

@@ -1,7 +1,7 @@
 #include "flat_bio_actor.h"
 #include "flat_bio_events.h"
 #include "cache/cache.h"
-#include "shared_cache_btree_walk_lf.h"
+#include "shared_cache_btree_walk.h"
 #include "shared_cache_collections.h"
 #include "shared_cache_events_lf.h"
 #include "shared_sausagecache_state_lf.h"
@@ -151,7 +151,7 @@ struct TRequestQueue {
 };
 
 class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
-                             private ICacheBTreeWalkHost
+                         private ICacheBTreeWalkHost<TCollection>
 {
     static constexpr ui8 MinimumAddressBits = 8;
     static constexpr ui64 WalkResultCookie = Max<ui64>();
@@ -164,7 +164,7 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
     const ui64 ExpectedPageSize_;
     TIntrusivePtr<TCache> Cache;
     THolder<TCacheMetadataFetches> CollectionLoads;
-        TCacheBTreeWalkController Walks{ *this };
+    TCacheBTreeWalkController<TCollection> Walks{ *this };
     TPendingInMemoryPages PendingInMemoryPages;
     THashMap<ui64, TLogoBlobID> WalkRequests;
     ui64 InFlyInMemoryBytes = 0;
@@ -207,7 +207,7 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
     ui64 NextWalkRequestId = 1;
     ui64 NextInMemoryPreloadRequestId = 1;
 
-        TCollection* FindCollection(const TLogoBlobID& id) override {
+    TCollection* FindCollection(const TLogoBlobID& id) {
         if (!Cache) {
             return nullptr;
         }
@@ -229,11 +229,24 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
         });
     }
 
-        TPendingInMemoryPages& PendingPages() override {
-            return PendingInMemoryPages;
+    TCollection* FindWalkCollection(const TLogoBlobID& id) override {
+        return FindCollection(id);
     }
 
-        void ScheduleContinuation() override {
+    bool QueueWalkInMemoryPages(TCollection& collection, TArrayRef<const TPageLocation> locations)
+        override
+    {
+        auto& queue = PendingInMemoryPages[collection.Id()];
+        bool queued = false;
+        for (const auto& location : locations) {
+            if (queue.emplace(location).second) {
+                queued = true;
+            }
+        }
+        return queued;
+    }
+
+    void ScheduleWalkContinuation() override {
         if (!std::exchange(WalkContinuationScheduled, true)) {
             Send(
                 SelfId(),
@@ -241,14 +254,27 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
         }
     }
 
-        TCache::TOperation BeginOperation() override {
-            return Cache->BeginOperation();
+    EWalkIndexPage ReadWalkIndexPage(
+        TCollection& collection,
+        TArrayRef<const TPageLocation> batch,
+        TVector<TPageLocation>& missing,
+        bool readChildren,
+        TReadIndexPage read) override
+    {
+        return ReadWalkIndexBatch(
+            batch, missing, readChildren, read,
+            [&] {
+                return Cache->BeginOperation();
+            },
+            [&](auto& operation, TPageOffset offset) {
+                return FindWalkIndexPage(operation, collection, offset);
+            });
     }
 
-        NActors::TSharedData FindPage(
+    NActors::TSharedData FindWalkIndexPage(
         TCacheOperationView<TProdTraits>& cacheOp,
         TCollection& collection,
-            TPageOffset offset) override
+        TPageOffset offset)
     {
         if (!collection.CacheItem) {
             return {};
@@ -282,7 +308,7 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
         return count;
     }
 
-        void FetchIndexLevel(
+    void FetchWalkIndexLevel(
         TCollection& collection,
         TVector<TPageLocation>&& locations,
         const TLogoBlobID& walkCollectionId) override
@@ -306,7 +332,7 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
         RequestPages(SelfId(), WalkResultCookie, request);
     }
 
-        void RequestStickyPages(
+    void SendWalkStickyPages(
         TCollection& collection,
         const TActorId& owner,
         const TVector<TPageLocation>& locations) override
@@ -314,7 +340,7 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
         RequestStickyCollectionPages(collection, owner, locations);
     }
 
-        void CancelQueuedRequestsAndPump(const TLogoBlobID& walkCollectionId) override {
+    void CancelQueuedWalkRequestsAndPump(const TLogoBlobID& walkCollectionId) override {
         CancelQueuedWalkRequests(walkCollectionId);
         RequestFromQueue(AsyncRequests);
         RequestFromQueue(ScanRequests);
@@ -2617,7 +2643,7 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
                     if (status == ECacheResultStatus::Hit) {
                         locationIt = pagesToLoad.erase(locationIt);
                         Walks.IndexPagesChanged(collectionId);
-                            ScheduleContinuation();
+                        ScheduleWalkContinuation();
                         continue;
                     }
                     if (status == ECacheResultStatus::Pending
