@@ -260,7 +260,8 @@ bool TBlobStore::RestoreLargeGlob(const NPageCollection::TLargeGlobId& largeGlob
     if (!largeGlobId
         || !largeGlobId.Lead
         || !largeGlobId.Lead.BlobSize()
-        || largeGlobId.Lead.BlobSize() > largeGlobId.Bytes) {
+        || largeGlobId.Lead.BlobSize() > largeGlobId.Bytes)
+    {
         // TLargeGlobIdRestoreState divides by the lead size and asserts on the rest of this.
         return false;
     }

@@ -109,9 +109,11 @@ struct TEvAttach : public TEventLocal<TEvAttach, EvAttach> {
             TIntrusiveConstPtr<NPageCollection::IPageCollection> pageCollection,
             ECacheMode cacheMode,
             TVector<TBtreeSeed> btreeSeeds,
-        bool replayStickyWalk = false)
+            bool replayStickyWalk = false,
+            TIntrusivePtr<TCollectionOwnerStats> ownerStats = {})
         : PageCollection(std::move(pageCollection))
         , CacheMode(cacheMode)
+        , OwnerStats(std::move(ownerStats))
         , BtreeSeeds(std::move(btreeSeeds))
         , ReplayStickyWalk(replayStickyWalk)
     {}
@@ -188,14 +190,38 @@ private:
 };
 
 struct TEvRequest : public TEventLocal<TEvRequest, EvRequest> {
+    struct TOptions {
+        TVector<bool> Sticky;
+        bool ReadAhead = false;
+        bool LoadPseudo = false;
+        TIntrusivePtr<NTabletFlatExecutor::IPageMetadataWorkingSet> MetadataWorkingSet;
+        TIntrusivePtr<NPageCollection::TPagesWaitPad> WaitPad;
+        NWilson::TTraceId TraceId;
+    };
+
     TEvRequest(
             EPriority priority,
             TIntrusiveConstPtr<NPageCollection::IPageCollection> pageCollection,
             TVector<TPageLocation> pages,
             ui64 cookie = 0)
+        : TEvRequest(priority, std::move(pageCollection), std::move(pages), cookie, {})
+    {}
+
+    TEvRequest(
+            EPriority priority,
+            TIntrusiveConstPtr<NPageCollection::IPageCollection> pageCollection,
+            TVector<TPageLocation> pages,
+            ui64 cookie,
+            TOptions options)
         : Priority(priority)
         , PageCollection(std::move(pageCollection))
         , Pages(std::move(pages))
+        , Sticky(std::move(options.Sticky))
+        , ReadAhead(options.ReadAhead)
+        , LoadPseudo(options.LoadPseudo)
+        , MetadataWorkingSet(std::move(options.MetadataWorkingSet))
+        , WaitPad(std::move(options.WaitPad))
+        , TraceId(std::move(options.TraceId))
         , Cookie(cookie)
     {}
 
@@ -214,6 +240,30 @@ struct TEvRequest : public TEventLocal<TEvRequest, EvRequest> {
 struct TEvResult : public TEventLocal<TEvResult, EvResult> {
     using EStatus = NKikimrProto::EReplyStatus;
 
+    struct TLoaded {
+        TLoaded(NTable::NPage::TPageOffset offset, size_t size, TCachePageRef page)
+            : Offset(offset)
+            , Size(size)
+            , Page(std::move(page))
+        {}
+
+        NTable::NPage::TPageOffset Offset;
+        size_t Size;
+        TCachePageRef Page;
+    };
+
+    struct TOptions {
+        bool ResourcePressure = false;
+        TCacheCollectionRef Pseudo;
+        bool ResourcesReady = false;
+        bool WorkingSetTooLarge = false;
+        TVector<TLoaded> Pages;
+        TIntrusivePtr<NPageCollection::TPagesWaitPad> WaitPad;
+        ui64 ExecutorGeneration = 0;
+        ui64 RequestId = 0;
+        bool CoreRoute = false;
+    };
+
     TEvResult(
             TIntrusiveConstPtr<NPageCollection::IPageCollection> pageCollection,
             EStatus status,
@@ -221,12 +271,34 @@ struct TEvResult : public TEventLocal<TEvResult, EvResult> {
             ui64 executorGeneration = 0,
             ui64 requestId = 0,
             bool coreRoute = false)
-        : Status(status)
+        : TEvResult(
+              std::move(pageCollection),
+              status,
+              cookie,
+              TOptions{
+                  .ExecutorGeneration = executorGeneration,
+                  .RequestId = requestId,
+                  .CoreRoute = coreRoute,
+              })
+    {}
+
+    TEvResult(
+            TIntrusiveConstPtr<NPageCollection::IPageCollection> pageCollection,
+            EStatus status,
+            ui64 cookie,
+            TOptions options)
+        : ResourcePressure(options.ResourcePressure)
+        , Pseudo(std::move(options.Pseudo))
+        , ResourcesReady(options.ResourcesReady)
+        , WorkingSetTooLarge(options.WorkingSetTooLarge)
+        , Status(status)
         , PageCollection(std::move(pageCollection))
+        , Pages(std::move(options.Pages))
+        , WaitPad(std::move(options.WaitPad))
         , Cookie(cookie)
-        , ExecutorGeneration(executorGeneration)
-        , RequestId(requestId)
-        , CoreRoute(coreRoute)
+        , ExecutorGeneration(options.ExecutorGeneration)
+        , RequestId(options.RequestId)
+        , CoreRoute(options.CoreRoute)
     {}
 
     void Describe(IOutputStream& out) const {
@@ -240,18 +312,6 @@ struct TEvResult : public TEventLocal<TEvResult, EvResult> {
     }
 
     ui64 Bytes() const;
-
-    struct TLoaded {
-        TLoaded(NTable::NPage::TPageOffset offset, size_t size, TCachePageRef page)
-            : Offset(offset)
-            , Size(size)
-            , Page(std::move(page))
-        {}
-
-        NTable::NPage::TPageOffset Offset;
-        size_t Size;
-        TCachePageRef Page;
-    };
 
     bool ResourcePressure = false;
     TCacheCollectionRef Pseudo;

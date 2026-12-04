@@ -670,8 +670,7 @@ Y_UNIT_TEST_SUITE(NPageCollection) {
         }
     }
 
-    Y_UNIT_TEST_F(ByteOffset_TryGetPage, ::NKikimr::NTable::NTest::TTableCacheTest)
-    {
+    Y_UNIT_TEST_F(ByteOffset_TryGetPage, ::NKikimr::NTable::NTest::TTableCacheTest) {
         using NTable::IPages;
         using NTable::NPage::TPageLocation;
         using NTable::NPage::TPageOffset;

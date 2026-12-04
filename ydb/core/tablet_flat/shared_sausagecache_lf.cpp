@@ -255,7 +255,8 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
         }
         TOperationItemRef<TProdTraits> page(cacheOp.SpaceOperation());
         if (cacheOp.FindPage(collection.CacheItem, static_cast<ui64>(offset), page.Get())
-                == ECacheResultStatus::Hit) {
+            == ECacheResultStatus::Hit)
+        {
             return cacheOp.BuildPageRef(page.Take()).BuildSharedData();
         }
         return {};
@@ -269,8 +270,7 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
         // Keep the first page so an insufficient limit uses the normal resource-wait path
         for (const auto& location : locations) {
             const ui64 pageBytes = AccountedPageBytes(location);
-                if (count
-                    && (count >= pageLimit || pageBytes > byteLimit - Min(byteLimit, bytes))) {
+            if (count && (count >= pageLimit || pageBytes > byteLimit - Min(byteLimit, bytes))) {
                 break;
             }
             bytes += pageBytes;
@@ -374,25 +374,29 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
         // Small metadata pages can exhaust handles while the byte budget still has room.
         ui8 minimumAddressBits = Max<ui8>(MinCacheAddressBits, MinimumAddressBits);
         while (TCacheCapacityConfig{ .AddressBits = minimumAddressBits }.HotSlotCount()
-                   < CachePolicyFor<TProdTraits>.MinHotSlots) {
+               < CachePolicyFor<TProdTraits>.MinHotSlots)
+        {
             ++minimumAddressBits;
         }
         TCacheCapacityConfig minimum;
         if (!TryCalculateCacheFootprint(
-                    minimumAddressBits, ExpectedPageSize_, 0, hazardCount, minimum)) {
+                minimumAddressBits, ExpectedPageSize_, 0, hazardCount, minimum))
+        {
             return false;
         }
         const ui64 targetLimit = GetTargetCacheHardLimitBytes();
         const ui64 allocationLimit = Max(targetLimit, minimum.TotalBytes);
         TCacheCapacityConfig current;
         if (!TryCalculateCacheCapacity(
-                    allocationLimit, ExpectedPageSize_, 0, hazardCount, current)) {
+                allocationLimit, ExpectedPageSize_, 0, hazardCount, current))
+        {
             return false;
         }
         TCacheCapacityConfig reserved;
         if (!TryCalculateCacheCapacity(
-                    GetCacheReservationLimitBytes(allocationLimit), ExpectedPageSize_, 0,
-                    hazardCount, reserved)) {
+                GetCacheReservationLimitBytes(allocationLimit), ExpectedPageSize_, 0, hazardCount,
+                reserved))
+        {
             return false;
         }
         auto space = TCacheSpace::Create(current, reserved, *threads);
@@ -618,7 +622,8 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
                         && !Cache->NeedsInMemoryTrim()
                         && (!RegularBytesTarget
                             || Cache->RegularBytesAfterInMemoryMoves(InMemoryAllocationTarget)
-                                    <= *RegularBytesTarget))) {
+                                <= *RegularBytesTarget)))
+                {
                     // Collection mode changes are published before counting resident moves
                     AdvanceInMemoryAllocation();
                 }
@@ -635,7 +640,8 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
                     break;
                 }
                 if (!Cache->NeedsCapacityMaintenance()
-                        && Cache->RetainedBytes() <= Cache->RetentionLimit()) {
+                    && Cache->RetainedBytes() <= Cache->RetentionLimit())
+                {
                     break;
                 }
             }
@@ -646,7 +652,8 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
                     &RegularTransferScan);
             if (RegularBytesTarget
                 && Cache->RegularBytesAfterInMemoryMoves(InMemoryAllocationTarget)
-                        <= *RegularBytesTarget) {
+                    <= *RegularBytesTarget)
+            {
                 RegularBytesTarget.reset();
                 RegularTransferScan.Reset();
             }
@@ -656,7 +663,8 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
             if (InMemoryAllocation
                 && Config.GetTryKeepInMemoryMaxRatio() == 1.0
                 && *InMemoryAllocation == InMemoryAllocationTarget
-                    && !RegularBytesTarget) {
+                && !RegularBytesTarget)
+            {
                 InMemoryAllocation.reset();
                 Cache->SetInMemoryAllocation(Max<ui64>());
                 Cache->SetPreloadPayloadLimit(Max<ui64>());
@@ -668,7 +676,8 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
                 || (InMemoryAllocation
                     && *InMemoryAllocation != InMemoryAllocationTarget
                     && !Cache->NeedsInMemoryTrim()
-                        && !RegularBytesTarget)) {
+                    && !RegularBytesTarget))
+            {
                 ScheduleLimitMaintenance();
             }
 
@@ -893,7 +902,8 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
             || request->second.Cancelled
             || !waiting.Completion->IsActive()
             || request->second.Sender != SelfId()
-                || request->second.EventCookie != WalkResultCookie) {
+            || request->second.EventCookie != WalkResultCookie)
+        {
             return false;
         }
         request->second.Cancelled = true;
@@ -906,12 +916,14 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
         for (auto& [_, request] : Requests) {
             if (request.Cancelled
                 || request.Sender != SelfId()
-                    || request.EventCookie != WalkResultCookie) {
+                || request.EventCookie != WalkResultCookie)
+            {
                 continue;
             }
             ui64 bytes = 0;
             if (AllowedFetchPageCount(request.Completion->Locations(), bytes)
-                    < request.Completion->Locations().size()) {
+                < request.Completion->Locations().size())
+            {
                 request.Cancelled = true;
                 // Drain dispatched callbacks before the existing RACE reply restarts the walk
                 request.Completion->Cancel();
@@ -931,7 +943,8 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
             for (auto& [_, request] : Requests) {
                 if (request.Sender == SelfId()
                     && request.EventCookie == WalkResultCookie
-                        && request.Cookie == requestId) {
+                    && request.Cookie == requestId)
+                {
                     request.Cancelled = true;
                     request.Completion->Cancel();
                 }
@@ -944,7 +957,8 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
         CancelPseudoRequests(collectionId, owner);
         for (auto& [_, request] : Requests) {
             if ((!collectionId || request.CollectionId == collectionId)
-                    && (!owner || request.Sender == owner)) {
+                && (!owner || request.Sender == owner))
+            {
                 request.Cancelled = true;
                 request.Completion->Cancel(
                     request.Sender != SelfId() ? TPageRequestCompletion::EReplyMode::Now
@@ -962,7 +976,8 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
                            })));
             if (waiting.WaitingTransaction
                 && requiredCollection
-                    && (!owner || waiting.Sender == owner)) {
+                && (!owner || waiting.Sender == owner))
+            {
                 waiting.Completion->NotifyResourcesReady();
                 it = ResourceWaits.erase(it);
             } else {
@@ -1044,7 +1059,8 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
             if (location.Type != NTable::NPage::EPage::Globs
                 && pageCollection.Total() != pageCollection.MetaPages()
                 && !NPageCollection::IsDeadPage(
-                        location.Type, pageCollection.SkipBTreeIndexV1Shadow())) {
+                    location.Type, pageCollection.SkipBTreeIndexV1Shadow()))
+            {
                 PendingInMemoryPages[collection.Id()].emplace(location);
             }
         }
@@ -1280,9 +1296,11 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
                     [[fallthrough]];
                 case ECacheResultStatus::Pending:
                     if ((admission.ReadAhead || !QueueForPriority(admission.Priority))
-                            && page.Status() == ECacheResultStatus::Pending) {
+                        && page.Status() == ECacheResultStatus::Pending)
+                    {
                         if (TPageFetch promoted = TakeQueuedPage(
-                                    admission.PageCollection()->Label(), locations[index].Offset)) {
+                                admission.PageCollection()->Label(), locations[index].Offset))
+                        {
                             toFetch.push_back(std::move(promoted));
                         }
                     }
@@ -1318,7 +1336,8 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
             if (location.Type != NTable::NPage::EPage::Globs
                 && pageCollection.Total() != pageCollection.MetaPages()
                 && !NPageCollection::IsDeadPage(
-                        location.Type, pageCollection.SkipBTreeIndexV1Shadow())) {
+                    location.Type, pageCollection.SkipBTreeIndexV1Shadow()))
+            {
                 PendingInMemoryPages[collection.Id()].emplace(location);
             }
         }
@@ -1491,7 +1510,8 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
             const auto label = PseudoPublishWaits.front();
             PseudoPublishWaits.pop_front();
             if (auto it = PseudoFetches.find(label);
-                    it != PseudoFetches.end() && it->second.Candidate && !PublishPseudo(it)) {
+                it != PseudoFetches.end() && it->second.Candidate && !PublishPseudo(it))
+            {
                 PseudoPublishWaits.push_back(label);
             }
         }
@@ -1531,7 +1551,8 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
                     && !pad->PostponedForResources
                     && (pad->HasPinnedPages.load(std::memory_order_acquire)
                         || !pad->RetainedCollections.empty()
-                            || WorkingSetTooLarge(*waiting, workingSetStats))) {
+                        || WorkingSetTooLarge(*waiting, workingSetStats)))
+                {
                     PostponeTransaction(pad, std::move(waiting));
                 } else {
                     ResourceWaits.push_back(std::move(waiting));
@@ -1576,7 +1597,8 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
         }
         if (ResourceWaits.empty()
             && PseudoPublishWaits.empty()
-                && (!CollectionLoads || !CollectionLoads->HasResourceWaits())) {
+            && (!CollectionLoads || !CollectionLoads->HasResourceWaits()))
+        {
             Cache->DisarmResourceWait();
         }
     }
@@ -1632,12 +1654,12 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
 
         const ui64 requestId = NextInMemoryPreloadRequestId++;
         auto [requestIt, inserted] = collection.GetActorState()->InMemoryPreloadRequests.emplace(
-                requestId,
-                TInMemoryPreloadRequest{
+            requestId,
+            TInMemoryPreloadRequest{
                 .Generation = collection.InMemoryGeneration(),
-                    .ChargedBytes = chargedBytes,
-                    .Locations = locations,
-                });
+                .ChargedBytes = chargedBytes,
+                .Locations = locations,
+            });
         Y_ENSURE(inserted);
         Y_ENSURE(InFlyInMemoryBytes <= Max<ui64>() - chargedBytes);
         InFlyInMemoryBytes += chargedBytes;
@@ -1657,9 +1679,9 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
             const auto* collection = FindCollection(msg->PageCollection->Label());
             if (!collection || !collection->GetActorState()->Owners.contains(ev->Sender)) {
                 // A delayed executor notification must not attach a collection that owner has dropped.
-                    auto result =
-                        MakeHolder<TEvResult>(msg->PageCollection, NKikimrProto::RACE, msg->Cookie);
-                    result->WaitPad = std::move(msg->WaitPad);
+                auto result = MakeHolder<TEvResult>(
+                    msg->PageCollection, NKikimrProto::RACE, msg->Cookie,
+                    TEvResult::TOptions{ .WaitPad = std::move(msg->WaitPad) });
                 Send(ev->Sender, result.Release(), 0, ev->Cookie);
                 return;
             }
@@ -1678,7 +1700,8 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
 
         if (Cache->AcknowledgeCollectionBytes(msg->CacheItem)) {
             if (auto* collection = FindCollection(msg->CollectionId);
-                    collection && collection->CacheItem == msg->CacheItem) {
+                collection && collection->CacheItem == msg->CacheItem)
+            {
                 UpdateCollectionStats(*collection);
             }
         }
@@ -1740,7 +1763,8 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
             && collection->CacheItem == msg->CacheItem
             && (collection->GetCacheMode() == ECacheMode::TryKeepInMemory)
             && collection->GetActorState()->InMemoryOwners
-                && collection->InMemoryGeneration() == msg->Generation) {
+            && collection->InMemoryGeneration() == msg->Generation)
+        {
             PendingInMemoryPages[msg->CollectionId].emplace(msg->Location);
         }
     }
@@ -1836,7 +1860,8 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
             InFlyInMemoryBytes -= request.ChargedBytes;
 
             if ((collection->GetCacheMode() == ECacheMode::TryKeepInMemory)
-                    && request.Generation == collection->InMemoryGeneration()) {
+                && request.Generation == collection->InMemoryGeneration())
+            {
                 if (ev->Get()->Status == NKikimrProto::OK) {
                     Walks.IndexPagesChanged(collection->Id());
                 } else if (!request.Admitted) {
@@ -1845,7 +1870,8 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
                     InMemoryPreloadRetryBlocked.insert(collection->Id());
                 } else {
                     if (auto pendingIt = PendingInMemoryPages.find(collection->Id());
-                            pendingIt != PendingInMemoryPages.end()) {
+                        pendingIt != PendingInMemoryPages.end())
+                    {
                         for (const auto& location : request.Locations) {
                             pendingIt->second.erase(location);
                         }
@@ -1895,7 +1921,8 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
             && !collection.HasPageItems()
             && state->PendingRequests == 0
             && state->InMemoryPreloadRequests.empty()
-                && Walks.IsIdle(collection.Id())) {
+            && Walks.IsIdle(collection.Id()))
+        {
             Y_DEBUG_ABORT_UNLESS(state->InMemoryOwners.empty());
             const TLogoBlobID id = collection.Id();
             Walks.EraseCollection(id);
@@ -1985,16 +2012,17 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
     TPageFetch TakeQueuedPage(const TLogoBlobID& collectionId, TPageOffset offset) {
         for (TRequestQueue* queue : { &AsyncRequests, &ScanRequests }) {
             for (auto ownerIt = queue->Requests.begin(); ownerIt != queue->Requests.end();
-                     ++ownerIt) {
+                 ++ownerIt)
+            {
                 auto& requests = ownerIt->second;
-                    for (auto requestIt = requests.begin(); requestIt != requests.end();
-                         ++requestIt) {
+                for (auto requestIt = requests.begin(); requestIt != requests.end(); ++requestIt) {
                     auto& request = **requestIt;
                     if (request.PageCollection()->Label() != collectionId) {
                         continue;
                     }
                     for (auto pageIt = request.Pages.begin(); pageIt != request.Pages.end();
-                             ++pageIt) {
+                         ++pageIt)
+                    {
                         if (pageIt->Location().Offset != offset) {
                             continue;
                         }
@@ -2012,7 +2040,8 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
             }
         }
         for (auto requestIt = ResourceWaits.begin(); requestIt != ResourceWaits.end();
-                 ++requestIt) {
+             ++requestIt)
+        {
             auto& request = **requestIt;
             if (request.PageCollection()->Label() != collectionId) {
                 continue;
@@ -2025,7 +2054,8 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
                 request.Pages.erase(pageIt);
                 if (request.Pages.empty()
                     && request.AdmissionIndices.empty()
-                        && !request.WaitingTransaction) {
+                    && !request.WaitingTransaction)
+                {
                     ResourceWaits.erase(requestIt);
                 }
                 return page;
@@ -2037,14 +2067,16 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
     void RequestFromQueue(TRequestQueue& queue) {
         while (!queue.Pseudo.empty()
                && queue.InFly <= queue.Limit
-                   && queue.PseudoBytes <= queue.Limit) {
+               && queue.PseudoBytes <= queue.Limit)
+        {
             const auto label = queue.Pseudo.front();
             queue.Pseudo.pop_front();
             auto it = PseudoFetches.find(label);
             if (it == PseudoFetches.end()
                 || it->second.Actor
                 || it->second.Candidate
-                    || &PseudoQueueForPriority(it->second.Priority) != &queue) {
+                || &PseudoQueueForPriority(it->second.Priority) != &queue)
+            {
                 continue;
             }
             queue.InFly += it->second.Location.Size;
@@ -2105,7 +2137,8 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
         for (const auto& waiting : ResourceWaits) {
             if (!waiting->WaitingTransaction
                 && !waiting->AdmissionIndices.empty()
-                    && (waiting->Completion->IsCancelled() || waiting->Completion->HasFailed())) {
+                && (waiting->Completion->IsCancelled() || waiting->Completion->HasFailed()))
+            {
                 TryAdmitPages(*waiting);
             }
         }
@@ -2137,10 +2170,9 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
         NKikimrProto::EReplyStatus status,
         const TCacheCollectionRef& pseudo = {})
     {
-            auto reply = MakeHolder<TEvResult>(request.Source, status, request.Cookie);
-            if (pseudo) {
-                reply->Pseudo = pseudo.Acquire();
-            }
+        auto reply = MakeHolder<TEvResult>(
+            request.Source, status, request.Cookie,
+            TEvResult::TOptions{ .Pseudo = pseudo ? pseudo.Acquire() : TCacheCollectionRef{} });
         Send(request.Sender, reply.Release(), 0, request.EventCookie);
     }
 
@@ -2149,7 +2181,8 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
             auto& fetch = it->second;
             EraseIf(fetch.Requests, [&](const TPseudoRequest& request) {
                 if ((collectionId && request.Source->Label() != collectionId)
-                        || (owner && request.Sender != owner)) {
+                    || (owner && request.Sender != owner))
+                {
                     return false;
                 }
                 ReplyPseudo(request, NKikimrProto::RACE);
@@ -2181,7 +2214,8 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
             std::move(request.MetadataWorkingSet),
         };
         if (request.Pages.size() != 1
-                || request.Pages.front().Type != NTable::NPage::EPage::Globs) {
+            || request.Pages.front().Type != NTable::NPage::EPage::Globs)
+        {
             ReplyPseudo(waiter, NKikimrProto::ERROR);
             return;
         }
@@ -2198,7 +2232,8 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
             if (fetch.Location.Offset != location.Offset
                 || fetch.Location.Size != location.Size
                 || fetch.Location.Crc32 != location.Crc32
-                    || fetch.Requests.front().Source->Label() != waiter.Source->Label()) {
+                || fetch.Requests.front().Source->Label() != waiter.Source->Label())
+            {
                 ReplyPseudo(waiter, NKikimrProto::ERROR);
                 return;
             }
@@ -2219,9 +2254,7 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
         const auto& request = fetch.Requests.front();
         auto* io = new NBlockIO::TEvFetch(
             fetch.Priority, request.Source, TVector<TPageLocation>{ fetch.Location },
-                fetch.Location.Size);
-            io->TraceId = std::move(fetch.TraceId);
-            io->AccountMetadata = true;
+            fetch.Location.Size, std::move(fetch.TraceId), true);
         Counters.LoadInFlyPages->Inc();
         Counters.LoadInFlyBytes->Add(fetch.Location.Size);
         fetch.Actor =
@@ -2267,7 +2300,8 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
             EraseIf(it->second.Requests, [&](const TPseudoRequest& request) {
                 if (!request.MetadataWorkingSet
                     || request.MetadataWorkingSet->CollectionCount() <= capacity
-                        || capacity != Cache->TargetHandleCount() - 2) {
+                    || capacity != Cache->TargetHandleCount() - 2)
+                {
                     return false;
                 }
                 ReplyPseudo(request, NKikimrProto::ERROR);
@@ -2301,7 +2335,8 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
             if (data.Pages.size() == 1
                 && data.Pages.front().Offset == fetch.Location.Offset
                 && data.Pages.front().Data.size() == fetch.Location.Size
-                    && fetch.Requests.front().Source->Label() == data.PageCollection->Label()) {
+                && fetch.Requests.front().Source->Label() == data.PageCollection->Label())
+            {
                 try {
                     fetch.Candidate =
                         MakeIntrusiveConst<TExtBlobs>(std::move(data.Pages.front().Data), label);
@@ -2342,8 +2377,7 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
         const TLogoBlobID collectionId = collection->Id();
         const ui32 pageCount = pages.size();
         auto* request = new NBlockIO::TEvFetch(
-                priority, collection->PageCollection(), std::move(pages), bytes);
-            request->TraceId = std::move(traceId);
+            priority, collection->PageCollection(), std::move(pages), bytes, std::move(traceId));
         Counters.LoadInFlyPages->Add(pageCount);
         Counters.LoadInFlyBytes->Add(bytes);
         const TActorId fetchActor = NBlockIO::Start(
@@ -2378,9 +2412,11 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
                 TPageFetch& page = pages[index];
                 if (valid
                     && data.Pages[index].Offset == page.Location().Offset
-                        && data.Pages[index].Data.size() == page.Size()) {
+                    && data.Pages[index].Data.size() == page.Size())
+                {
                     if (!page.MakeReady(
-                                cacheOp, std::move(data.Pages[index].Data), &data.PendingBuffers)) {
+                            cacheOp, std::move(data.Pages[index].Data), &data.PendingBuffers))
+                    {
                         failed = true;
                     }
                 } else {
@@ -2410,7 +2446,7 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
         const bool inMemoryPages = bool(collection.GetActorState()->InMemoryOwners);
         const bool stickyPages = !inMemoryPages && bool(collection.GetActorState()->StickyOwners);
         const ECacheMode mode = inMemoryPages ? ECacheMode::TryKeepInMemory
-                : stickyPages                 ? ECacheMode::Sticky
+            : stickyPages                     ? ECacheMode::Sticky
                                               : ECacheMode::Regular;
         const ECacheMode previous = collection.GetCacheMode();
         if (mode == previous) {
@@ -2433,7 +2469,8 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
 
     void TryMoveToRegularCache(TCollection& collection, const TActorId& owner) {
         if (!collection.GetActorState()->InMemoryOwners.erase(owner)
-                || collection.GetActorState()->InMemoryOwners) {
+            || collection.GetActorState()->InMemoryOwners)
+        {
             return;
         }
         Y_ENSURE(TargetInMemoryBytes >= collection.TotalSize());
@@ -2441,7 +2478,8 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
         Counters.TargetInMemoryBytes->Set(TargetInMemoryBytes);
         for (auto& [_, request] : Requests) {
             if (request.CollectionId == collection.Id()
-                    && request.EventCookie == InMemoryPreloadResultCookie) {
+                && request.EventCookie == InMemoryPreloadResultCookie)
+            {
                 request.Cancelled = true;
                 request.Completion->Cancel();
             }
@@ -2457,7 +2495,8 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
         const TActorId& owner)
     {
         if (!collection.GetActorState()->InMemoryOwners.insert(owner).second
-                || collection.GetActorState()->InMemoryOwners.size() != 1) {
+            || collection.GetActorState()->InMemoryOwners.size() != 1)
+        {
             return;
         }
         Walks.RestartForIndexCollection(collection.Id());
@@ -2526,7 +2565,8 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
                 if (!InMemoryPreloadRetryBlocked.contains(it->first)
                     && !waitingForInFlight.contains(it->first)
                     && candidate
-                        && candidate->GetActorState()->InMemoryOwners) {
+                    && candidate->GetActorState()->InMemoryOwners)
+                {
                     break;
                 }
                 ++it;
@@ -2558,13 +2598,15 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
             auto locationIt = pagesToLoad.begin();
             while (locationIt != pagesToLoad.end()
                    && pagesToRequest.size() < pageLimit
-                       && !budgetBlocked) {
+                   && !budgetBlocked)
+            {
                 auto cacheOp = Cache->BeginOperation();
                 // Bound the guard by visits too, including hits and pages already in flight
                 for (size_t visited = 0; visited < CacheOperationBatchSize
                      && locationIt != pagesToLoad.end()
                      && pagesToRequest.size() < pageLimit;
-                         ++visited) {
+                     ++visited)
+                {
                     const TPageLocation location = *locationIt;
                     ECacheResultStatus status;
                     {
@@ -2579,7 +2621,8 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
                         continue;
                     }
                     if (status == ECacheResultStatus::Pending
-                            || IsInMemoryPreloadInFlight(*collection, location.Offset)) {
+                        || IsInMemoryPreloadInFlight(*collection, location.Offset))
+                    {
                         ++locationIt;
                         continue;
                     }
@@ -2591,10 +2634,12 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
                         break;
                     }
                     if (pageBytes > room.Bytes - Min(room.Bytes, requestBytes)
-                            || pagesToRequest.size() >= room.Pages) {
+                        || pagesToRequest.size() >= room.Pages)
+                    {
                         if (pagesToRequest.empty()
                             && pageBytes <= Cache->InMemoryLimit()
-                                && pageBytes <= currentLimit) {
+                            && pageBytes <= currentLimit)
+                        {
                             growthBytes = pageBytes;
                             needsInMemoryCredit = true;
                         }
@@ -2748,7 +2793,8 @@ public:
             && ev->GetTypeRewrite() != NMemory::EvConsumerRegistered
             && ev->GetTypeRewrite() != NMemory::EvConsumerLimit
             && ev->GetTypeRewrite() != NConsole::TEvConsole::EvConfigNotificationRequest
-                && ev->GetTypeRewrite() != TEvents::TSystem::PoisonPill) {
+            && ev->GetTypeRewrite() != TEvents::TSystem::PoisonPill)
+        {
             DeferredEvents.emplace_back(ev.Release());
             return;
         }

@@ -147,7 +147,8 @@ namespace {
                 << (Printf(Out, " %6lu", record->GetRowId()), " ");
 
             if (auto page =
-                    Env->TryGetPage(&part, part.GetPageLocation(record->GetPageId(), {}), {})) {
+                    Env->TryGetPage(&part, part.GetPageLocation(record->GetPageId(), {}), {}))
+            {
                 Printf(Out, " %6zub  ", page->size());
             } else {
                 Out << "~none~  ";

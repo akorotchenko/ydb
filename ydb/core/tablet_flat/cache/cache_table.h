@@ -28,7 +28,8 @@ public:
     }
 
     static constexpr TCacheKey
-    FromWords(EItemKind kind, ui64 word0, ui64 word1, ui64 word2) noexcept {
+    FromWords(EItemKind kind, ui64 word0, ui64 word1, ui64 word2) noexcept
+    {
         return TCacheKey(kind, { word0, word1, kind == EItemKind::Page ? 0 : word2 });
     }
 
@@ -426,14 +427,16 @@ restart:
         if (Y_UNLIKELY(state.IsReplacing() || state.IsReplaced())) {
             if (!next.IsFrozen()
                 || next.WithoutFrozen().IsNull()
-                || next.WithoutFrozen() == result.Item) {
+                || next.WithoutFrozen() == result.Item)
+            {
                 goto restart;
             }
             result.Item = next.WithoutFrozen();
             continue;
         }
         if (Y_UNLIKELY(
-                state.IsBucketSplit() || (state.IsTombstone() && result.Item.IsResizeMarker()))) {
+                state.IsBucketSplit() || (state.IsTombstone() && result.Item.IsResizeMarker())))
+        {
             result.SawSplit = true;
             if (!followsSplitSuffix) {
                 return true;
@@ -455,7 +458,8 @@ restart:
         const TCacheKey itemKey = TCacheKey::FromWords(state.Kind(), key0, key1, key2);
         if (Y_LIKELY(
                 IsPage == state.IsPageKind()
-                && NDetail::CacheKeyWordsEqual<IsPage>(itemKey, key))) {
+                && NDetail::CacheKeyWordsEqual<IsPage>(itemKey, key)))
+        {
             result.Equal = !tombstone;
             result.State = state;
             return true;
@@ -478,7 +482,8 @@ Y_FORCE_INLINE bool TCacheTableImpl<TTraits>::ValidateTerminalOwner(
         return true;
     }
     if (orderedLink.Item.Version() != orderedLink.Owner.Version()
-        || !spaceOp.Contains(orderedLink.Owner)) {
+        || !spaceOp.Contains(orderedLink.Owner))
+    {
         return false;
     }
 
@@ -518,7 +523,8 @@ TCacheTableImpl<TTraits>::FindRoute(
     TFoundItem& result) noexcept
 {
     if (!FindInBucket<Mode, IsPage>(
-            spaceOp, key, hash, route.Bucket, route.FollowsSplitSuffix, result)) {
+            spaceOp, key, hash, route.Bucket, route.FollowsSplitSuffix, result))
+    {
         Cache_.Space_->RefreshBucketRoute(spaceState, route.Resize);
         return EBucketRouteResult::Retry;
     }
@@ -571,7 +577,8 @@ Y_FORCE_INLINE ECacheResultStatus TCacheTableImpl<TTraits>::FindOrInsert(
                 if (!found.Owner.Matches(ownerState)
                     || ownerState.IsTombstone()
                     || ownerState.IsFree()
-                    || found.Link->load(std::memory_order_acquire) != found.Item.Raw()) {
+                    || found.Link->load(std::memory_order_acquire) != found.Item.Raw())
+                {
                     continue;
                 }
             }

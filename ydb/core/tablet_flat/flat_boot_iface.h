@@ -83,8 +83,7 @@ namespace NBoot {
             Y_TABLET_ERROR("Boot IStep got an unhandled page-cache result event");
         }
 
-        virtual void HandleStep(TIntrusivePtr<IStep>)
-        {
+        virtual void HandleStep(TIntrusivePtr<IStep>) {
             Y_TABLET_ERROR("Boot IStep got an unhandled child step result");
         }
 

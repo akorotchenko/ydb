@@ -22,12 +22,14 @@ void TCacheColdPolicy<TTraits>::PublishCold(
             || state.Tier() != tier.Id
             || !state.IsStickyNoneField()
             || state.Refs() != 0
-            || (membership & ColdTicketOwnedMask)) {
+            || (membership & ColdTicketOwnedMask))
+        {
             return;
         }
         if (handle.ColdVersion.compare_exchange_weak(
                 membership, membership | ColdTicketOwnedMask, std::memory_order_acq_rel,
-                std::memory_order_acquire)) {
+                std::memory_order_acquire))
+        {
             Cache_.InvokeHook(ECacheHookPoint::AfterColdTicketClaim, cacheItem);
             // A structural ref may appear after the claim; the ticket must still be delivered
             RouteCold(
@@ -50,7 +52,8 @@ void TCacheColdPolicy<TTraits>::RouteCold(
 
     THandle& handle = spaceOp.Handles()[coldItem.Index()];
     if ((handle.ColdVersion.load(std::memory_order_acquire) & MaxItemVersion)
-        != coldItem.ColdVersion()) {
+        != coldItem.ColdVersion())
+    {
         return;
     }
     const THandleState state = THandleState::FromRaw(handle.State.load(std::memory_order_acquire));

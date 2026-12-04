@@ -22,7 +22,8 @@ TCacheItemRef TCache::TryAcquirePageForRelocation(TSpaceOperation& spaceOp, ui32
         }
         const THandleState desired = expected.IncrementRefs();
         if (source.State.compare_exchange_weak(
-                expectedRaw, desired.Raw(), std::memory_order_acquire, std::memory_order_relaxed)) {
+                expectedRaw, desired.Raw(), std::memory_order_acquire, std::memory_order_relaxed))
+        {
             return TCacheItemRef(TCacheItem::Make(expected.Version(), index));
         }
     }
@@ -39,7 +40,8 @@ TCacheItem TCache::PreparePageReplacement(
         THandleState::FromRaw(source.State.load(std::memory_order_acquire));
     const bool restoreSticky = sourceState.IsSticky() && sourceState.IsTransitionField();
     if (!restoreSticky
-        && (!(sourceState.IsHot() || sourceState.IsCold()) || !sourceState.IsStickyNoneField())) {
+        && (!(sourceState.IsHot() || sourceState.IsCold()) || !sourceState.IsStickyNoneField()))
+    {
         return {};
     }
     // The owner protects this indexed source from eviction while preparing its replacement
@@ -134,7 +136,8 @@ bool TCache::PublishPageReplacement(
         }
         const THandleState desired = expected.WithState(EHandleState::Replacing).WithFrequency(0);
         if (source.State.compare_exchange_weak(
-                expectedRaw, desired.Raw(), std::memory_order_acq_rel, std::memory_order_relaxed)) {
+                expectedRaw, desired.Raw(), std::memory_order_acq_rel, std::memory_order_relaxed))
+        {
             oldState = expected.State();
             break;
         }
@@ -160,7 +163,8 @@ bool TCache::PublishPageReplacement(
         InvokeHook(ECacheHookPoint::BeforePageReplacementLinkCas, sourceItem);
         if (source.Next.compare_exchange_weak(
                 successorRaw, replacementItem.WithFrozen().Raw(), std::memory_order_acq_rel,
-                std::memory_order_acquire)) {
+                std::memory_order_acquire))
+        {
             break;
         }
         // An insertion that already owned this link may have changed the successor.
@@ -185,7 +189,8 @@ void TCache::CompletePageReplacement(TSpaceOperation& spaceOp, TCacheItem source
             && expected.Refs() > 0);
         const THandleState desired = expected.WithState(EHandleState::Replaced);
         if (source.State.compare_exchange_weak(
-                expectedRaw, desired.Raw(), std::memory_order_release, std::memory_order_relaxed)) {
+                expectedRaw, desired.Raw(), std::memory_order_release, std::memory_order_relaxed))
+        {
             InvokeHook(ECacheHookPoint::AfterReplacedPublished, sourceItem);
             return;
         }
@@ -250,7 +255,8 @@ bool TCache::DemoteUnlinkedStickyPage(TSpaceOperation& spaceOp, ui32 index) noex
             }
             if (ownerState.IsStickyField()
                 && owner->CacheMode_.load(std::memory_order_acquire)
-                    != ECacheMode::TryKeepInMemory) {
+                    != ECacheMode::TryKeepInMemory)
+            {
                 return false;
             }
         }
@@ -258,7 +264,8 @@ bool TCache::DemoteUnlinkedStickyPage(TSpaceOperation& spaceOp, ui32 index) noex
         const THandleState desired =
             expected.WithState(EHandleState::Hot).WithSticky(EStickyState::None).WithFrequency(0);
         if (page.State.compare_exchange_weak(
-                expectedRaw, desired.Raw(), std::memory_order_acq_rel, std::memory_order_relaxed)) {
+                expectedRaw, desired.Raw(), std::memory_order_acq_rel, std::memory_order_relaxed))
+        {
             const ui64 bytes = TCacheItems<TTraits>::PageBytes(page);
             Memory_.Residency.Sticky().TransferBytesTo(Memory_.Residency.Hot(), bytes);
             Memory_.Residency.Sticky().TransferPageTo(Memory_.Residency.Hot(), EItemKind::Page);
@@ -288,7 +295,8 @@ EShrinkCutStatus TCache::ReclaimShrinkHandle(TSpaceOperation& spaceOp, ui32 inde
         const ui32 coldVersion =
             spaceOp.Handles()[index].ColdVersion.load(std::memory_order_acquire);
         if (cacheOp.Eviction().EraseCold(
-                TColdCacheItem::Make(coldVersion & MaxItemVersion, index), state.Tier())) {
+                TColdCacheItem::Make(coldVersion & MaxItemVersion, index), state.Tier()))
+        {
             return EShrinkCutStatus::Progress;
         }
     }
@@ -317,7 +325,8 @@ EShrinkCutStatus TCache::ReclaimShrinkHandle(TSpaceOperation& spaceOp, ui32 inde
     const bool ordinaryHot = blocked.IsHot() && blocked.IsStickyNoneField();
     const bool collection = blocked.IsCollectionKind();
     if (blocked.Refs() != 0
-        && (ordinaryHot || (collection && (blocked.IsSticky() || blocked.IsTombstone())))) {
+        && (ordinaryHot || (collection && (blocked.IsSticky() || blocked.IsTombstone()))))
+    {
         const TCacheItem item = TCacheItem::Make(blocked.Version(), index);
         if (collection) {
             InvokeHook(ECacheHookPoint::BeforeCollectionShrinkWait, item);
@@ -331,7 +340,8 @@ EShrinkCutStatus TCache::ReclaimShrinkHandle(TSpaceOperation& spaceOp, ui32 inde
     if (collection
         && ((state.IsSticky() && (state.IsStickyNoneField() || state.HasPageAttachment()))
             || state.IsTombstone())
-        && state.Refs() == 0) {
+        && state.Refs() == 0)
+    {
         if (ReclaimCollectionPagesForShrink(spaceOp, TCacheItem::Make(state.Version(), index))) {
             return EShrinkCutStatus::Progress;
         }
@@ -348,7 +358,8 @@ bool TCache::ReclaimCollectionPagesForShrink(
     // Cached low pages can keep detached metadata above the shrink boundary alive
     if (DrainHotResize()
         || cacheOp.Eviction().ReclaimCold()
-        || cacheOp.Eviction().ProcessHotAtMinimum()) {
+        || cacheOp.Eviction().ProcessHotAtMinimum())
+    {
         return true;
     }
     // A detached collection can still own low Keep pages. Follow only this dependency.
@@ -364,7 +375,8 @@ bool TCache::ReclaimCollectionPagesForShrink(
         const auto current = THandleState::FromRaw(page.State.load(std::memory_order_acquire));
         if (!current.IsPageKind()
             || (!current.IsHotInTier(ECacheTier::InMemory) && !current.IsInMemoryCold())
-            || page.Key0.load(std::memory_order_relaxed) != collection.Raw()) {
+            || page.Key0.load(std::memory_order_relaxed) != collection.Raw())
+        {
             continue;
         }
         const auto item = TCacheItem::Make(current.Version(), pageIndex);
@@ -372,7 +384,8 @@ bool TCache::ReclaimCollectionPagesForShrink(
         if (owner
             && page.Key0.load(std::memory_order_relaxed) == collection.Raw()
             && !cacheOp.Eviction().WantsInMemoryPage(page)
-            && cacheOp.Eviction().ReconcilePage(owner.Get())) {
+            && cacheOp.Eviction().ReconcilePage(owner.Get()))
+        {
             cacheOp.Eviction().RouteOwnedHot(owner.Get(), EHotLevel::L1);
             return true;
         }

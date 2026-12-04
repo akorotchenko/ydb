@@ -39,8 +39,7 @@ namespace NFwd {
         }
 
         // returns released data size
-        ui64 Emplace(TPageImpl<TPageRef>& page)
-        {
+        ui64 Emplace(TPageImpl<TPageRef>& page) {
             Y_ENSURE(page, "Cannot push invalid page to trace cache");
 
             Position = (Position + 1) % Capacity;

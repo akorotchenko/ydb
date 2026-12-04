@@ -1679,9 +1679,8 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>, private IC
 
         request.ReleaseCollection();
         auto result = MakeHolder<TEvResult>(
-            std::move(request.PageCollection), NKikimrProto::OK, request.RequestCookie);
-        result->Pages = std::move(request.ReadyPages);
-        result->WaitPad = std::move(request.WaitPad);
+            std::move(request.PageCollection), NKikimrProto::OK, request.RequestCookie,
+            std::move(request.ReadyPages), std::move(request.WaitPad));
 
         LOG_TRACE_S(*TlsActivationContext, NKikimrServices::TABLET_SAUSAGECACHE, "Send page collection result " << result->PageCollection->Label()
             << " owner " << request.Sender
@@ -1703,9 +1702,9 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>, private IC
         }
 
         request.ReleaseCollection();
-        auto result =
-            MakeHolder<TEvResult>(std::move(request.PageCollection), error, request.RequestCookie);
-        result->WaitPad = std::move(request.WaitPad);
+        auto result = MakeHolder<TEvResult>(
+            std::move(request.PageCollection), error, request.RequestCookie,
+            TVector<TEvResult::TLoaded>{}, std::move(request.WaitPad));
 
         LOG_DEBUG_S(*TlsActivationContext, NKikimrServices::TABLET_SAUSAGECACHE, "Send page collection error " << result->PageCollection->Label()
             << " owner " << request.Sender
@@ -1731,9 +1730,8 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>, private IC
         }
 
         if (readyLoadedPages) {
-            TAutoPtr<TEvResult> result =
-                new TEvResult(std::move(pageCollection), NKikimrProto::OK, 0);
-            result->Pages = std::move(readyLoadedPages);
+            TAutoPtr<TEvResult> result = new TEvResult(
+                std::move(pageCollection), NKikimrProto::OK, 0, std::move(readyLoadedPages));
             Send(owner, result.Release(), 0, static_cast<ui64>(ERequestTypeCookie::TryKeepInMemPages));
         }
     }
@@ -1774,14 +1772,12 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>, private IC
 
         // fetch cookie -> requested size
         // event cookie -> queue type
+        // Queued requests can fetch multiple times, so copy the trace ID for each fetch
+        const bool queued = cookie == EBlockIOFetchTypeCookie::AsyncQueue
+            || cookie == EBlockIOFetchTypeCookie::ScanQueue;
         auto* fetch = new NBlockIO::TEvFetch(
-            request.Priority, request.PageCollection, std::move(pages), bytes);
-        if (cookie == EBlockIOFetchTypeCookie::AsyncQueue || cookie == EBlockIOFetchTypeCookie::ScanQueue) {
-            // Note: queued requests can fetch multiple times, so copy trace id
-            fetch->TraceId = NWilson::TTraceId(request.TraceId);
-        } else {
-            fetch->TraceId = std::move(request.TraceId);            
-        }
+            request.Priority, request.PageCollection, std::move(pages), bytes,
+            queued ? NWilson::TTraceId(request.TraceId) : std::move(request.TraceId));
         const TActorId bioActor = NBlockIO::Start(this, request.Sender, static_cast<ui64>(cookie), fetch);
         const bool inserted = Fetches.emplace(bioActor, std::move(fetchInfo)).second;
         Y_ENSURE(inserted);

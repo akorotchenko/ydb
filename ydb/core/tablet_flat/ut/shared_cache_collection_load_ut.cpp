@@ -58,8 +58,7 @@ struct TCollectionLoadFixture {
                     case TEvCollectionData::EventType:
                         if (event->Get<TEvCollectionData>()->Status == NKikimrProto::OK) {
                             ++DataEvents;
-                                } else if (
-                                    event->Get<TEvCollectionData>()->Status == NKikimrProto::RACE) {
+                        } else if (event->Get<TEvCollectionData>()->Status == NKikimrProto::RACE) {
                             ++StoppedEvents;
                         } else {
                             ++FailedEvents;
@@ -192,7 +191,8 @@ Y_UNIT_TEST_SUITE(TSharedCacheCollectionLoad) {
             bool observerDropped = false;
             auto observer = runtime.AddObserver([&](TAutoPtr<IEventHandle>& ev) {
                 if (ev->GetTypeRewrite() == TEvCollectionData::EventType
-                    && ev->GetRecipientRewrite().NodeId() == firstNode) {
+                    && ev->GetRecipientRewrite().NodeId() == firstNode)
+                {
                     ev.Reset();
                     observerDropped = true;
                 }
@@ -235,7 +235,8 @@ Y_UNIT_TEST_SUITE(TSharedCacheCollectionLoad) {
             TTestActorRuntimeBase::TScheduledEventsSelector select;
             select = runtime.SetScheduledEventsSelectorFunc([&](TTestActorRuntimeBase& runtime,
                                                                 TScheduledEventsList& events,
-                                                                TEventsList& queue) {
+                                                                TEventsList& queue)
+            {
                 for (auto it = events.begin(); it != events.end();) {
                     if (it->Event->GetTypeRewrite() == TEvCollectionData::EventType) {
                         events.erase(it++);

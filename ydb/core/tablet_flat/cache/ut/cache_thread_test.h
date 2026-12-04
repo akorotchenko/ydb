@@ -126,7 +126,8 @@ inline void TCacheThreadTestAccess::Setup(TRuntime& runtime) {
     runtime.SetupNodeSubSystems = [count, simulatedNodes, applicationThread,
                                    previous = std::move(previous),
                                    index = std::shared_ptr<TSimulatedThreadIndex>{}](
-                                      ui32 node, NActors::TActorSystemSetup* setup) mutable {
+                                      ui32 node, NActors::TActorSystemSetup* setup) mutable
+    {
         if (previous) {
             previous(node, setup);
         }
@@ -137,7 +138,8 @@ inline void TCacheThreadTestAccess::Setup(TRuntime& runtime) {
             setup->RegisterSubSystem(std::make_unique<TCacheThreadSubSystem>(count));
         }
         if (applicationThread
-            && !NActors::GetSubSystem<TApplicationThreadSubSystem>(setup->SubSystems)) {
+            && !NActors::GetSubSystem<TApplicationThreadSubSystem>(setup->SubSystems))
+        {
             setup->RegisterSubSystem(std::make_unique<TApplicationThreadSubSystem>());
         }
     };

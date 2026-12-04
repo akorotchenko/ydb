@@ -287,7 +287,8 @@ void RestartAndClearCache(TMyEnvBase& env, ui64 memoryLimit = Max<ui64>()) {
     WaitEvent(env, NMemory::EvConsumerLimit);
     auto counters = GetSharedPageCounters(env);
     for (ui32 step = 0;
-         step < 400 && counters->ActiveBytes->Val() + counters->PassiveBytes->Val() != 0; ++step) {
+         step < 400 && counters->ActiveBytes->Val() + counters->PassiveBytes->Val() != 0; ++step)
+    {
         WakeupSharedCache(env);
     }
     UNIT_ASSERT_VALUES_EQUAL_C(
@@ -349,7 +350,8 @@ void AssertResidentWithinLimit(
     const ui64 currentBound = core->CurrentLimit() + 1_MB;
     for (ui32 step = 0; step < 400
          && (counters->ActiveBytes->Val() > softBound || core->PayloadUsage() > currentBound);
-         ++step) {
+         ++step)
+    {
         WakeupSharedCache(env);
     }
     // Cold is outside soft retention; physical usage also includes Cold and in-flight commitments.
@@ -2279,18 +2281,18 @@ Y_UNIT_TEST(ResourcePressurePostponesTransactionAndRetriesReads) {
     block.Stop();
     UNIT_ASSERT(request->Get()->WaitPad);
     auto* result = new NSharedCache::TEvResult(
-        request->Get()->PageCollection, NKikimrProto::RACE, request->Get()->Cookie, 0, 0, true);
-    result->WaitPad = request->Get()->WaitPad;
-    result->ResourcePressure = true;
+        request->Get()->PageCollection, NKikimrProto::RACE, request->Get()->Cookie,
+        NSharedCache::TEvResult::TOptions{
+            .ResourcePressure = true, .WaitPad = request->Get()->WaitPad, .CoreRoute = true });
     const auto before = retried;
     env->Send(request->Sender, MakeSharedPageCacheId(), result, 0, request->Cookie);
     env.Env.SimulateSleep(TDuration::MilliSeconds(10));
     UNIT_ASSERT(!completed);
     UNIT_ASSERT_VALUES_EQUAL(retried, before);
     auto* ready = new NSharedCache::TEvResult(
-        request->Get()->PageCollection, NKikimrProto::OK, request->Get()->Cookie, 0, 0, true);
-    ready->WaitPad = request->Get()->WaitPad;
-    ready->ResourcesReady = true;
+        request->Get()->PageCollection, NKikimrProto::OK, request->Get()->Cookie,
+        NSharedCache::TEvResult::TOptions{
+            .ResourcesReady = true, .WaitPad = request->Get()->WaitPad, .CoreRoute = true });
     env->Send(request->Sender, MakeSharedPageCacheId(), ready, 0, request->Cookie);
     env.Env.WaitFor(
         "transaction retries after memory postponement",
@@ -2409,11 +2411,14 @@ void CheckOversizedTransactionResult(bool pressure, bool grantFirst, bool cancel
             ready           ? NKikimrProto::OK
                 : oversized ? NKikimrProto::ERROR
                             : NKikimrProto::RACE,
-            request->Get()->Cookie, 0, 0, true);
-        result->WaitPad = pad;
-        result->WorkingSetTooLarge = oversized;
-        result->ResourcesReady = ready;
-        result->ResourcePressure = resourcePressure;
+            request->Get()->Cookie,
+            NSharedCache::TEvResult::TOptions{
+                .ResourcePressure = resourcePressure,
+                .ResourcesReady = ready,
+                .WorkingSetTooLarge = oversized,
+                .WaitPad = pad,
+                .CoreRoute = true,
+            });
         env.Env.Send(
             new IEventHandle(
                 request->Sender, MakeSharedPageCacheId(), result.Release(), 0, request->Cookie),
@@ -2669,9 +2674,12 @@ Y_UNIT_TEST(ReviewR14ExecutorPublishesPartialStickyResult) {
     UNIT_ASSERT(!pad->HasPinnedPages.load());
 
     auto result = MakeHolder<NSharedCache::TEvResult>(
-        request->Get()->PageCollection, NKikimrProto::OK, request->Get()->Cookie, 0, 0, true);
-    result->WaitPad = pad;
-    result->Pages = std::move(loaded->Get()->Pages);
+        request->Get()->PageCollection, NKikimrProto::OK, request->Get()->Cookie,
+        NSharedCache::TEvResult::TOptions{
+            .Pages = std::move(loaded->Get()->Pages),
+            .WaitPad = pad,
+            .CoreRoute = true,
+        });
     env->Send(new IEventHandle(
         request->Sender, MakeSharedPageCacheId(), result.Release(), 0, request->Cookie));
     env.Env.WaitFor(

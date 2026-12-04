@@ -149,7 +149,8 @@ public:
             if (Cache_->Find(
                     Collection_.CacheItem(), static_cast<ui64>(TPageOffset::FromPageIndex(page)),
                     ref)
-                    != ECacheResultStatus::Hit) {
+                != ECacheResultStatus::Hit)
+            {
                 state.SkipWithError("Cache does not retain the complete comparison working set");
                 return;
             }

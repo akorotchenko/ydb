@@ -11,8 +11,7 @@
 namespace NKikimr::NSharedCache {
 namespace {
 
-    void
-    Send(const TActorId& owner, const TActorId& recipient, IEventBase* event, ui64 cookie = 0) {
+void Send(const TActorId& owner, const TActorId& recipient, IEventBase* event, ui64 cookie = 0) {
     NActors::TActivationContext::Send(
         new NActors::IEventHandle(recipient, owner, event, 0, cookie));
 }
@@ -83,7 +82,8 @@ void TCacheMetadataFetches::Request(
         || descriptor.Bytes < descriptor.Lead.BlobSize()
         || descriptor.Bytes > Max<ui32>()
         || descriptor.Group == NPageCollection::TLargeGlobId::InvalidGroup
-        || request.Id.DataGroup == NPageCollection::TLargeGlobId::InvalidGroup) {
+        || request.Id.DataGroup == NPageCollection::TLargeGlobId::InvalidGroup)
+    {
         Reply(waiter, NKikimrProto::ERROR, {}, "Invalid collection metadata descriptor");
         return;
     }
@@ -165,7 +165,8 @@ void TCacheMetadataFetches::WakeWorkWaits() {
     for (bool known : { true, false }) {
         for (const auto& id : waiting) {
             if (auto* load = Loads_.FindPtr(id);
-                load && (load->Kind != ECollectionLoadKind::Unknown) == known) {
+                load && (load->Kind != ECollectionLoadKind::Unknown) == known)
+            {
                 Queue(*load);
             }
         }
@@ -441,7 +442,8 @@ bool TCacheMetadataFetches::StartJob(TLoad& load) {
         bytes <= Limits_.Bytes / 2 && UnknownBytes_ <= Limits_.Bytes / 2 - bytes;
     if (Jobs_.size() >= Limits_.Count
         || (!known && (Jobs_.size() >= Limits_.Count - 1 || !fitsUnknown || !fitsBytes))
-        || (known && !fitsBytes && KnownJobs_)) {
+        || (known && !fitsBytes && KnownJobs_))
+    {
         WorkWaits_.insert(load.CollectionId.Label());
         return false;
     }

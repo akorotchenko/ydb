@@ -571,7 +571,8 @@ private:
         Send(ev->Sender, new TEvConsumerRegistered(std::move(consumer)));
         if (msg->Kind == EMemoryConsumerKind::SharedCache
             && !msg->DemandOnly
-            && (!HasAppData(ctx.ActorSystem()) || AppData(ctx)->UseLockFreePageCache())) {
+            && (!HasAppData(ctx.ActorSystem()) || AppData(ctx)->UseLockFreePageCache()))
+        {
             bool hasMemTotalHardLimit = false;
             const auto memoryInfo = ProcessMemoryInfoProvider->Get();
             const ui64 hardLimitBytes = GetHardLimitBytes(Config, memoryInfo, hasMemTotalHardLimit);

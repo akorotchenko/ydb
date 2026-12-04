@@ -99,7 +99,8 @@ public:
                 NSharedCache::TryCalculateCacheCapacity(
                     cacheBytes, NSharedCache::TCache::ExpectedPageSize, 0, hazards, capacity));
             while (capacity.HotSlotCount()
-                   < NSharedCache::CachePolicyFor<NSharedCache::TProdTraits>.MinHotSlots) {
+                   < NSharedCache::CachePolicyFor<NSharedCache::TProdTraits>.MinHotSlots)
+            {
                 Y_ENSURE(
                     NSharedCache::TryCalculateCacheFootprint(
                         static_cast<ui8>(capacity.AddressBits + 1),
@@ -243,7 +244,8 @@ public:
 
     NSharedCache::TCacheCollectionRef GetPseudo(
         const NPageCollection::IPageCollection& source,
-        const TPageLocation& location) {
+        const TPageLocation& location)
+    {
         using TExtBlobs = NTable::NPage::TExtBlobs;
         const auto label = TExtBlobs::CollectionLabel(source.Label());
         auto& cache = TCache::Get();
@@ -259,7 +261,8 @@ public:
             auto blobs = MakeIntrusiveConst<TExtBlobs>(std::move(data), label);
             auto cacheOp = cache.BeginOperation();
             if (cacheOp.AdmitCollection(std::move(blobs), pseudo)
-                != NSharedCache::ECacheResultStatus::NoResource) {
+                != NSharedCache::ECacheResultStatus::NoResource)
+            {
                 ++Stats.PagesRead;
             }
         } catch (const yexception&) {
@@ -290,7 +293,8 @@ public:
         TCachePageRef page;
         if (cache.Find(label, collection) == NSharedCache::ECacheResultStatus::Hit
             && cache.Find(collection.CacheItem(), static_cast<ui64>(location.Offset), page)
-                == NSharedCache::ECacheResultStatus::Hit) {
+                == NSharedCache::ECacheResultStatus::Hit)
+        {
             return page;
         }
 
@@ -940,7 +944,8 @@ bool TTabletBoot::TImpl::LoadBundle(ui32 table, TSwitch::TBundle& bundle) {
             return false;
         }
         if (meta.size() != largeGlobId.Bytes
-            || !PlausibleMeta(TStringBuf(meta.data(), meta.size()))) {
+            || !PlausibleMeta(TStringBuf(meta.data(), meta.size())))
+        {
             Repeated.Add("A page collection meta blob is damaged, so the rows of that part are lost",
                 largeGlobId.Lead.ToString());
             return false;

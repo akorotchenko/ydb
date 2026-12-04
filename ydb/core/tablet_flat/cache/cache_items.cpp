@@ -22,7 +22,8 @@ TCacheItemRefImpl<TTraits> TCacheItems<TTraits>::TryAcquireRetiredItemRef(
         }
         if (handle.State.compare_exchange_weak(
                 raw, state.IncrementRefs().Raw(), std::memory_order_acquire,
-                std::memory_order_relaxed)) {
+                std::memory_order_relaxed))
+        {
             return TCacheItemRefImpl<TTraits>(cacheItem);
         }
     }
@@ -40,7 +41,8 @@ bool TCacheItems<TTraits>::TryRegisterShrinkWait(
     if (!spaceOp.Contains(item)
         || !item.Matches(expected)
         || expected.Refs() == 0
-        || (!ordinary && !collection)) {
+        || (!ordinary && !collection))
+    {
         return false;
     }
     Cache_.InvokeHook(ECacheHookPoint::BeforeShrinkWaitRegistration, item);
@@ -69,12 +71,14 @@ TCacheItemRefImpl<TTraits> TCacheItems<TTraits>::TryAcquireHotItemRef(
         if (!cacheItem.Matches(expected)
             || !expected.IsHot()
             || expected.Tier() != expectedTier
-            || !expected.IsStickyNoneField()) {
+            || !expected.IsStickyNoneField())
+        {
             return {};
         }
         const THandleState desired = expected.IncrementRefs();
         if (handle.State.compare_exchange_weak(
-                expectedRaw, desired.Raw(), std::memory_order_acquire, std::memory_order_relaxed)) {
+                expectedRaw, desired.Raw(), std::memory_order_acquire, std::memory_order_relaxed))
+        {
             return TCacheItemRefImpl<TTraits>(cacheItem);
         }
     }
@@ -100,7 +104,8 @@ TCollection* TCacheItems<TTraits>::ReleaseTombstone(
             }
             if (handle.State.compare_exchange_weak(
                     expectedRaw, desired.Raw(), std::memory_order_release,
-                    std::memory_order_relaxed)) {
+                    std::memory_order_relaxed))
+            {
                 if (notifyShrink || (cacheItem.IsResizeMarker() && expected.Refs() == 2)) {
                     Cache_.NotifyResourcesAvailable();
                 }
@@ -119,7 +124,8 @@ TCollection* TCacheItems<TTraits>::ReleaseTombstone(
                                              .WithRefs(0);
             if (handle.State.compare_exchange_weak(
                     expectedRaw, desired.Raw(), std::memory_order_acq_rel,
-                    std::memory_order_relaxed)) {
+                    std::memory_order_relaxed))
+            {
                 Cache_.NotifyResourcesAvailable();
                 return nullptr;
             }
@@ -143,7 +149,8 @@ TCollection* TCacheItems<TTraits>::ReleaseTombstone(
                                          .WithRefs(0);
         Cache_.InvokeHook(ECacheHookPoint::BeforeTombstoneFinalCas, cacheItem);
         if (handle.State.compare_exchange_weak(
-                expectedRaw, desired.Raw(), std::memory_order_acq_rel, std::memory_order_relaxed)) {
+                expectedRaw, desired.Raw(), std::memory_order_acq_rel, std::memory_order_relaxed))
+        {
             Y_ABORT_UNLESS(handle.NextInOwner.load(std::memory_order_acquire) == 0);
             Y_DEBUG_ABORT_UNLESS(
                 !expected.IsCollectionKind()
@@ -204,8 +211,7 @@ ui32 TCacheItems<TTraits>::TryAllocateHandle(TSpaceOperation& spaceOp) noexcept 
             progress = evictionOp.EnforceCurrentLimit(0, true);
             // The caller's view may predate growth; drain with a fresh operation under the resize lock.
             progress = Cache_.DrainHotResize() || progress;
-            progress =
-                evictionOp.ReclaimCold()
+            progress = evictionOp.ReclaimCold()
                 || evictionOp.ReclaimCold(ECacheTier::InMemory)
                 || progress;
         }
@@ -546,7 +552,8 @@ void TCacheItems<TTraits>::RetirePayload(
     }
     if (source.IsPageKind()) {
         if (TCollection* owner =
-                Cache_.Collections_.BindOperation(spaceOp).PageCollection(handle)) {
+                Cache_.Collections_.BindOperation(spaceOp).PageCollection(handle))
+        {
             Cache_.Collections_.AddReadyPageBytes(
                 *owner, handle.Metadata.Page.Type, -static_cast<i64>(bytes));
         }

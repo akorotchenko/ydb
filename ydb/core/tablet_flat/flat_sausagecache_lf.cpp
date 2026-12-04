@@ -17,7 +17,8 @@ TCachePageRef TCollection::TryGetPage(
     const TCollectionCacheItem item = TCollectionCacheItem::FromValidated(collection.CacheItem());
     TOperationItemRef<TProdTraits> pageRef(cacheOp.SpaceOperation());
     if (cacheOp.FindPage(item, static_cast<ui64>(location.Offset), pageRef.Get())
-        != ECacheResultStatus::Hit) {
+        != ECacheResultStatus::Hit)
+    {
         return {};
     }
     TCachePageRef page = cacheOp.BuildPageRef(pageRef.Take());
@@ -41,7 +42,8 @@ TCachePageRef TCollection::TryGetPage(
         }
         TCachePageRequest request(location, MakeIntrusive<TPageFetchWaiter>(), true);
         if (!cache.FindOrInsertBatch(item, { &request, 1 }, false)
-            || request.Status() != ECacheResultStatus::Hit) {
+            || request.Status() != ECacheResultStatus::Hit)
+        {
             return {};
         }
         page = std::move(request.Page());

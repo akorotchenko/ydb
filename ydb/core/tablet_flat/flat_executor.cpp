@@ -1507,7 +1507,8 @@ void TExecutor::StartPendingMetadata() {
                 ActivateMetadataWorkingSet(partSwitch);
                 TPartMetadataIO io{ *this, partSwitch, bundle };
                 if (PageCache->BeginPartMetadata(stage->Loader, io.Context(), true)
-                    && stage->Loader.MetadataReady()) {
+                    && stage->Loader.MetadataReady())
+                {
                     PrepareExternalPart(partSwitch, bundle);
                 }
             }
@@ -1845,7 +1846,8 @@ bool TExecutor::ApplyReadyPartSwitches() {
                && last->Step == step
                && !last->PendingBlobs
                && !last->PendingLoads
-               && !last->PendingParts) {
+               && !last->PendingParts)
+        {
             ++ReadyPartSwitches;
             ++last;
         }

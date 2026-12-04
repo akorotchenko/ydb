@@ -18,7 +18,8 @@ TCacheItem TCacheHotPolicy<TTraits>::PutHot(
     if (!tier.IsAllowedHotSlot(exchange.Slot)) {
         ui64 expected = cacheItem.Raw();
         if (exchange.Slot->compare_exchange_strong(
-                expected, 0, std::memory_order_relaxed, std::memory_order_relaxed)) {
+                expected, 0, std::memory_order_relaxed, std::memory_order_relaxed))
+        {
             Cache_.Eviction_.EvictFromHot(spaceOp, cacheItem, tier.Id);
         }
     }
@@ -39,12 +40,14 @@ Y_FORCE_INLINE bool TCacheHotPolicy<TTraits>::TakeHotFrequency(
         if (!cacheItem.Matches(expected)
             || !expected.IsHot()
             || expected.Tier() != expectedTier
-            || !expected.IsStickyNoneField()) {
+            || !expected.IsStickyNoneField())
+        {
             return false;
         }
         const THandleState desired = expected.WithFrequency(0);
         if (handle.State.compare_exchange_weak(
-                expectedRaw, desired.Raw(), std::memory_order_acquire, std::memory_order_relaxed)) {
+                expectedRaw, desired.Raw(), std::memory_order_acquire, std::memory_order_relaxed))
+        {
             state = desired;
             frequency = expected.Frequency();
             return true;

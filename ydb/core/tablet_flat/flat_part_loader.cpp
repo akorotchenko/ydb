@@ -59,8 +59,7 @@ EMetadataLoadResult TLoader::AcceptMetadata(ui32 slot, const NTabletFlatExecutor
     });
 }
 
-bool TLoader::PrepareMetadataRoot(ui32)
-{
+bool TLoader::PrepareMetadataRoot(ui32) {
     PrepareRoot();
     return HasOuterCollection();
 }
@@ -240,8 +239,7 @@ void TLoader::PrepareRoot(bool preferBTreeIndex)
     RootPrepared = true;
 }
 
-void TLoader::StageParseMeta(bool preferBTreeIndex)
-{
+void TLoader::StageParseMeta(bool preferBTreeIndex) {
     PrepareRoot(preferBTreeIndex);
     const ui32 metaPages = LoaderEnv->GetCollection(0)->MetaPages();
     bool isOuterSlot = HasOuterCollection();
@@ -537,7 +535,8 @@ TLoader::TFetch TLoader::StagePreloadData()
                 }
 
                 if (item.Walker->Step(
-                        PartView.Part.Get(), LoaderEnv.Get(), item.GroupId, item.SkipDataPages)) {
+                        PartView.Part.Get(), LoaderEnv.Get(), item.GroupId, item.SkipDataPages))
+                {
                     item.Walker.Reset();
                 } else {
                     anyMissed = true;

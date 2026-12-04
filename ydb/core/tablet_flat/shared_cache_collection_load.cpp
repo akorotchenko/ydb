@@ -93,7 +93,8 @@ private:
             || descriptor.Bytes < descriptor.Lead.BlobSize()
             || descriptor.Bytes > Max<ui32>()
             || descriptor.Group == NPageCollection::TLargeGlobId::InvalidGroup
-            || collectionId.DataGroup == NPageCollection::TLargeGlobId::InvalidGroup) {
+            || collectionId.DataGroup == NPageCollection::TLargeGlobId::InvalidGroup)
+        {
             Send(
                 Owner_,
                 new TEvCollectionData(
@@ -174,7 +175,8 @@ private:
             return;
         }
         if ((grant.Kind != ECollectionLoadKind::Regular && grant.Kind != ECollectionLoadKind::Outer)
-                || (job->Kind != ECollectionLoadKind::Unknown && job->Kind != grant.Kind)) {
+            || (job->Kind != ECollectionLoadKind::Unknown && job->Kind != grant.Kind))
+        {
             Finish(grant.LoadId, NKikimrProto::ERROR, "Invalid collection metadata parse grant");
             return;
         }

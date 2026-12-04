@@ -269,7 +269,8 @@ namespace NTable {
                     if (pageReady
                         && needExactBounds
                         && ((key1Page && key1Page == current)
-                            || (key2Page && key2Page == current))) {
+                            || (key2Page && key2Page == current)))
+                    {
                         decoded.Set(std::move(page));
                     }
 
@@ -385,7 +386,8 @@ namespace NTable {
                     if (pageReady
                         && needExactBounds
                         && ((key1Page && key1Page == current)
-                            || (key2Page && key2Page == current))) {
+                            || (key2Page && key2Page == current)))
+                    {
                         decoded.Set(std::move(page));
                     }
 

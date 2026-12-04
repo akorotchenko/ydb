@@ -284,9 +284,11 @@ public:
         NSharedCache::TCache::Get().Find(collectionId, collection);
         Y_ENSURE(collection, "Trying to get unknown page collection " << collectionId);
         auto request = MakeHolder<NSharedCache::TEvRequest>(
-                NBlockIO::EPriority::Fast, collection->PageCollection(), std::move(locations));
-            request->TraceId = std::move(traceId);
-            request->WaitPad = std::move(waitPad);
+            NBlockIO::EPriority::Fast, collection->PageCollection(), std::move(locations), 0,
+            NSharedCache::TEvRequest::TOptions{
+                .WaitPad = std::move(waitPad),
+                .TraceId = std::move(traceId),
+            });
         send(std::move(request));
     }
 
@@ -388,8 +390,7 @@ void TLFExecutorPageCache::RegisterCollection(
     TPageCacheEventSender send)
 {
     auto event = MakeHolder<NSharedCache::TEvAttach>(
-            collection, mode, std::move(btreeSeeds), replayStickyWalk);
-        event->OwnerStats = OwnerStats_;
+        collection, mode, std::move(btreeSeeds), replayStickyWalk, OwnerStats_);
     send(std::move(event));
 }
 
@@ -570,17 +571,18 @@ THolder<NActors::IEventBase> TLoader::TLoaderEnv::MakeRequest(
     TFetch fetch,
     ui64 cookie) const
 {
-    auto request = MakeHolder<NSharedCache::TEvRequest>(
-        priority, std::move(fetch.PageCollection), std::move(fetch.Pages), cookie);
-    request->LoadPseudo = request->Pages.size() == 1 && request->Pages.front().Type == EPage::Globs;
-    if (request->LoadPseudo) {
-        request->MetadataWorkingSet = MetadataWorkingSet;
-        if (!request->MetadataWorkingSet) {
-            request->MetadataWorkingSet =
+    NSharedCache::TEvRequest::TOptions options{
+        .Sticky = std::move(fetch.Sticky),
+        .LoadPseudo = fetch.Pages.size() == 1 && fetch.Pages.front().Type == EPage::Globs,
+    };
+    if (options.LoadPseudo) {
+        options.MetadataWorkingSet = MetadataWorkingSet;
+        if (!options.MetadataWorkingSet) {
+            options.MetadataWorkingSet =
                 MakeIntrusive<NTabletFlatExecutor::TLFMetadataWorkingSet>();
         }
         auto& workingSet = *CheckedCast<NTabletFlatExecutor::TLFMetadataWorkingSet*>(
-            request->MetadataWorkingSet.Get());
+            options.MetadataWorkingSet.Get());
         bool changed = false;
         for (const auto& collection : Collections()) {
             if (collection) {
@@ -588,11 +590,12 @@ THolder<NActors::IEventBase> TLoader::TLoaderEnv::MakeRequest(
             }
         }
         changed |= workingSet.WorkingSet->AddCollection(
-            NPage::TExtBlobs::CollectionLabel(request->PageCollection->Label()));
+            NPage::TExtBlobs::CollectionLabel(fetch.PageCollection->Label()));
         workingSet.NotifyChanged(changed);
     }
-    request->Sticky = std::move(fetch.Sticky);
-    return request;
+    return MakeHolder<NSharedCache::TEvRequest>(
+        priority, std::move(fetch.PageCollection), std::move(fetch.Pages), cookie,
+        std::move(options));
 }
 
 const TVector<TCacheCollectionRef>& TLoader::TLoaderEnv::Collections() const noexcept {
@@ -613,7 +616,8 @@ TLoader::TLoaderEnv::~TLoaderEnv() {
 bool TLoader::TLoaderEnv::TryReuseRawMetadata(ui32 slot, NSharedCache::ECollectionLoadKind kind) {
     TCacheCollectionRef collection;
     if (TCache::Get().FindCollection(MetadataSlots[slot].Id.Label(), collection)
-        != NSharedCache::ECacheCollectionLookupStatus::Hit) {
+        != NSharedCache::ECacheCollectionLookupStatus::Hit)
+    {
         return false;
     }
     SetCollection(slot, std::move(collection));
@@ -722,7 +726,8 @@ bool TLoader::TLoaderEnv::BeginMetadata(
         } else if (metadata.RawPresent) {
             if (kind != NSharedCache::ECollectionLoadKind::Unknown
                 && TryReuseRawMetadata(slot, kind)
-                && LastCollectionKind != NSharedCache::ECollectionLoadKind::Unknown) {
+                && LastCollectionKind != NSharedCache::ECollectionLoadKind::Unknown)
+            {
                 prepareRoot(slot);
             }
         } else {
@@ -739,7 +744,8 @@ bool TLoader::TLoaderEnv::BeginMetadata(
         if (request
             && !context.SendRequest(
                 slot, request.Get(),
-                MakeHolder<NSharedCache::TEvCollectionRequest>(request, context.Priority))) {
+                MakeHolder<NSharedCache::TEvCollectionRequest>(request, context.Priority)))
+        {
             CancelMetadata();
             break;
         }
@@ -761,7 +767,8 @@ EMetadataLoadResult TLoader::TLoaderEnv::AcceptMetadata(
         || slot >= MetadataSlots.size()
         || !MetadataSlots[slot].Request
         || MetadataSlots[slot].Request.Get() != result.Request
-        || event.Type() != NSharedCache::TEvCollectionResult::EventType) {
+        || event.Type() != NSharedCache::TEvCollectionResult::EventType)
+    {
         return EMetadataLoadResult::Ignored;
     }
     auto& response = *CheckedCast<NSharedCache::TEvCollectionResult*>(&event);
@@ -942,10 +949,9 @@ THolder<NActors::IEventBase> TEnv::MakeRequest(
     NTabletFlatExecutor::NBlockIO::EPriority priority,
     TFetch fetch) const
 {
-    auto request = MakeHolder<NSharedCache::TEvRequest>(
-        priority, std::move(fetch.PageCollection), std::move(fetch.Pages), fetch.Cookie);
-    request->ReadAhead = true;
-    return request;
+    return MakeHolder<NSharedCache::TEvRequest>(
+        priority, std::move(fetch.PageCollection), std::move(fetch.Pages), fetch.Cookie,
+        NSharedCache::TEvRequest::TOptions{ .ReadAhead = true });
 }
 
 THolder<IPartLoaderEnv> TEnv::MakeLoaderEnvironment() const {

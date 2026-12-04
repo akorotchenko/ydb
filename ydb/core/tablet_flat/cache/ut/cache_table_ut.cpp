@@ -215,7 +215,8 @@ public:
     }
 
     static TCollectionCacheItem
-    AllocateCollection(TTestCache& cache, const TLogoBlobID& id, ui64 bytes) noexcept {
+    AllocateCollection(TTestCache& cache, const TLogoBlobID& id, ui64 bytes) noexcept
+    {
         return cache.AllocateCollection(id, bytes);
     }
 
@@ -254,7 +255,8 @@ public:
     }
 
     static bool
-    AcquirePage(TTestCache& cache, TPageCacheItem page, TTestCachePageRef& result) noexcept {
+    AcquirePage(TTestCache& cache, TPageCacheItem page, TTestCachePageRef& result) noexcept
+    {
         result.Drop();
         auto cacheOp = cache.BeginOperation();
         return cacheOp.AcquirePage(page, result);
@@ -283,7 +285,8 @@ public:
         TOperationItemRef<TTraits>& owner) noexcept
     {
         if (TryAcquire(cacheOp, page.CacheItem(), true, owner.Get(), true)
-            != TCacheImpl<TTraits>::EAcquireStatus::Pending) {
+            != TCacheImpl<TTraits>::EAcquireStatus::Pending)
+        {
             return {};
         }
         TIntrusivePtr<TPageFetchState> fetch =
@@ -362,7 +365,8 @@ public:
 
     template <class TCallback>
     static bool
-    PrepareReceiver(TTestCache& cache, TTransition& transition, TCallback& callback) noexcept {
+    PrepareReceiver(TTestCache& cache, TTransition& transition, TCallback& callback) noexcept
+    {
         auto guard = cache.HotResize_.TryLock();
         if (!guard || !cache.HotResize_.OwnsCapacityTransition(transition)) {
             return false;
@@ -476,11 +480,11 @@ public:
         });
     }
 
-    static void
-    HoldPageInInMemoryColdForTest(
+    static void HoldPageInInMemoryColdForTest(
         TTestCache& cache,
         TPageCacheItem page,
-        ui32 coldVersion) noexcept {
+        ui32 coldVersion) noexcept
+    {
         WithHandle(cache, page.Index(), [&](THandle& handle) {
             const auto before = THandleState::FromRaw(handle.State.load(std::memory_order_relaxed));
             Y_ABORT_UNLESS(before.IsHot() && before.Refs() == 1);
@@ -893,7 +897,8 @@ public:
     }
 
     static EResizeStep
-    FindSplitBoundary(TTestCache& cache, ui32 bucket, ui32 splitBit, TCacheItem& firstSuffix) {
+    FindSplitBoundary(TTestCache& cache, ui32 bucket, ui32 splitBit, TCacheItem& firstSuffix)
+    {
         auto operation = cache.BeginOperation();
         TCacheTableImpl<TTestTraits>::TFoundItem result;
         const auto step = cache.Table_.FindSplitBoundary(
@@ -913,7 +918,8 @@ public:
     }
 
     static bool
-    ValidateTerminalOwner(TTestCache& cache, TCacheItem owner, TCacheItem terminal) noexcept {
+    ValidateTerminalOwner(TTestCache& cache, TCacheItem owner, TCacheItem terminal) noexcept
+    {
         auto spaceOp = cache.BeginOperation();
         TCacheTableImpl<TTestTraits>::TFoundItem orderedLink{
             .Item = terminal,
@@ -970,7 +976,8 @@ public:
     }
 
     static TItemResult
-    FindOrInsert(TTestCache& cache, const TCacheKey& key, TPageCacheItem candidate) noexcept {
+    FindOrInsert(TTestCache& cache, const TCacheKey& key, TPageCacheItem candidate) noexcept
+    {
         auto spaceOp = cache.BeginOperation();
         Y_ABORT_UNLESS(LoadCacheKey(spaceOp.Handles()[candidate.Index()], EItemKind::Page) == key);
         TTestCacheItemRef ref;
@@ -982,7 +989,8 @@ public:
     }
 
     static TItemResult
-    FindOrInsert(TTestCache& cache, const TCacheKey& key, TCollectionCacheItem candidate) noexcept {
+    FindOrInsert(TTestCache& cache, const TCacheKey& key, TCollectionCacheItem candidate) noexcept
+    {
         auto spaceOp = cache.BeginOperation();
         Y_ABORT_UNLESS(
             LoadCacheKey(spaceOp.Handles()[candidate.Index()], EItemKind::Collection) == key);
@@ -1365,7 +1373,8 @@ TLogoBlobID CollectionId(const TCacheKey& key) {
 
 // The fixture inserts Target first and no other key in this bucket before Successor.
 std::array<TCacheKey, 2>
-    MakeAdjacentKeys(const TCacheSpace& space, TCollectionCacheItem token, ui64 startOffset) {
+MakeAdjacentKeys(const TCacheSpace& space, TCollectionCacheItem token, ui64 startOffset)
+{
     TVector<TCacheKey> keys;
     const ui32 bucket = TCacheKey::Page(token, startOffset).Hash()
         & TCacheTestAccess::CurrentSpaceState(space).BucketMask();
@@ -1384,7 +1393,8 @@ std::array<TCacheKey, 2>
 }
 
 std::array<TCacheKey, 3>
-    MakeResizeKeys(const TCacheSpace& space, TCollectionCacheItem token, ui64 startOffset) {
+MakeResizeKeys(const TCacheSpace& space, TCollectionCacheItem token, ui64 startOffset)
+{
     const ui64 oldBucketCount = CurrentBucketCount(space);
     Y_ABORT_UNLESS(oldBucketCount <= (ui64{ 1 } << 31));
     TMaybe<TCacheKey> low;
@@ -1426,8 +1436,7 @@ TPageResult FindPage(TTestCache& cache, const TCacheKey& key) {
     return result;
 }
 
-    TItemResult
-    FindOrInsertPage(TTestCache& cache, const TCacheKey& key, TPageCacheItem candidate) {
+TItemResult FindOrInsertPage(TTestCache& cache, const TCacheKey& key, TPageCacheItem candidate) {
     return TCacheTestAccess::FindOrInsert(cache, key, candidate);
 }
 
@@ -1444,7 +1453,8 @@ ECacheResultStatus FindOrInsertPage(
 }
 
 TCollectionCacheItem
-    AllocateCollection(TTestCache& cache, const TCacheKey& key, size_t backingSize = 0) {
+AllocateCollection(TTestCache& cache, const TCacheKey& key, size_t backingSize = 0)
+{
     Y_UNUSED(backingSize);
     return TCacheTestAccess::AllocateCollection(cache, CollectionId(key), 0);
 }
@@ -2086,7 +2096,8 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
                         [](void* ptr, ECacheHookPoint point, TCacheItem item) noexcept {
                             auto& ctx = *static_cast<TContext*>(ptr);
                             if (point == ECacheHookPoint::BeforeHotPageRefRelease
-                                && item == ctx.Item) {
+                                && item == ctx.Item)
+                            {
                                 Y_ABORT_UNLESS(!SpaceHazardIsActive(
                                     CurrentThreadHazard().State.load(std::memory_order_relaxed)));
                                 ++ctx.Attempts;
@@ -2152,7 +2163,8 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
             [](void* ptr, ECacheHookPoint point, TCacheItem item) noexcept {
                 auto& ctx = *static_cast<TContext*>(ptr);
                 if (point != ECacheHookPoint::BeforeHotPageRefRelease
-                    || item != ctx.Page.CacheItem()) {
+                    || item != ctx.Page.CacheItem())
+                {
                     return;
                 }
                 Y_ABORT_UNLESS(!SpaceHazardIsActive(
@@ -2234,7 +2246,8 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
                 [](void* ptr, ECacheHookPoint point, TCacheItem item) noexcept {
                     auto& context = *static_cast<TContext*>(ptr);
                     if (point == ECacheHookPoint::BeforeShrinkWaitRegistration
-                                       && item == context.Item) {
+                        && item == context.Item)
+                    {
                         context.Held.Drop();
                     } else if (point == ECacheHookPoint::ResourcesAvailable) {
                         ++context.Notifications;
@@ -2317,7 +2330,8 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
                 auto& ctx = *static_cast<TContext*>(ptr);
                 if (point != ECacheHookPoint::BeforeHotPageRefRelease
                     || item != ctx.Item
-                    || std::exchange(ctx.Entered, true)) {
+                    || std::exchange(ctx.Entered, true))
+                {
                     return;
                 }
                 Y_ABORT_UNLESS(!SpaceHazardIsActive(
@@ -2386,7 +2400,8 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
             Replaced,
         };
         for (const auto state :
-             { EState::Hot, EState::Cold, EState::Tombstone, EState::Replaced }) {
+             { EState::Hot, EState::Cold, EState::Tombstone, EState::Replaced })
+        {
             TFixture fixture;
             auto& cache = *fixture.Cache;
             const auto collection = CreateModeCollection(
@@ -2493,7 +2508,8 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
             Tombstone,
         };
         for (const auto state :
-             { EState::Sticky, EState::Detached, EState::Hot, EState::Cold, EState::Tombstone }) {
+             { EState::Sticky, EState::Detached, EState::Hot, EState::Cold, EState::Tombstone })
+        {
             TFixture fixture;
             auto& cache = *fixture.Cache;
             const TLogoBlobID id(111, 112, 169);
@@ -2578,7 +2594,8 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
             [](void* ptr, ECacheHookPoint point, TCacheItem) noexcept {
                 auto& context = *static_cast<TContext*>(ptr);
                 if (point == ECacheHookPoint::BeforeCollectionRefClone
-                                  && context.Cloning) {
+                    && context.Cloning)
+                {
                     Y_ABORT_UNLESS(!SpaceHazardIsActive(
                         CurrentThreadHazard().State.load(std::memory_order_relaxed)));
                     if (++context.Attempts == 1) {
@@ -2645,7 +2662,8 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
             [](void* ptr, ECacheHookPoint point, TCacheItem) noexcept {
                 auto& ctx = *static_cast<TContext*>(ptr);
                 if (point != ECacheHookPoint::ResourcesAvailable
-                                  || std::exchange(ctx.Entered, true)) {
+                    || std::exchange(ctx.Entered, true))
+                {
                     return;
                 }
                 Y_ABORT_UNLESS(!SpaceHazardIsActive(
@@ -2653,7 +2671,8 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
                 Y_ABORT_UNLESS(ctx.Cache.UpdateCurrentLimit(ctx.Target.Limit));
                 Y_ABORT_UNLESS(ctx.Cache.UpdateHardLimit(ctx.Target.Limit));
                 for (ui32 step = 0;
-                                   step < 50000 && ctx.Cache.NeedsCapacityMaintenance(); ++step) {
+                     step < 50000 && ctx.Cache.NeedsCapacityMaintenance(); ++step)
+                {
                     ctx.Cache.RunMaintenance();
                 }
                 Y_ABORT_UNLESS(!ctx.Cache.NeedsCapacityMaintenance());
@@ -2861,7 +2880,8 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
                 auto& ctx = *static_cast<TContext*>(ptr);
                 if (point == ECacheHookPoint::AfterPageAttachmentWithdrawn
                     && item == ctx.Item.CacheItem()
-                                   && !ctx.Inserted) {
+                    && !ctx.Inserted)
+                {
                     ctx.Inserted = true;
                     InsertOwnedSizedPage(
                         ctx.Cache, ctx.Item, 1, 64, 'n', ctx.NewOwner);
@@ -2897,7 +2917,8 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
                 [](void* ptr, ECacheHookPoint point, TCacheItem) noexcept {
                     auto& ctx = *static_cast<TContext*>(ptr);
                     if (point == ECacheHookPoint::BeforeCollectionShrinkWait
-                                      && ctx.ReleaseBeforeArm) {
+                        && ctx.ReleaseBeforeArm)
+                    {
                         ctx.Owner.Drop();
                     } else if (point == ECacheHookPoint::ResourcesAvailable) {
                         ++ctx.Notifications;
@@ -3023,7 +3044,8 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
                     } else if (
                         point == ECacheHookPoint::BeforeLastCollectionRefRelease
                         && state.DetachAndReattach
-                        && !state.Changed) {
+                        && !state.Changed)
+                    {
                         state.Changed = true;
                         const auto before =
                             TCacheTestAccess::HandleState(*state.Cache, item.Index());
@@ -3094,7 +3116,8 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         const ui32 mask = bucketCount - 1;
         ui32 bucket = 0;
         while (bucket == (HashCollectionKey(sourceId) & mask)
-               || bucket == (HashCollectionKey(targetId) & mask)) {
+               || bucket == (HashCollectionKey(targetId) & mask))
+        {
             ++bucket;
         }
         // A is a prefix and B a suffix, so the same pair exercises ordered lookup and split discovery
@@ -3504,7 +3527,8 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
                 if (ctx.ReclaimDuringAllocation) {
                     if (at == ECacheHookPoint::BeforeReferencedColdTicketReset
                         && item == ctx.Source.CacheItem()
-                                      && !ctx.Visited) {
+                        && !ctx.Visited)
+                    {
                         ctx.Visited = true;
                         ctx.Deleted =
                             TCacheTestAccess::RetirePageResult(ctx.Cache, ctx.Source);
@@ -3512,7 +3536,8 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
                 } else if (
                     at == ECacheHookPoint::AfterPageCollectionStateChecked
                     && item == ctx.Collection.CacheItem()
-                                  && !ctx.Visited) {
+                    && !ctx.Visited)
+                {
                     ctx.Visited = true;
                     ctx.Deleted =
                         TCacheTestAccess::RetirePageResult(ctx.Cache, ctx.Source);
@@ -3886,7 +3911,8 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
                     auto& ctx = *static_cast<TContext*>(ptr);
                     if (at == ECacheHookPoint::AfterLastColdRefReleased
                         && item == ctx.Source.CacheItem()
-                        && !ctx.Visited) {
+                        && !ctx.Visited)
+                    {
                         ctx.Visited = true;
                         Y_ABORT_UNLESS(
                             TCacheTestAccess::WithSpace(ctx.Cache, [&](TSpaceOperation& op) {
@@ -3961,7 +3987,8 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
                 auto& ctx = *static_cast<TContext*>(ptr);
                 if (at == ECacheHookPoint::AfterPageRetierClaim
                     && item == ctx.Page.CacheItem()
-                                  && !ctx.Visited) {
+                    && !ctx.Visited)
+                {
                     ctx.Visited = true;
                     ctx.RefsDuringPromotion =
                         TCacheTestAccess::HandleState(ctx.Cache, item.Index()).Refs();
@@ -4881,7 +4908,8 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
                 auto& ctx = *static_cast<TContext*>(ptr);
                 if (at == ECacheHookPoint::AfterPageBatchPrepared
                     && item == ctx.Collection.CacheItem()
-                                  && !ctx.Evicted) {
+                    && !ctx.Evicted)
+                {
                     ctx.Evicted = true;
                     Y_ABORT_UNLESS(
                         TCacheTestAccess::EraseCold(
@@ -5028,7 +5056,8 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
             [](void* opaque, ECacheHookPoint point, TCacheItem) noexcept {
                 auto& ctx = *static_cast<TContext*>(opaque);
                 if (point == ECacheHookPoint::BeforeLookupItemAcquire
-                                  && !ctx.Changed) {
+                    && !ctx.Changed)
+                {
                     ctx.Changed = true;
                     ctx.Extra = ctx.Source.Acquire();
                 }
@@ -5062,7 +5091,8 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
             [](void* opaque, ECacheHookPoint point, TCacheItem) noexcept {
                 auto& ctx = *static_cast<TContext*>(opaque);
                 if (point == ECacheHookPoint::BeforeLookupItemAcquire
-                                  && !ctx.Changed) {
+                    && !ctx.Changed)
+                {
                     ctx.Changed = true;
                     ctx.Extra = ctx.Source.Acquire();
                 }
@@ -5126,7 +5156,8 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
             [](void* opaque, ECacheHookPoint point, TCacheItem) noexcept {
                 auto& ctx = *static_cast<TContext*>(opaque);
                 if (point == ECacheHookPoint::BeforeLookupItemAcquire
-                                  && !ctx.Replaced) {
+                    && !ctx.Replaced)
+                {
                     ctx.Replaced = true;
                     Y_ABORT_UNLESS(
                         TCacheTestAccess::RelocatePage(ctx.Cache, ctx.Item));
@@ -5161,7 +5192,8 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         TVector<NTable::NPage::TPageLocation> pages;
         for (ui64 offset = 100;
              pages.size() < fixture.Cache->TargetHandleCount() - TTestCache::RequestHandleOverhead;
-             ++offset) {
+             ++offset)
+        {
             pages.push_back(MakePageLocation(offset, 16));
         }
         const TCacheHandleRequirement requirement{ main->Id(), pages };
@@ -5223,7 +5255,8 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         TVector<NTable::NPage::TPageLocation> pages;
         for (ui64 offset = 100;
              pages.size() < fixture.Cache->TargetHandleCount() - TTestCache::RequestHandleOverhead;
-             ++offset) {
+             ++offset)
+        {
             pages.push_back(MakePageLocation(offset, 16));
         }
         const TCacheHandleRequirement requirement{ id, pages };
@@ -5284,7 +5317,8 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
             [](void* opaque, ECacheHookPoint point, TCacheItem) noexcept {
                 auto& ctx = *static_cast<TContext*>(opaque);
                 if (point == ECacheHookPoint::BeforeTableItemValidation
-                                  && !ctx.Changed) {
+                    && !ctx.Changed)
+                {
                     ctx.Changed = true;
                     Y_ABORT_UNLESS(ctx.Cache.UpdateCurrentLimit(ctx.NewLimit));
                 }
@@ -6509,7 +6543,8 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
                 auto& ctx = *static_cast<TContext*>(ptr);
                 if (at == ECacheHookPoint::BeforeInMemoryRingPut
                     && item == ctx.Moving.CacheItem()
-                                  && !ctx.Filled) {
+                    && !ctx.Filled)
+                {
                     ctx.Filled = true;
                     Y_ABORT_UNLESS(
                         TCacheTestAccess::EvictFromHot(ctx.Cache, ctx.Resident));
@@ -6714,7 +6749,8 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
                 auto& ctx = *static_cast<TContext*>(ptr);
                 if (point != ECacheHookPoint::AfterColdRefAcquired
                     || item != ctx.Page.CacheItem()
-                                   || ctx.Visited) {
+                    || ctx.Visited)
+                {
                     return;
                 }
                 ctx.Visited = true;
@@ -7795,7 +7831,8 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         std::atomic<ui64> completedItem = 0;
 
         const auto addRequest = [&](TVector<TTestCachePageRequest>& requests,
-                                    const NTable::NPage::TPageLocation& location) {
+                                    const NTable::NPage::TPageLocation& location)
+        {
             requests.emplace_back(
                 location, new TTestPageFetchWaiter(completed, ready, completedItem));
         };
@@ -8012,7 +8049,8 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         UNIT_ASSERT(
             TCacheTestAccess::HandleState(*fixture.Cache, collection.Index()).IsTransitionField());
         for (ECacheMode mode :
-             { ECacheMode::Regular, ECacheMode::Sticky, ECacheMode::TryKeepInMemory }) {
+             { ECacheMode::Regular, ECacheMode::Sticky, ECacheMode::TryKeepInMemory })
+        {
             UNIT_ASSERT(!fixture.Cache->SetCollectionPagesCacheMode(collection, mode));
         }
         gate.Slots[0].Release();
@@ -8211,7 +8249,8 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
                         return;
                     }
                     if (at == ECacheHookPoint::AfterColdTicketClaim
-                                       && ++ctx.Claims == 1) {
+                        && ++ctx.Claims == 1)
+                    {
                         ctx.Structural = TCacheTestAccess::AcquireStructural(
                             ctx.Cache, ctx.Page.CacheItem());
                         Y_ABORT_UNLESS(ctx.Structural);
@@ -8346,7 +8385,8 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         UNIT_ASSERT(TCacheTestAccess::HandleState(cache, page.Index()).IsHot());
         UNIT_ASSERT(cache.SetCollectionPagesCacheMode(collection, ECacheMode::TryKeepInMemory));
         for (ui32 step = 0;
-             step < 4096 && TCacheTestAccess::HandleState(cache, page.Index()).IsHot(); ++step) {
+             step < 4096 && TCacheTestAccess::HandleState(cache, page.Index()).IsHot(); ++step)
+        {
             cache.BeginOperation().Eviction().ProcessHotAtMinimum();
         }
         const auto state = TCacheTestAccess::HandleState(cache, page.Index());
@@ -8565,7 +8605,8 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
                     auto& ctx = *static_cast<TContext*>(ptr);
                     if (at == ECacheHookPoint::BeforeReadyWaiters
                         && item == ctx.Original.CacheItem()
-                        && !ctx.Visited) {
+                        && !ctx.Visited)
+                    {
                         ctx.Visited = true;
                         if (ctx.Relocate) {
                             ctx.Moved = TCacheTestAccess::RelocatePage(ctx.Cache, ctx.Original);
@@ -8626,7 +8667,8 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
                     auto& ctx = *static_cast<TContext*>(ptr);
                     if (at == ECacheHookPoint::BeforeReadyWaiters
                         && item == ctx.Page.CacheItem()
-                                       && !ctx.Visited) {
+                        && !ctx.Visited)
+                    {
                         ctx.Visited = true;
                         if (ctx.Sticky) {
                             ctx.Changed = TCacheTestAccess::MakePageSticky(
@@ -8683,7 +8725,8 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
                 auto& ctx = *static_cast<TContext*>(ptr);
                 if (at == ECacheHookPoint::BeforeReadyReconcile
                     && item == ctx.Page.CacheItem()
-                                  && !ctx.Visited) {
+                    && !ctx.Visited)
+                {
                     ctx.Visited = true;
                     ctx.Moved = TCacheTestAccess::RelocatePage(ctx.Cache, ctx.Page);
                     Y_ABORT_UNLESS(ctx.Cache.SetCollectionPagesCacheMode(
@@ -8769,7 +8812,8 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
                     const auto& storage = op.View().Tiers[destination].HotStorage;
                     for (ui64 slot = 0; slot < storage.SlotCount; ++slot) {
                         if (storage.Slots[slot].load(std::memory_order_acquire)
-                            == page.CacheItem().Raw()) {
+                            == page.CacheItem().Raw())
+                        {
                             return true;
                         }
                     }
@@ -8912,7 +8956,8 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         for (ui32 step = 0; step < 4096
              && TCacheTestAccess::HandleState(*fixture.Cache, page.Index())
                     .IsHotInTier(ECacheTier::InMemory);
-             ++step) {
+             ++step)
+        {
             fixture.Cache->BeginOperation().Eviction().ProcessHotAtMinimum(ECacheTier::InMemory);
         }
         UNIT_ASSERT(
@@ -8925,7 +8970,8 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         for (ui32 step = 0; step < 4096
              && TCacheTestAccess::HandleState(*fixture.Cache, page.Index())
                     .IsHotInTier(ECacheTier::Regular);
-             ++step) {
+             ++step)
+        {
             fixture.Cache->BeginOperation().Eviction().ProcessHotAtMinimum();
         }
         UNIT_ASSERT(
@@ -8962,7 +9008,8 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
                 auto& ctx = *static_cast<TContext*>(ptr);
                 if (at == ECacheHookPoint::AfterTombstoneOwnerClaim
                     && item == ctx.Page.CacheItem()
-                                  && !ctx.Visited) {
+                    && !ctx.Visited)
+                {
                     ctx.Visited = true;
                     TTestCachePageRef result;
                     ctx.Acquired =
@@ -9143,7 +9190,8 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
                         auto& ctx = *static_cast<TContext*>(ptr);
                         if (point != ECacheHookPoint::BeforePendingFetchRefRelease
                             || item != ctx.Page.CacheItem()
-                                           || ctx.Publishing) {
+                            || ctx.Publishing)
+                        {
                             return;
                         }
                         ++ctx.Checks;
@@ -9264,13 +9312,15 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
             static void Invoke(void* context, ECacheHookPoint point, TCacheItem item) noexcept {
                 auto& self = *static_cast<TDrainHook*>(context);
                 if (point == ECacheHookPoint::AfterStickyPageListDetached
-                    && item == self.Collection.CacheItem()) {
+                    && item == self.Collection.CacheItem())
+                {
                     auto& slot =
                         self.Gate.Slots[&CurrentThreadHazard() == self.WaitingFinisher ? 1 : 0];
                     slot.TryInvoke(point, item);
                 }
                 if (point == ECacheHookPoint::AfterTombstoneOwnerClaim
-                    && item == self.Victim.CacheItem()) {
+                    && item == self.Victim.CacheItem())
+                {
                     // Fail before an early drain waits on its own Completing predecessor
                     Y_ABORT_UNLESS(
                         TCacheTestAccess::HandleState(self.Cache, self.Source.Index()).IsPending(),
@@ -9745,7 +9795,8 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
             [](void* context, ECacheHookPoint point, TCacheItem) noexcept {
                 auto& observation = *static_cast<TObservation*>(context);
                 if (point == ECacheHookPoint::BeforeCollectionRefAcquired
-                    && !observation.Replaced) {
+                    && !observation.Replaced)
+                {
                     observation.Replaced = true;
                     Y_ABORT_UNLESS(observation.Cache->EraseCollection(observation.Original));
                     TTestCacheCollectionRef duplicate;
@@ -9997,7 +10048,8 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
     }
     Y_UNIT_TEST(CollectionAttachRetriesHandleReferenceChanges) {
         for (EHandleState sourceState :
-             { EHandleState::Sticky, EHandleState::Hot, EHandleState::Cold }) {
+             { EHandleState::Sticky, EHandleState::Hot, EHandleState::Cold })
+        {
             TFixture fixture;
             const TCollectionLocation location{ .Id = TLogoBlobID(15, 17, 20) };
             TCollectionCacheItem collection;
@@ -11016,7 +11068,8 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
                 handle.State.store(state.WithFrequency(0).Raw(), std::memory_order_relaxed);
                 bool moved = false;
                 for (ui64 slot = 0;
-                     slot < newOp.View().Tiers[ECacheTier::Regular].HotStorage.SlotCount; ++slot) {
+                     slot < newOp.View().Tiers[ECacheTier::Regular].HotStorage.SlotCount; ++slot)
+                {
                     auto& word = newOp.View().Tiers[ECacheTier::Regular].HotStorage.Slots[slot];
                     if (word.load(std::memory_order_relaxed) == highPage.CacheItem().Raw()) {
                         const ui64 displaced =
@@ -11667,7 +11720,8 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
             Y_DEFER {
                 TSpaceMappingTestAccess::ClearHook(mapping);
                 if (transition.Phase() != ETransitionPhase::Idle
-                    && transition.Phase() != ETransitionPhase::AbandonedForShutdown) {
+                    && transition.Phase() != ETransitionPhase::AbandonedForShutdown)
+                {
                     TCacheTestAccess::AbandonTransition(*fixture.Cache, transition);
                 }
             };
@@ -11996,7 +12050,8 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
                      != fixture.ReservedCapacity.HandleCount()
                  || TCacheTestAccess::HardTransitionPhase(*fixture.Cache)
                      != ETransitionPhase::Idle);
-             ++step) {
+             ++step)
+        {
             UNIT_ASSERT_C(
                 fixture.Cache->RunMaintenance(),
                 TStringBuilder() << "growth stalled at step " << step);
@@ -12011,7 +12066,8 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
              && (TCacheTestAccess::HandleCount(*fixture.Cache) != fixture.Capacity.HandleCount()
                  || TCacheTestAccess::HardTransitionPhase(*fixture.Cache)
                      != ETransitionPhase::Idle);
-             ++step) {
+             ++step)
+        {
             UNIT_ASSERT_C(
                 fixture.Cache->RunMaintenance(),
                 TStringBuilder() << "shrink stalled at step " << step);
@@ -12038,7 +12094,8 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
              && (TCacheTestAccess::HandleCount(*fixture.Cache) != middle.HandleCount()
                  || TCacheTestAccess::HardTransitionPhase(*fixture.Cache)
                      != ETransitionPhase::Idle);
-             ++step) {
+             ++step)
+        {
             UNIT_ASSERT_C(
                 fixture.Cache->RunMaintenance(),
                 TStringBuilder() << "first growth step stalled at " << step);
@@ -12055,7 +12112,8 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
                      != fixture.ReservedCapacity.HandleCount()
                  || TCacheTestAccess::HardTransitionPhase(*fixture.Cache)
                      != ETransitionPhase::Idle);
-             ++step) {
+             ++step)
+        {
             UNIT_ASSERT_C(
                 fixture.Cache->RunMaintenance(),
                 TStringBuilder() << "second growth step stalled at " << step);
@@ -12076,7 +12134,8 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
             const TSpaceState state = TCacheTestAccess::CurrentSpaceState(*fixture.Space);
             if (TCacheTestAccess::HardTransitionPhase(*fixture.Cache) == ETransitionPhase::Migrate
                 && !state.Resizing()
-                && state.AddressBits() == target.AddressBits) {
+                && state.AddressBits() == target.AddressBits)
+            {
                 break;
             }
             UNIT_ASSERT_C(
@@ -12098,7 +12157,8 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
              && (TCacheTestAccess::HandleCount(*fixture.Cache) != target.HandleCount()
                  || TCacheTestAccess::HardTransitionPhase(*fixture.Cache)
                      != ETransitionPhase::Idle);
-             ++step) {
+             ++step)
+        {
             UNIT_ASSERT_C(
                 fixture.Cache->RunMaintenance(),
                 TStringBuilder() << "shrink completion stalled at " << step);
@@ -12173,7 +12233,8 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
                 const auto state = TCacheTestAccess::CurrentSpaceState(*Space);
                 if (TCacheTestAccess::HardTransitionPhase(*Cache) == ETransitionPhase::Migrate
                     && !state.Resizing()
-                    && state.AddressBits() == Target.AddressBits) {
+                    && state.AddressBits() == Target.AddressBits)
+                {
                     return;
                 }
                 UNIT_ASSERT_C(
@@ -12249,13 +12310,15 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
                 auto& ctx = *static_cast<TContext*>(ptr);
                 if (point != ECacheHookPoint::CollectionReleased
                     || item != ctx.Item.CacheItem()
-                    || !TCacheTestAccess::HandleState(ctx.Cache, item.Index()).IsStickyField()) {
+                    || !TCacheTestAccess::HandleState(ctx.Cache, item.Index()).IsStickyField())
+                {
                     return;
                 }
                 // Deliver the normal deferred actorless cleanup hint after the page set disappears
                 TTestCacheCollectionRef ref;
                 if (TCacheTestAccess::FindCollection(ctx.Cache, ctx.Registry, ctx.Id, ref)
-                    == ECacheCollectionLookupStatus::Hit) {
+                    == ECacheCollectionLookupStatus::Hit)
+                {
                     auto op = ctx.Cache.BeginOperation();
                     if (op.Collections().DetachReleased(ctx.Registry, ctx.Item.CacheItem())) {
                         ++ctx.Detached;
@@ -12470,7 +12533,8 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
             const TSpaceState state = TCacheTestAccess::CurrentSpaceState(*fixture.Space);
             if (TCacheTestAccess::HardTransitionPhase(*fixture.Cache) == ETransitionPhase::Migrate
                 && !state.Resizing()
-                && state.AddressBits() == target.AddressBits) {
+                && state.AddressBits() == target.AddressBits)
+            {
                 break;
             }
             UNIT_ASSERT_C(
@@ -12586,7 +12650,8 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
              && (TCacheTestAccess::HandleCount(*fixture.Cache) != target.HandleCount()
                  || TCacheTestAccess::HardTransitionPhase(*fixture.Cache)
                      != ETransitionPhase::Idle);
-             ++step) {
+             ++step)
+        {
             UNIT_ASSERT_C(
                 fixture.Cache->RunMaintenance(),
                 TStringBuilder() << "shrink completion stalled at " << step);
@@ -12682,7 +12747,8 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
             const TSpaceState state = TCacheTestAccess::CurrentSpaceState(*fixture.Space);
             if (TCacheTestAccess::HardTransitionPhase(*fixture.Cache) == ETransitionPhase::Migrate
                 && !state.Resizing()
-                && state.AddressBits() == target.AddressBits) {
+                && state.AddressBits() == target.AddressBits)
+            {
                 break;
             }
             UNIT_ASSERT_C(
@@ -12756,7 +12822,8 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
              && (TCacheTestAccess::HandleCount(*fixture.Cache) != target.HandleCount()
                  || TCacheTestAccess::HardTransitionPhase(*fixture.Cache)
                      != ETransitionPhase::Idle);
-             ++step) {
+             ++step)
+        {
             fixture.Cache->RunMaintenance();
         }
         UNIT_ASSERT_VALUES_EQUAL(
@@ -12824,7 +12891,8 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
             const TSpaceState state = TCacheTestAccess::CurrentSpaceState(*fixture.Space);
             if (TCacheTestAccess::HardTransitionPhase(*fixture.Cache) == ETransitionPhase::Migrate
                 && !state.Resizing()
-                && state.AddressBits() == target.AddressBits) {
+                && state.AddressBits() == target.AddressBits)
+            {
                 break;
             }
             UNIT_ASSERT_C(
@@ -12845,7 +12913,8 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         collectionRef.Drop();
         for (ui32 step = 0; step < 10000; ++step) {
             if (TCacheTestAccess::HandleState(*fixture.Cache, heldPage.Index()).IsReplaced()
-                && TCacheTestAccess::HandleState(*fixture.Cache, unheldPage.Index()).IsFree()) {
+                && TCacheTestAccess::HandleState(*fixture.Cache, unheldPage.Index()).IsFree())
+            {
                 break;
             }
             UNIT_ASSERT_C(
@@ -12862,7 +12931,8 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
              && (TCacheTestAccess::HandleCount(*fixture.Cache) != target.HandleCount()
                  || TCacheTestAccess::HardTransitionPhase(*fixture.Cache)
                      != ETransitionPhase::Idle);
-             ++step) {
+             ++step)
+        {
             fixture.Cache->RunMaintenance();
         }
         UNIT_ASSERT_VALUES_EQUAL(
@@ -13374,7 +13444,8 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
             [](void* ptr, ECacheHookPoint point, TCacheItem item) noexcept {
                 auto& ctx = *static_cast<TContext*>(ptr);
                 if (point == ECacheHookPoint::BeforeHotExchange
-                                   && item == ctx.Page) {
+                    && item == ctx.Page)
+                {
                     ctx.Visited = true;
                     ctx.Limit.store(HotLevelCount);
                 }
@@ -13796,8 +13867,11 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         }
     }
     Y_UNIT_TEST(StickyWithdrawalDuringCompletionUsesLiveRegularAdmission) {
-        for (auto point : { ECacheHookPoint::BeforePageReadyState,
-                            ECacheHookPoint::BeforeReadyStatePublication }) {
+        for (auto point : {
+            ECacheHookPoint::BeforePageReadyState,
+            ECacheHookPoint::BeforeReadyStatePublication,
+        })
+        {
             TFixture fixture;
             const TLogoBlobID id(95, 96, 120);
             const auto collection = AllocateCollection(*fixture.Cache, TCacheKey::Collection(id));
@@ -14095,7 +14169,8 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
                 auto& ctx = *static_cast<TContext*>(ptr);
                 if (point != ECacheHookPoint::BeforeColdEraseClaim
                     || item.Index() != ctx.Ticket.Index()
-                                   || ctx.Reused) {
+                    || ctx.Reused)
+                {
                     return;
                 }
                 ctx.Reused = true;
@@ -14519,7 +14594,8 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
             for (ui32 step = 0; step < 100
                  && (zeroPayload ? fixture.Cache->PayloadUsage() : fixture.Cache->RetainedBytes())
                      > target;
-                 ++step) {
+                 ++step)
+            {
                 fixture.Cache->EnforceCurrentLimit();
             }
             UNIT_ASSERT_LE(
@@ -14906,7 +14982,8 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         const ui64 hotSlots = TCacheTestAccess::EffectiveHotSlots(*fixture.Cache);
         for (ui32 step = 0;
              step < 1000 && TCacheTestAccess::EffectiveHotSlots(*fixture.Cache) == hotSlots;
-             ++step) {
+             ++step)
+        {
             fixture.Cache->EnforceCurrentLimit();
         }
         UNIT_ASSERT(TCacheTestAccess::EffectiveHotSlots(*fixture.Cache) < hotSlots);
@@ -15004,7 +15081,8 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
                 for (ui64 slot = 0; slot < spaceOp.EffectiveHotSlots(); ++slot) {
                     if (spaceOp.View().Tiers[ECacheTier::Regular].HotStorage.Slots[slot].load(
                             std::memory_order_acquire)
-                        == hot.CacheItem().Raw()) {
+                        == hot.CacheItem().Raw())
+                    {
                         return true;
                     }
                 }
@@ -15167,7 +15245,8 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
 
         page.Drop();
         for (ui32 step = 0;
-             step < 1000 && fixture.Cache->PayloadUsage() > fixture.Cache->CurrentLimit(); ++step) {
+             step < 1000 && fixture.Cache->PayloadUsage() > fixture.Cache->CurrentLimit(); ++step)
+        {
             UNIT_ASSERT_C(
                 fixture.Cache->EnforceCurrentLimit(),
                 TStringBuilder() << "policy stalled at step " << step);
@@ -15978,7 +16057,8 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
             [](void* context, ECacheHookPoint point, TCacheItem item) noexcept {
                 auto& observation = *static_cast<TObservation*>(context);
                 if (point == ECacheHookPoint::AfterBucketSplitOwnerCheck
-                                   && observation.CaptureLateHelper) {
+                    && observation.CaptureLateHelper)
+                {
                     observation.CaptureLateHelper = false;
                     *observation.LateHelper =
                         TCacheTestAccess::AcquireTombstoneHelper(
@@ -16534,7 +16614,8 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
                     if (pause.load(std::memory_order_acquire)) {
                         paused.fetch_add(1, std::memory_order_acq_rel);
                         while (pause.load(std::memory_order_acquire)
-                               && !stop.load(std::memory_order_acquire)) {
+                               && !stop.load(std::memory_order_acquire))
+                        {
                             std::this_thread::yield();
                         }
                         paused.fetch_sub(1, std::memory_order_acq_rel);
@@ -16549,7 +16630,8 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
                         PageCollection(stableKeys[index]), stableKeys[index].Word(1), ref);
                     if (status != ECacheResultStatus::Hit
                         || !ref
-                        || ref.CacheItem() != stablePages[index]) {
+                        || ref.CacheItem() != stablePages[index])
+                    {
                         fail(100 + static_cast<ui32>(status));
                     }
                     ref.Drop();
@@ -16576,7 +16658,8 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
                     }
                     paused.fetch_add(1, std::memory_order_acq_rel);
                     while (pause.load(std::memory_order_acquire)
-                           && !stop.load(std::memory_order_acquire)) {
+                           && !stop.load(std::memory_order_acquire))
+                    {
                         std::this_thread::yield();
                     }
                     paused.fetch_sub(1, std::memory_order_acq_rel);
@@ -16587,7 +16670,8 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
                 const ui32 end = begin + WriterKeyCount;
                 for (ui32 index = begin;
                      index < end && !failed.load(std::memory_order_acquire) && waitForResume();
-                     ++index) {
+                     ++index)
+                {
                     const TCacheKey& key = writerKeys[index];
                     TPageCacheItem page;
                     TTestCachePageRef hit;
@@ -16599,7 +16683,8 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
                         break;
                     }
                     if (!TCacheTestAccess::MakeReadyPage(
-                            *cache, page, MakePageData(page.Index()))) {
+                            *cache, page, MakePageData(page.Index())))
+                    {
                         fail(300);
                         break;
                     }
@@ -16609,7 +16694,8 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
                 for (ui32 attempt = 0; attempt < WriterLookupCount
                      && !failed.load(std::memory_order_acquire)
                      && waitForResume();
-                     ++attempt) {
+                     ++attempt)
+                {
                     random ^= random << 13;
                     random ^= random >> 7;
                     random ^= random << 17;
@@ -16622,7 +16708,8 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
                         EStickyState::None, duplicate, hit);
                     if (status != ECacheResultStatus::Hit
                         || !hit
-                        || hit.CacheItem() != writerPages[index]) {
+                        || hit.CacheItem() != writerPages[index])
+                    {
                         fail(400 + static_cast<ui32>(status));
                     }
                     hit.Drop();
@@ -16650,7 +16737,8 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
 
         for (ui32 cycle = 0;
              cycle < ResizeCycleCount && !ownerFailed && !failed.load(std::memory_order_acquire);
-             ++cycle) {
+             ++cycle)
+        {
             if (cycle != 0) {
                 pause.store(true, std::memory_order_release);
                 const TInstant pauseDeadline = TInstant::Now() + TDuration::Seconds(10);
@@ -16679,13 +16767,15 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
             constexpr ui32 MaxResizeSteps = 1 << 16;
             ui32 step = 0;
             while (TCacheTestAccess::CurrentSpaceState(*fixture.Space).Resizing()
-                   && step++ < MaxResizeSteps) {
+                   && step++ < MaxResizeSteps)
+            {
                 if (!TCacheTestAccess::AdvanceBucketResize(*fixture.Cache)) {
                     std::this_thread::yield();
                 }
             }
             if (TCacheTestAccess::CurrentSpaceState(*fixture.Space).Resizing()
-                || CurrentBucketCount(*fixture.Space) != CacheBucketCount(targetAddressBits)) {
+                || CurrentBucketCount(*fixture.Space) != CacheBucketCount(targetAddressBits))
+            {
                 ownerFailed = true;
                 if (TCacheTestAccess::CurrentSpaceState(*fixture.Space).Resizing()) {
                     const TBucketResizeState resize =
@@ -16718,7 +16808,8 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         const TInstant writersDeadline = TInstant::Now() + TDuration::Seconds(10);
         while (!ownerFailed
                && !failed.load(std::memory_order_acquire)
-               && writersDone.load(std::memory_order_acquire) != WriterCount) {
+               && writersDone.load(std::memory_order_acquire) != WriterCount)
+        {
             if (TInstant::Now() >= writersDeadline) {
                 ownerFailed = true;
                 ownerError = "writers did not finish";
@@ -16734,7 +16825,8 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
 
         for (ui32 step = 0;
              TCacheTestAccess::CurrentSpaceState(*fixture.Space).Resizing() && step < (1 << 16);
-             ++step) {
+             ++step)
+        {
             TCacheTestAccess::AdvanceBucketResize(*fixture.Cache);
         }
         UNIT_ASSERT_C(!ownerFailed, ownerError);
@@ -16981,7 +17073,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
                 const auto collection = CreateModeCollection(
                     cache, fixture.Registry, TLogoBlobID(19, 20, 21),
                     sourceTier == ECacheTier::InMemory ? ECacheMode::TryKeepInMemory
-                                                   : ECacheMode::Regular);
+                                                       : ECacheMode::Regular);
                 TTestCachePageRef initialOwner;
                 const auto page =
                     InsertOwnedSizedPage(cache, collection, 1, size, 's', initialOwner);
@@ -17015,8 +17107,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
                 UNIT_ASSERT(!promoted);
                 UNIT_ASSERT_VALUES_EQUAL(
                     TCacheTestAccess::StickyPageListHead(cache, collection), 0);
-                const auto finalTier =
-                    mode == ECacheMode::TryKeepInMemory ? ECacheTier::InMemory
+                const auto finalTier = mode == ECacheMode::TryKeepInMemory ? ECacheTier::InMemory
                                                                            : ECacheTier::Regular;
                 UNIT_ASSERT(
                     TCacheTestAccess::HandleState(cache, page.Index()).IsHotInTier(finalTier));
@@ -17036,7 +17127,8 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
                 for (ui32 step = 0; step < 1024
                      && TCacheTestAccess::HandleState(cache, page.Index())
                             .IsHotInTier(ECacheTier::InMemory);
-                     ++step) {
+                     ++step)
+                {
                     cache.BeginOperation().Eviction().ProcessHotAtMinimum(ECacheTier::InMemory);
                 }
                 UNIT_ASSERT(
@@ -18384,7 +18476,8 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         TVector<ui32> pages;
         {
             for (ui64 offset = 0; offset <= TCacheTestAccess::EffectiveHotSlots(*fixture.Cache);
-                 ++offset) {
+                 ++offset)
+            {
                 const auto key = TCacheKey::Page(token, offset);
                 const auto page = AllocatePage(*fixture.Cache, key, 4096);
                 UNIT_ASSERT(page);
@@ -18709,7 +18802,8 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
             });
 
         for (const auto* target :
-             { &fixture.ReservedCapacity, &fixture.Capacity, &fixture.ReservedCapacity }) {
+             { &fixture.ReservedCapacity, &fixture.Capacity, &fixture.ReservedCapacity })
+        {
             TTransition transition;
             UNIT_ASSERT(
                 TCacheTestAccess::PrepareTransition(*fixture.Cache, *target, transition)

@@ -124,7 +124,8 @@ public:
 
         PagesSize += location.Size;
         if (auto cacheOp = TCache::Get().BeginOperation();
-            auto cached = info->TryGetPage(cacheOp, location)) {
+            auto cached = info->TryGetPage(cacheOp, location))
+        {
             return PageTracker.ProvidePage(std::move(cached));
         }
 
@@ -145,8 +146,8 @@ public:
         ResourcesReady = false;
         auto request = MakeHolder<NSharedCache::TEvRequest>(
             NSharedCache::EPriority::Bkgr, info->PageCollection(),
-            TVector<TPageLocation>{ location });
-        request->WaitPad = RequestPad;
+            TVector<TPageLocation>{ location }, 0,
+            NSharedCache::TEvRequest::TOptions{ .WaitPad = RequestPad });
         host.Send(MakeSharedPageCacheId(), request.Release());
 
         host.Interrupt();
@@ -259,7 +260,8 @@ private:
         const auto& cache = TCache::Get();
         if (RequestWorkingSet.TotalBytes > cache.CurrentLimit()
             || RequestWorkingSet.Pages + RetainedCollections.size()
-                > cache.TargetHandleCount() - 2) {
+                > cache.TargetHandleCount() - 2)
+        {
             host.FailWorkingSet();
         }
     }

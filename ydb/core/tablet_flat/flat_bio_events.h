@@ -23,22 +23,30 @@ namespace NBlockIO {
     };
 
     struct TEvFetch : public TEventLocal<TEvFetch, ui32(EEv::Fetch)> {
-        TEvFetch(EPriority priority, TIntrusiveConstPtr<NPageCollection::IPageCollection> pageCollection,
-            TVector<TPageLocation> pages, ui64 cookie)
+        TEvFetch(
+                EPriority priority,
+                TIntrusiveConstPtr<NPageCollection::IPageCollection> pageCollection,
+                TVector<TPageLocation> pages,
+                ui64 cookie,
+                NWilson::TTraceId traceId = {},
+                bool accountMetadata = false)
             : Priority(priority)
             , PageCollection(std::move(pageCollection))
             , Pages(std::move(pages))
+            , TraceId(std::move(traceId))
             , Cookie(cookie)
-        {
-        }
+            , AccountMetadata(accountMetadata)
+        {}
 
         TEvFetch(
                 EPriority priority,
                 TIntrusiveConstPtr<NPageCollection::IPageCollection> pageCollection,
                 TVector<NSharedCache::TPageFetch> pendingPages,
-            ui64 cookie)
+                ui64 cookie,
+                NWilson::TTraceId traceId = {})
             : Priority(priority)
             , PageCollection(std::move(pageCollection))
+            , TraceId(std::move(traceId))
             , Cookie(cookie)
             , PendingPages(std::move(pendingPages))
         {}
@@ -61,13 +69,20 @@ namespace NBlockIO {
 
         ~TEvData() override;
 
-        TEvData(EStatus status, TIntrusiveConstPtr<NPageCollection::IPageCollection> pageCollection, ui64 cookie)
+        TEvData(
+                EStatus status,
+                TIntrusiveConstPtr<NPageCollection::IPageCollection> pageCollection,
+                ui64 cookie,
+                TVector<NPageCollection::TLoadedPageData> pages = {},
+                TVector<NSharedCache::TPageFetch> pendingPages = {},
+                NSharedCache::TCachePendingBuffers pendingBuffers = {})
             : Status(status)
             , PageCollection(std::move(pageCollection))
+            , PendingPages(std::move(pendingPages))
+            , Pages(std::move(pages))
+            , PendingBuffers(std::move(pendingBuffers))
             , Cookie(cookie)
-        {
-
-        }
+        {}
 
         void Describe(IOutputStream &out) const
         {

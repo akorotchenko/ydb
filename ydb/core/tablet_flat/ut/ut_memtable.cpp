@@ -19,8 +19,7 @@ namespace {
 using TCheckIter = NTest::TChecker<NTest::TWrapMemtable, TIntrusiveConstPtr<TMemTable>>;
 using TCheckReverseIter = NTest::TChecker<NTest::TWrapReverseMemtable, TIntrusiveConstPtr<TMemTable>>;
 
-Y_UNIT_TEST_SUITE_F(Memtable, ::NKikimr::NTable::NTest::TTableCacheTest)
-{
+Y_UNIT_TEST_SUITE_F(Memtable, ::NKikimr::NTable::NTest::TTableCacheTest) {
     using namespace NTest;
 
     TIntrusiveConstPtr<TRowScheme> BasicRowLayout()

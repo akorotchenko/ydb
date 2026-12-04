@@ -298,7 +298,8 @@ public:
         if (lockFree && !memoryLimit) {
             auto& cache = NSharedCache::TCache::Get();
             for (ui32 step = 0;
-                 step < 400 && (cache.HotPages() != 0 || cache.ColdRingEntries() != 0); ++step) {
+                 step < 400 && (cache.HotPages() != 0 || cache.ColdRingEntries() != 0); ++step)
+            {
                 TWaitForFirstEvent<TKikimrEvents::TEvWakeup> maintenance(Env);
                 Env.Send(
                     NSharedCache::MakeSharedPageCacheId(), TActorId{},

@@ -208,7 +208,8 @@ public:
 
     template <class TCallback>
     static bool
-    PrepareReceiver(TCacheSpace& space, TTransition& transition, TCallback& callback) noexcept {
+    PrepareReceiver(TCacheSpace& space, TTransition& transition, TCallback& callback) noexcept
+    {
         return space.PrepareReceiverWithHook(
             transition,
             {
@@ -796,8 +797,13 @@ Y_UNIT_TEST_SUITE(TCacheTierStorageTest) {
         using EStep = TSpaceMappingTestAccess::EStep;
         const auto small = PairedCapacity(15);
         const auto large = PairedCapacity(16);
-        for (auto failure : { ESpaceMap::RegularHot, ESpaceMap::RegularCold, ESpaceMap::InMemoryHot,
-                              ESpaceMap::InMemoryCold }) {
+        for (auto failure : {
+            ESpaceMap::RegularHot,
+            ESpaceMap::RegularCold,
+            ESpaceMap::InMemoryHot,
+            ESpaceMap::InMemoryCold,
+        })
+        {
             for (bool initialize : { false, true }) {
                 auto [threads, space] = TCacheThreadTestAccess::MakeSpace(small, large, 2);
                 UNIT_ASSERT(space);
@@ -854,8 +860,13 @@ Y_UNIT_TEST_SUITE(TCacheTierStorageTest) {
     Y_UNIT_TEST(PairedReleaseRetriesEveryRing) {
         const auto small = PairedCapacity(15);
         const auto large = PairedCapacity(16);
-        for (auto failure : { ESpaceMap::RegularHot, ESpaceMap::RegularCold, ESpaceMap::InMemoryHot,
-                              ESpaceMap::InMemoryCold }) {
+        for (auto failure : {
+            ESpaceMap::RegularHot,
+            ESpaceMap::RegularCold,
+            ESpaceMap::InMemoryHot,
+            ESpaceMap::InMemoryCold,
+        })
+        {
             auto [threads, space] = TCacheThreadTestAccess::MakeSpace(large, large, 2);
             UNIT_ASSERT(space);
             TTransition transition;
@@ -1299,10 +1310,15 @@ Y_UNIT_TEST_SUITE(TCacheTierStorageTest) {
         TCacheCapacityConfig large;
         UNIT_ASSERT(TryCalculateCacheFootprint(5, 4096, 0, 1, small));
         UNIT_ASSERT(TryCalculateCacheFootprint(6, 4096, 0, 1, large));
-        const std::array stages{ ESpaceMap::Handles,     ESpaceMap::Buckets, ESpaceMap::RegularHot,
-                                 ESpaceMap::RegularCold,
-                                 ESpaceMap::InMemoryHot, ESpaceMap::InMemoryCold,
-                                 ESpaceMap::Free };
+        const std::array stages{
+            ESpaceMap::Handles,
+            ESpaceMap::Buckets,
+            ESpaceMap::RegularHot,
+            ESpaceMap::RegularCold,
+            ESpaceMap::InMemoryHot,
+            ESpaceMap::InMemoryCold,
+            ESpaceMap::Free,
+        };
         for (ui32 failure = 0; failure < stages.size(); ++failure) {
             auto [threads, space] = TCacheThreadTestAccess::MakeSpace(small, large, 1);
             UNIT_ASSERT(space);
@@ -1362,8 +1378,13 @@ Y_UNIT_TEST_SUITE(TCacheTierStorageTest) {
                 TCacheTierCapacity{ hot - hot / 2, cold - cold / 2 },
             };
         }
-        for (auto failure : { ESpaceMap::RegularHot, ESpaceMap::RegularCold, ESpaceMap::InMemoryHot,
-                              ESpaceMap::InMemoryCold }) {
+        for (auto failure : {
+            ESpaceMap::RegularHot,
+            ESpaceMap::RegularCold,
+            ESpaceMap::InMemoryHot,
+            ESpaceMap::InMemoryCold,
+        })
+        {
             auto [threads, space] = TCacheThreadTestAccess::MakeSpace(large, large, 1);
             UNIT_ASSERT(space);
             TTransition transition;
@@ -2139,7 +2160,8 @@ Y_UNIT_TEST_SUITE(TCacheSpaceTest) {
                 ++coldCleared[tier];
                 if (replaceInMemoryPrefix
                     && tier == ECacheTier::InMemory
-                    && raw == tailCold.Raw()) {
+                    && raw == tailCold.Raw())
+                {
                     ring.ColdStorage.Slots[small.Tiers[tier].ColdSlots - 1].store(
                         replacementCold.Raw());
                 }

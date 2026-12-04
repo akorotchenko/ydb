@@ -241,7 +241,8 @@ namespace NOps {
                 if (ev->Sender != Owner
                     || Loader.MetadataReady()
                     || slot >= RawMetadata.size()
-                    || !RawMetadata[slot]) {
+                    || !RawMetadata[slot])
+                {
                     return;
                 }
                 try {
@@ -642,8 +643,7 @@ namespace NOps {
             }
         }
 
-        void Handle(NBlockIO::TEvStat::TPtr& ev)
-        {
+        void Handle(NBlockIO::TEvStat::TPtr& ev) {
             ev->Rewrite(ev->GetTypeRewrite(), Owner);
             TActivationContext::Send(ev.Release());
         }
