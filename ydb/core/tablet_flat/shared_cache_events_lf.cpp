@@ -65,7 +65,7 @@ TPageRequestCompletion::TPageRequestCompletion(TPageRequestCompletionParams&& pa
     , PageCollection_(
           params.Collection ? params.Collection->PageCollection()
                             : std::move(params.PageCollection))
-    , Collection_(std::move(params.Collection))
+    , CollectionItem_(params.Collection ? params.Collection.CacheItem() : TCollectionCacheItem{})
     , Locations_(std::move(params.Pages))
     , ReadyPages_(Locations_.empty() ? nullptr : new std::atomic<ui64>[Locations_.size()])
     , WaitPad_(std::move(params.WaitPad))
@@ -91,16 +91,17 @@ TPageRequestCompletion::~TPageRequestCompletion() {
     ReleasePages();
 }
 
-bool TPageRequestCompletion::BindCollection(TCacheCollectionRef collection) noexcept {
+bool TPageRequestCompletion::BindCollection(TCacheCollectionConstRef collection) noexcept {
     Y_DEBUG_ABORT_UNLESS(collection);
-    if (Collection_) {
-        return Collection_.CacheItem() == collection.CacheItem();
+    if (CollectionItem_) {
+        return CollectionItem_ == collection.CacheItem();
     }
-    if (collection->Id() != PageCollection_->Label()) {
+    const auto& canonical = collection->PageCollection();
+    if (canonical->Label() != PageCollection_->Label()) {
         return false;
     }
-    auto descriptor = collection->PageCollection();
-    Collection_ = std::move(collection);
+    auto descriptor = canonical;
+    CollectionItem_ = collection.CacheItem();
     // The old input is released after both canonical fields have been initialized
     PageCollection_.Swap(descriptor);
     return true;

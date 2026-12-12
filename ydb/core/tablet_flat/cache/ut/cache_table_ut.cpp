@@ -1831,6 +1831,52 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         }
     }
 
+    Y_UNIT_TEST(ActorCollectionAdmissionBorrowsAttachedCollection) {
+        TFixture fixture;
+        auto& cache = *fixture.Cache;
+        const auto source =
+            MakeIntrusiveConst<TTestPageCollection>(TLogoBlobID(295, 297, 7), size_t{ 0 });
+        TTestCacheCollectionRef owner;
+        auto* collection = cache.TryAdmitCollectionForActor(source, owner);
+        UNIT_ASSERT(owner && collection == owner.Get());
+        const auto item = owner.CacheItem();
+        owner.Drop();
+        UNIT_ASSERT_VALUES_EQUAL(TCacheTestAccess::HandleState(cache, item.Index()).Refs(), 0);
+
+        struct TObservation {
+            TCollectionCacheItem Item;
+            ui32 Probes = 0;
+            ui32 LastReleases = 0;
+        } observation{ item };
+
+        TTestTraits hooks{
+            &observation,
+            [](void* context, ECacheHookPoint point, TCacheItem item) noexcept {
+                auto& state = *static_cast<TObservation*>(context);
+                if (item != state.Item.CacheItem()) {
+                    return;
+                }
+                if (point == ECacheHookPoint::BeforeTableItemValidation) {
+                    ++state.Probes;
+                } else if (point == ECacheHookPoint::BeforeLastCollectionRefRelease) {
+                    ++state.LastReleases;
+                }
+            },
+        };
+        {
+            TCacheHookGuard guard(cache, hooks);
+            UNIT_ASSERT(cache.TryAdmitCollectionForActor(source, owner) == collection);
+            UNIT_ASSERT(!owner);
+            UNIT_ASSERT_VALUES_EQUAL(observation.Probes, 1);
+            UNIT_ASSERT_VALUES_EQUAL(observation.LastReleases, 0);
+            UNIT_ASSERT_VALUES_EQUAL(TCacheTestAccess::HandleState(cache, item.Index()).Refs(), 0);
+        }
+
+        UNIT_ASSERT(cache.DetachCollection(item));
+        UNIT_ASSERT(cache.TryAdmitCollectionForActor(source, owner) == collection);
+        UNIT_ASSERT(owner && owner.CacheItem() == item);
+    }
+
     Y_UNIT_TEST(OperationCollectionAdmissionRetriesConcurrentPublication) {
         TFixture fixture;
         auto& cache = *fixture.Cache;

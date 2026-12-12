@@ -946,9 +946,11 @@ private:
     template <class TTraits>
     friend class TCacheCollectionRefImpl;
     template <class TTraits>
+    friend class TCacheCollectionConstRefImpl;
+    template <class TTraits>
     friend class TCacheItems;
 
-    // The caller owns a handle reference or page attachment protecting this physical handle
+    // The caller holds a reference or relies on an attachment protecting this physical handle
     Y_FORCE_INLINE THandle& OwnedHandle(TCacheItem item) noexcept {
         Y_DEBUG_ABORT_UNLESS(
             Handles_ && !item.IsNull() && item.Index() < ReservedCapacity_.HandleCount());

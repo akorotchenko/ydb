@@ -291,6 +291,11 @@ public:
         TCollectionCacheItem& inserted,
         TCacheCollectionRefImpl<TTraits>& hit);
 
+    // The caller serializes detachment. Success borrows an attached collection or sets owner.
+    TCollection* TryAdmitCollectionForActor(
+        const TIntrusiveConstPtr<NPageCollection::IPageCollection>& collection,
+        TCacheCollectionRefImpl<TTraits>& owner);
+
     Y_FORCE_INLINE bool ReclaimCold() noexcept {
         auto cacheOp = BeginOperation();
         return cacheOp.Eviction().ReclaimCold()
@@ -630,6 +635,7 @@ private:
     friend class TCachePageConstRefImpl<TTraits>;
     friend class TPageFetchImpl<TTraits>;
     friend class TCacheCollectionRefImpl<TTraits>;
+    friend class TCacheCollectionConstRefImpl<TTraits>;
     friend class TCachePageFetches<TTraits>;
     friend class TCacheCollections<TTraits>;
     friend class TCacheEviction<TTraits>;
@@ -714,6 +720,12 @@ private:
 
         const TIntrusiveConstPtr<NPageCollection::IPageCollection>& PageCollection;
         THolder<TCollection>& Value;
+    };
+
+    struct TActorCollectionCandidate : TCollectionValueCandidate {
+        using TCollectionValueCandidate::TCollectionValueCandidate;
+
+        TCollection* Borrowed = nullptr;
     };
 
     template <bool IsPage>
@@ -945,6 +957,11 @@ private:
     bool PrepareCandidate(TSpaceOperation& spaceOp, TPageInsertCandidate& candidate) noexcept;
     bool PrepareCandidate(TSpaceOperation& spaceOp, TCollectionInsertCandidate& candidate) noexcept;
     bool PrepareCandidate(TSpaceOperation& spaceOp, TCollectionValueCandidate& candidate);
+
+    Y_FORCE_INLINE bool TryBorrowAttachedCollection(
+        TSpaceOperation& spaceOp,
+        TActorCollectionCandidate& candidate,
+        const NDetail::TFoundItem& found) noexcept;
 
     template <bool IsPage>
     bool PrepareCandidate(TSpaceOperation&, TCacheKeyedItem<IsPage>& candidate) noexcept {

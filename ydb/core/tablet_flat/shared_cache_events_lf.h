@@ -334,7 +334,7 @@ struct TPageRequestCompletionParams {
     ui64 EventCookie = 0;
     ui64 ExecutorGeneration = 0;
     ui64 RequestId = 0;
-    TCacheCollectionRef Collection;
+    TCacheCollectionConstRef Collection;
     TIntrusiveConstPtr<NPageCollection::IPageCollection> PageCollection;
     NKikimrProto::EReplyStatus Status = NKikimrProto::OK;
     TVector<TPageLocation> Pages;
@@ -364,7 +364,7 @@ public:
     ~TPageRequestCompletion() override;
 
     // Cache actor only; bind once before publishing any page waiter
-    bool BindCollection(TCacheCollectionRef collection) noexcept;
+    bool BindCollection(TCacheCollectionConstRef collection) noexcept;
     void Complete(ui32 index, TCachePageRef page, EPageFetchCompletion completion) noexcept;
     void Fail() noexcept;
     void Cancel(EReplyMode replyMode = EReplyMode::AfterPages) noexcept;
@@ -401,8 +401,8 @@ public:
         return PageCollection_;
     }
 
-    const TCacheCollectionRef& Collection() const noexcept {
-        return Collection_;
+    TCollectionCacheItem CollectionItem() const noexcept {
+        return CollectionItem_;
     }
 
 private:
@@ -441,7 +441,7 @@ private:
     const ui64 RequestId_;
     // A failure callback can reply without the cache TLS context
     TIntrusiveConstPtr<NPageCollection::IPageCollection> PageCollection_;
-    TCacheCollectionRef Collection_;
+    TCollectionCacheItem CollectionItem_;
     TVector<TPageLocation> Locations_;
     // Slots own owned page words until taken or permanently closed; callbacks keep the array alive
     TArrayHolder<std::atomic<ui64>> ReadyPages_;

@@ -2487,14 +2487,16 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
             .Pages = { _P(0) },
             .Cookie = 97,
         });
-        UNIT_ASSERT(!completion->Collection());
+        UNIT_ASSERT(!completion->CollectionItem());
         UNIT_ASSERT_VALUES_EQUAL(cache.StorageBytes(), 0);
         TIntrusiveConstPtr<TPageCollectionMock> descriptor =
             MakeIntrusive<TPageCollectionMock>(ui64{ 12 }, ui32{ 1 }, TSharedData{}, ui64{ 13 });
         auto canonical = NTable::NTest::AdmitCollection(cache, descriptor);
         UNIT_ASSERT_VALUES_EQUAL(cache.StorageBytes(), 13);
-        UNIT_ASSERT(completion->BindCollection(canonical.Acquire()));
-        UNIT_ASSERT(completion->Collection().CacheItem() == canonical.CacheItem());
+        const auto borrowed = canonical.Borrow();
+        UNIT_ASSERT(completion->BindCollection(borrowed));
+        UNIT_ASSERT(completion->CollectionItem() == canonical.CacheItem());
+        UNIT_ASSERT(canonical.IsSoleReference());
         UNIT_ASSERT_VALUES_EQUAL(completion->PageCollection().Get(), descriptor.Get());
         UNIT_ASSERT_VALUES_EQUAL(cache.StorageBytes(), 13);
         seed.Reset();
@@ -2503,8 +2505,8 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
             cache,
             TIntrusiveConstPtr<TPageCollectionMock>(
                 MakeIntrusive<TPageCollectionMock>(ui64{ 13 }, ui32{ 1 })));
-        UNIT_ASSERT(!completion->BindCollection(std::move(other)));
-        UNIT_ASSERT(completion->Collection().CacheItem() == canonical.CacheItem());
+        UNIT_ASSERT(!completion->BindCollection(other.Borrow()));
+        UNIT_ASSERT(completion->CollectionItem() == canonical.CacheItem());
         completion->Cancel(TPageRequestCompletion::EReplyMode::Now);
         sharedCache.CheckResults({ TFetch{ 97, descriptor, {} } }, NKikimrProto::RACE);
     }
@@ -2833,8 +2835,12 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
     }
 
     Y_UNIT_TEST(CoreInMemoryIgnoresEvictionFromRecreatedCollection) {
-        TSharedPageCacheMock sharedCache;
+        auto config = TSharedPageCacheMock::DefaultConfig();
+        config.SetMemoryLimit(128_MB);
+        config.SetScanQueueInFlyLimit(1_MB);
+        TSharedPageCacheMock sharedCache(config);
         sharedCache.Collection1 = MakeIntrusiveConst<TPageCollectionMock>(1ul, 1u);
+        sharedCache.Collection2 = MakeIntrusiveConst<TPageCollectionMock>(2ul, 1u);
         TBlockEvents<TEvAttached> attached(sharedCache.Runtime);
         sharedCache.Attach(
             sharedCache.Sender1, sharedCache.Collection1, ECacheMode::TryKeepInMemory, {}, true);
@@ -2853,11 +2859,38 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
         sharedCache.Runtime.WaitFor("new core attach", [&] {
             return !attached.empty();
         });
-        UNIT_ASSERT(attached.front()->Get()->CacheItem != oldItem);
+        const auto newItem = attached.front()->Get()->CacheItem;
+        UNIT_ASSERT(newItem != oldItem);
         sharedCache.Send(
             sharedCache.Sender1,
             new TEvInMemoryPageEvicted(sharedCache.Collection1->Label(), oldItem, 1, _P(0)));
+
+        TCacheCollectionRef current;
+        UNIT_ASSERT(
+            core->Find(sharedCache.Collection1->Label(), current) == ECacheResultStatus::Hit);
+        UNIT_ASSERT(current.CacheItem() == newItem);
+        UNIT_ASSERT(current->GetCacheMode() == ECacheMode::TryKeepInMemory);
+        const auto generation = current->InMemoryGeneration();
+        current.Drop();
+
+        attached.clear();
+        sharedCache.Attach(
+            sharedCache.Sender2, sharedCache.Collection2, ECacheMode::TryKeepInMemory, {}, true);
+        sharedCache.Runtime.WaitFor("second collection attach", [&] {
+            return !attached.empty();
+        });
+        sharedCache.Send(
+            sharedCache.Sender2,
+            new TEvInMemoryPageEvicted(
+                sharedCache.Collection2->Label(), newItem, generation, _P(0)));
         sharedCache.CheckFetches({});
+
+        const auto secondItem = attached.front()->Get()->CacheItem;
+        sharedCache.Send(
+            sharedCache.Sender2,
+            new TEvInMemoryPageEvicted(sharedCache.Collection2->Label(), secondItem, 1, _P(0)));
+        sharedCache.CheckFetches({ TFetch{ 10, sharedCache.Collection2, { _P(0) } } });
+        sharedCache.Provide(sharedCache.Collection2, { _P(0) }, CORE_FETCH_COOKIE);
     }
 
     Y_UNIT_TEST(CoreInMemoryWalkPreloadsPagesThroughCore) {
@@ -2967,8 +3000,7 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
                 .EventCookie = 17,
                 .ExecutorGeneration = 19,
                 .RequestId = 23,
-                .Collection =
-                    NTable::NTest::AdmitCollection(TCache::Get(), sharedCache.Collection1),
+                .PageCollection = sharedCache.Collection1,
                 .Pages = locations,
                 .Cookie = 29,
             });
@@ -3023,7 +3055,7 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
         auto completion = MakeIntrusive<TPageRequestCompletion>(TPageRequestCompletionParams{
             .ActorSystem = sharedCache.Runtime.GetActorSystem(0),
             .ReplyTo = sharedCache.Sender1,
-            .Collection = NTable::NTest::AdmitCollection(cache, sharedCache.Collection1),
+            .PageCollection = sharedCache.Collection1,
             .Pages = { _P(0) },
             .Cookie = 94,
         });
@@ -3087,7 +3119,7 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
         auto completion = MakeIntrusive<TPageRequestCompletion>(TPageRequestCompletionParams{
             .ActorSystem = sharedCache.Runtime.GetActorSystem(0),
             .ReplyTo = sharedCache.Sender1,
-            .Collection = NTable::NTest::AdmitCollection(cache, sharedCache.Collection1),
+            .PageCollection = sharedCache.Collection1,
             .Pages = { _P(0) },
             .WaitPad = waitPad,
             .Cookie = 95,
@@ -3121,7 +3153,7 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
         auto completion = MakeIntrusive<TPageRequestCompletion>(TPageRequestCompletionParams{
             .ActorSystem = sharedCache.Runtime.GetActorSystem(0),
             .ReplyTo = sharedCache.Sender1,
-            .Collection = NTable::NTest::AdmitCollection(TCache::Get(), sharedCache.Collection1),
+            .PageCollection = sharedCache.Collection1,
             .Pages = { _P(0), _P(1) },
             .Cookie = 96,
         });
@@ -3138,7 +3170,7 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
         auto completion = MakeIntrusive<TPageRequestCompletion>(TPageRequestCompletionParams{
             .ActorSystem = sharedCache.Runtime.GetActorSystem(0),
             .ReplyTo = sharedCache.Sender1,
-            .Collection = NTable::NTest::AdmitCollection(TCache::Get(), sharedCache.Collection1),
+            .PageCollection = sharedCache.Collection1,
             .Pages = { _P(0) },
             .Cookie = 97,
         });
@@ -3157,7 +3189,7 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
         auto completion = MakeIntrusive<TPageRequestCompletion>(TPageRequestCompletionParams{
             .ActorSystem = sharedCache.Runtime.GetActorSystem(0),
             .ReplyTo = sharedCache.Sender1,
-            .Collection = NTable::NTest::AdmitCollection(TCache::Get(), sharedCache.Collection1),
+            .PageCollection = sharedCache.Collection1,
             .Pages = { _P(0), _P(1) },
             .Cookie = 101,
         });
@@ -3176,7 +3208,7 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
         auto completion = MakeIntrusive<TPageRequestCompletion>(TPageRequestCompletionParams{
             .ActorSystem = sharedCache.Runtime.GetActorSystem(0),
             .ReplyTo = sharedCache.Sender1,
-            .Collection = NTable::NTest::AdmitCollection(TCache::Get(), sharedCache.Collection1),
+            .PageCollection = sharedCache.Collection1,
             .Pages = { _P(0) },
         });
         completion->Cancel();
@@ -3199,7 +3231,7 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
         auto completion = MakeIntrusive<TPageRequestCompletion>(TPageRequestCompletionParams{
             .ActorSystem = sharedCache.Runtime.GetActorSystem(0),
             .ReplyTo = sharedCache.Sender1,
-            .Collection = NTable::NTest::AdmitCollection(TCache::Get(), sharedCache.Collection1),
+            .PageCollection = sharedCache.Collection1,
             .Pages = { _P(0) },
         });
         TPageRequestCompletionTestAccess::AfterFailureClaim(*completion, [&] {
@@ -3228,7 +3260,7 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
         auto completion = MakeIntrusive<TPageRequestCompletion>(TPageRequestCompletionParams{
             .ActorSystem = sharedCache.Runtime.GetActorSystem(0),
             .ReplyTo = sharedCache.Sender1,
-            .Collection = NTable::NTest::AdmitCollection(cache, sharedCache.Collection1),
+            .PageCollection = sharedCache.Collection1,
             .Pages = { _P(0), _P(0) },
             .Cookie = 98,
         });
@@ -3291,7 +3323,7 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
         auto completion = MakeIntrusive<TPageRequestCompletion>(TPageRequestCompletionParams{
             .ActorSystem = sharedCache.Runtime.GetActorSystem(0),
             .ReplyTo = sharedCache.Sender1,
-            .Collection = NTable::NTest::AdmitCollection(cache, sharedCache.Collection1),
+            .PageCollection = sharedCache.Collection1,
             .Pages = { _P(0), _P(1) },
         });
         auto page = NTable::NTest::AdmitPage(
@@ -3310,8 +3342,7 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
             auto completion = MakeIntrusive<TPageRequestCompletion>(TPageRequestCompletionParams{
                 .ActorSystem = sharedCache.Runtime.GetActorSystem(0),
                 .ReplyTo = sharedCache.Sender1,
-                .Collection =
-                    NTable::NTest::AdmitCollection(TCache::Get(), sharedCache.Collection1),
+                .PageCollection = sharedCache.Collection1,
                 .Pages = { _P(0), _P(1) },
                 .Cookie = iteration,
             });
@@ -3369,7 +3400,7 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
         auto completion = MakeIntrusive<TPageRequestCompletion>(TPageRequestCompletionParams{
             .ActorSystem = sharedCache.Runtime.GetActorSystem(0),
             .ReplyTo = sharedCache.Sender1,
-            .Collection = NTable::NTest::AdmitCollection(TCache::Get(), sharedCache.Collection1),
+            .PageCollection = sharedCache.Collection1,
             .Pages = { _P(0) },
         });
         TPageRequestCompletionTestAccess::AfterCancelReplyClaim(*completion, [&] {
@@ -3392,7 +3423,7 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
         auto completion = MakeIntrusive<TPageRequestCompletion>(TPageRequestCompletionParams{
             .ActorSystem = sharedCache.Runtime.GetActorSystem(0),
             .ReplyTo = sharedCache.Sender1,
-            .Collection = NTable::NTest::AdmitCollection(TCache::Get(), sharedCache.Collection1),
+            .PageCollection = sharedCache.Collection1,
             .Pages = { _P(0) },
         });
         completion->PostponeForResources();
@@ -3473,7 +3504,7 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
         auto completion = MakeIntrusive<TPageRequestCompletion>(TPageRequestCompletionParams{
             .ActorSystem = sharedCache.Runtime.GetActorSystem(0),
             .ReplyTo = sharedCache.Sender1,
-            .Collection = NTable::NTest::AdmitCollection(TCache::Get(), sharedCache.Collection1),
+            .PageCollection = sharedCache.Collection1,
             .Pages = { _P(0), _P(1), _P(2), _P(3) },
             .Cookie = cookie,
         });
@@ -3543,14 +3574,22 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
 
     Y_UNIT_TEST(RequestPageWaiterReportsFirstFailureWithoutCacheContext) {
         TSharedPageCacheMock sharedCache;
-        auto canonical = NTable::NTest::AdmitCollection(TCache::Get(), sharedCache.Collection1);
+        auto& cache = TCache::Get();
+        auto canonical = NTable::NTest::AdmitCollection(cache, sharedCache.Collection1);
+        const auto item = canonical.CacheItem();
         auto completion = MakeIntrusive<TPageRequestCompletion>(TPageRequestCompletionParams{
             .ActorSystem = sharedCache.Runtime.GetActorSystem(0),
             .ReplyTo = sharedCache.Sender1,
-            .Collection = std::move(canonical),
+            .Collection = canonical->Borrow(),
             .Pages = { _P(0) },
             .Cookie = 96,
         });
+        UNIT_ASSERT(completion->CollectionItem() == item);
+        UNIT_ASSERT(canonical.IsSoleReference());
+        UNIT_ASSERT(cache.DetachCollection(item));
+        UNIT_ASSERT(cache.EraseCollection(item));
+        canonical.Drop();
+
         auto waiter = MakeIntrusive<TRequestPageWaiter>(completion, ui32{ 0 });
         bool noCacheContext = false;
         std::thread callback([&] {
@@ -3571,8 +3610,7 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
             TPageRequestCompletionParams{
                 .ActorSystem = sharedCache.Runtime.GetActorSystem(0),
                 .ReplyTo = sharedCache.Sender1,
-                .Collection =
-                    NTable::NTest::AdmitCollection(TCache::Get(), sharedCache.Collection1),
+                .PageCollection = sharedCache.Collection1,
                 .Pages = { _P(1) },
             });
         TIntrusivePtr<TPageFetchWaiter> waiter = new TRequestPageWaiter(completion, 0);
@@ -3595,8 +3633,7 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
             TPageRequestCompletionParams{
                 .ActorSystem = sharedCache.Runtime.GetActorSystem(0),
                 .ReplyTo = sharedCache.Sender1,
-                .Collection =
-                    NTable::NTest::AdmitCollection(TCache::Get(), sharedCache.Collection1),
+                .PageCollection = sharedCache.Collection1,
                 .Pages = { _P(1), _P(2), _P(3) },
                 .Cookie = 91,
             });

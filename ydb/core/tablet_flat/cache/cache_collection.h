@@ -66,6 +66,10 @@ public:
         return PageCollection_;
     }
 
+    // The caller retains the collection or serializes its registry detachment during the borrow
+    TCacheCollectionConstRef Borrow() const& noexcept;
+    TCacheCollectionConstRef Borrow() const&& = delete;
+
     NTable::NPage::TPageLocation GetLocation(ui32 pageId) const {
         return PageCollection()->GetLocation(pageId);
     }
