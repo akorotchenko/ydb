@@ -87,6 +87,8 @@ The format of data files is `.csv`, where each row corresponds to a record in th
 
 ## Checksums {#checksums}
 
+### File checksums {#file-checksums}
+
 {% note info %}
 
 File checksums are only generated when exporting to S3-compatible object storage.
@@ -101,6 +103,37 @@ The file checksum can be validated using the `sha256sum` console utility:
 $ sha256sum -c scheme.pb.sha256
 scheme.pb: OK
 ```
+
+### Table checksums {#table-checksums}
+
+When the [`enable_backup_table_checksum`](../../../configuration/feature_flags.md#functional-flags) feature flag is enabled, server-side export to S3 or the filesystem calculates one checksum per row table as it scans the data. The checksum includes the row count and a combined hash of the row values, including `NULL` values. It is independent of row order and partitioning. A checksum calculation error fails the export.
+
+The table's `metadata.json` contains `"table_checksum_enabled": true` when the export includes a checksum. The checksum itself is saved in `table_checksum.json` in the same directory. With encryption enabled, the file is named `table_checksum.json.enc`. The file contains the format version, hash algorithm, row count as a decimal string, and hash as a hexadecimal string.
+
+```json
+{"version":1,"algorithm":"CityHash64","count":"123","hash":"35AA8C37C0CAF564"}
+```
+
+When validation is enabled, import reads the checksum file if the metadata advertises it. Import calculates the checksum as it writes the rows and compares the result with the archived value when the table restore finishes. A mismatch or a missing, invalid, or unsupported advertised checksum fails the import. Tables and data already restored remain in the database.
+
+The first checksum error stops new work and requests cancellation of the other active restores. The operation also reports mismatches already recorded for other tables when cancellation began. Use [`ydb operation get`](../../operation-get.md) to see the issues.
+
+Use `--skip-checksum-validation` in the CLI or `skip_checksum_validation` in the API to skip file and table checksum validation. The option is off by default.
+
+#### Configuration requirements {#table-checksum-requirements}
+
+The `enable_backup_table_checksum` flag is disabled by default. The following cluster configuration enables automatic calculation and validation.
+
+```yaml
+feature_flags:
+  enable_backup_table_checksum: true
+```
+
+For filesystem/NFS export and import, also enable `enable_fs_backups`, which is disabled by default. See the [NFS backup requirements](../../../../recipes/backup/nfs-backup/nfs-backup.md#nfs-feature-flags).
+
+Check the [effective configuration](../../../configuration/feature_flags.md#check-availability) on the nodes serving the database.
+
+A manual check can use [`CHECKSUM TABLE`](../../../../yql/reference/syntax/checksum-table.md) with the algorithm recorded in `table_checksum.json`. This SQL command requires the separate `enable_checksum_table` flag. For the result to reflect the restored data, the table must remain unchanged from the end of import until the query finishes.
 
 ## Examples {#example}
 
