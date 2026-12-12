@@ -113,6 +113,18 @@ namespace {
             return Storage_.TryGetIndexPage(part, location, groupId);
         }
 
+        const TSharedData* TryGetPageById(
+            const TPart* part, TPageId pageId, TGroupId groupId) override
+        {
+            return IPages::TryGetPageById(part, pageId, groupId);
+        }
+
+        const TSharedData* TryGetIndexPageById(
+            const TPart* part, TPageId pageId, TGroupId groupId) override
+        {
+            return IPages::TryGetIndexPageById(part, pageId, groupId);
+        }
+
         ui32 DataReads = 0;
         ui32 IndexReads = 0;
         bool MissData = false;

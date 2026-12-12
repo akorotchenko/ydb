@@ -656,6 +656,46 @@ Y_UNIT_TEST_SUITE_F(TLFPageCacheBackend, ::NKikimr::NTable::NTest::TTableCacheTe
             });
     }
 
+    Y_UNIT_TEST(OwnedCollectionReadsItsOwnGeneration) {
+        NTable::NTest::TLayoutCook layout;
+        layout.Col(0, 0, NScheme::NTypeIds::Uint32).Key({ 0 });
+        NTable::NPage::TConf conf;
+        NTable::NTest::TPartCook cook(layout, conf);
+        cook.AddN(ui32(1));
+        const auto part = cook.Finish().Lone();
+        const ui32 slot = part->Slots.DescriptorSlot();
+        const auto& descriptor = part->PageColls[slot];
+        const auto location = descriptor->GetLocation(descriptor->MetaPages() - 1);
+        UNIT_ASSERT(location.Type == NTable::NPage::EPage::Schem2);
+
+        auto& cache = TCache::Get();
+        const auto retired = NTable::NTest::AdmitCollection(cache, descriptor);
+        UNIT_ASSERT(cache.DetachCollection(retired.CacheItem()));
+        UNIT_ASSERT(cache.EraseCollection(retired.CacheItem()));
+
+        const auto current = NTable::NTest::AdmitCollection(cache, descriptor);
+        UNIT_ASSERT(current.CacheItem() != retired.CacheItem());
+        auto admitted = NTable::NTest::AdmitPage(
+            cache, descriptor, location, TSharedData(*part->Store->GetPage(slot, location.Offset)));
+        UNIT_ASSERT(admitted);
+        UNIT_ASSERT(cache.DetachCollection(current.CacheItem()));
+
+        {
+            auto cacheOp = cache.BeginOperation();
+            UNIT_ASSERT(!retired->TryGetPage(cacheOp, location));
+            const auto page = current->TryGetPage(cacheOp, location);
+            UNIT_ASSERT(page);
+            UNIT_ASSERT(page.CacheItem() == admitted.CacheItem());
+            UNIT_ASSERT(!page.IsSticky());
+        }
+
+        TVector<TCacheCollectionRef> collections(part->Slots.SlotsCount());
+        collections[slot] = current.Acquire();
+        NTable::TLoader::TLoaderEnv loader(std::move(collections), part->Slots);
+        UNIT_ASSERT(loader.TryGetSlotPage(slot, location) == &admitted.GetData());
+        UNIT_ASSERT(admitted.IsSticky());
+    }
+
     Y_UNIT_TEST(LoadedPagesKeepCacheOwnersUntilRelease) {
         auto backend = MakeLFExecutorPageCache();
         auto seat = backend->MakeSeat(1, TAutoPtr<ITransaction>(new TReadTransaction));

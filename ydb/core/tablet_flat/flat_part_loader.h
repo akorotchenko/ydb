@@ -346,9 +346,7 @@ namespace NTable {
                     auto savedPage = savedPages.find(location.Offset);
 
                     if (savedPage == savedPages.end() || !savedPage->second) {
-                        if (auto page = Collections()[slot]->TryGetPage(
-                                cacheOp, location, ShouldKeepSticky(location.Type)))
-                        {
+                        if (auto page = TryGetCachedSlotPage(cacheOp, slot, location)) {
                             // Retain the page while decoding, even if its cache entry is withdrawn.
                             AddSavedPage(slot, location.Offset, std::move(page));
                             savedPage = savedPages.find(location.Offset);
@@ -399,6 +397,26 @@ namespace NTable {
 
         private:
             const TSharedData* TryGetGlobs(ui32 slot, const TPageLocation& location);
+
+            TCachePageRef TryGetCachedSlotPage(
+                TCache::TOperation& cacheOp,
+                ui32 slot,
+                const TPageLocation& location)
+            {
+                const auto& collection = Collections()[slot];
+                auto page = collection->TryGetPage(cacheOp, location);
+                if (!page || !ShouldKeepSticky(location.Type) || page.IsSticky()) {
+                    return page;
+                }
+
+                // Reattach a collection retained across reboot before linking its Sticky pages.
+                auto collections = cacheOp.Collections();
+                if (!collections.Attach(collection.CacheItem())) {
+                    return {};
+                }
+                collections.MakePageSticky(page.CacheItem().CacheItem());
+                return page;
+            }
 
             struct TMetadataSlot {
                 NPageCollection::TLargeGlobId Descriptor;
