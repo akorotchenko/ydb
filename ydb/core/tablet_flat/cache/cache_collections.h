@@ -285,6 +285,11 @@ public:
         return Cache_.Collections_.Attach(SpaceOp_, registry, item);
     }
 
+    Y_FORCE_INLINE bool Attach(TCollectionCacheItem item) noexcept {
+        return SpaceOp_.Contains(item.CacheItem())
+            && Attach(Cache_.Collections_.Registry(), item.CacheItem());
+    }
+
     Y_FORCE_INLINE bool Link(TCollectionRegistry& registry, TCacheItem item) noexcept {
         return Cache_.Collections_.Link(SpaceOp_, registry, item);
     }

@@ -87,8 +87,11 @@ public:
 
     TCachePageRef TryGetPage(
         TCacheOperationView<TProdTraits>& cacheOp,
-        const NTable::NPage::TPageLocation& location,
-        bool sticky = false) const;
+        const NTable::NPage::TPageLocation& location) const;
+
+    TCachePageRef TryGetPage(
+        TCacheOperationView<TProdTraits>& cacheOp,
+        NTable::NPage::TPageOffset offset) const;
 
     ui64 TotalSize() const noexcept {
         return NActors::TSharedData::OverheadSize * PageCollection()->Total()
