@@ -1,4 +1,5 @@
 * Added draft `TBridgeClient::SetBackupCredentials()` to install or rotate the S3 keys for a backup pile.
+* `SkipChecksumValidation()` now also skips table checksum validation for S3 and filesystem imports.
 
 ## v3.30.0
 
