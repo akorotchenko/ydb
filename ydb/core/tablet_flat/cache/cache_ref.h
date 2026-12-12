@@ -364,6 +364,38 @@ private:
     TCacheItemRefImpl<TTraits> Ref_;
 };
 
+// An owning ref or the actor's serialized registry attachment must outlive the borrow
+template <class TTraits = TProdTraits>
+class TCacheCollectionConstRefImpl {
+public:
+    TCacheCollectionConstRefImpl() noexcept = default;
+
+    explicit operator bool() const noexcept {
+        return !CacheItem_.IsNull();
+    }
+
+    Y_FORCE_INLINE TCollectionCacheItem CacheItem() const noexcept {
+        Y_DEBUG_ABORT_UNLESS(*this);
+        return TCollectionCacheItem::FromValidated(CacheItem_);
+    }
+
+    Y_FORCE_INLINE const TCollection& GetCollection() const noexcept;
+
+    const TCollection* operator->() const noexcept {
+        return &GetCollection();
+    }
+
+private:
+    friend class TCollection;
+    friend class TCacheCollectionRefImpl<TTraits>;
+
+    Y_FORCE_INLINE explicit TCacheCollectionConstRefImpl(TCacheItem cacheItem) noexcept
+        : CacheItem_(cacheItem)
+    {}
+
+    TCacheItem CacheItem_;
+};
+
 template <class TTraits = TProdTraits>
 class TCacheCollectionRefImpl : private TMoveOnly {
 public:
@@ -393,6 +425,12 @@ public:
         TCacheImpl<TTraits>& cache = TCacheImpl<TTraits>::Get();
         return TCacheCollectionRefImpl(cache.Items_.AcquireMoreCollectionRef(Ref_.CacheItem()));
     }
+
+    Y_FORCE_INLINE TCacheCollectionConstRefImpl<TTraits> Borrow() const& noexcept {
+        return TCacheCollectionConstRefImpl<TTraits>(Ref_.CacheItem());
+    }
+
+    TCacheCollectionConstRefImpl<TTraits> Borrow() const&& = delete;
 
     Y_FORCE_INLINE bool IsSoleReference() const noexcept;
 
@@ -517,6 +555,23 @@ Y_FORCE_INLINE TLogoBlobID TCachePageConstRefImpl<TTraits>::GetCollectionId() co
         }());
         return collection.Payload.Collection.Value->Id();
     });
+}
+
+template <class TTraits>
+Y_FORCE_INLINE const TCollection& TCacheCollectionConstRefImpl<TTraits>::GetCollection()
+    const noexcept
+{
+    Y_DEBUG_ABORT_UNLESS(*this);
+    auto& cache = TCacheImpl<TTraits>::Get();
+    const auto& handle = cache.Space_->OwnedHandle(CacheItem_);
+    const auto state = THandleState::FromRaw(handle.State.load(std::memory_order_acquire));
+    const auto* collection = handle.Payload.Collection.Value.load();
+    Y_DEBUG_ABORT_UNLESS(
+        CacheItem_.Matches(state)
+        && state.IsCollectionKind()
+        && collection
+        && (state.Refs() != 0 || (state.IsSticky() && state.IsStickyField())));
+    return *collection;
 }
 
 template <class TTraits>

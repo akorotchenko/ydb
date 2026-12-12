@@ -1200,6 +1200,40 @@ ECacheResultStatus TCache::FindOrInsert(
 }
 
 CACHE_TEMPLATE
+TCollection* TCache::TryAdmitCollectionForActor(
+    const TIntrusiveConstPtr<NPageCollection::IPageCollection>& collection,
+    TCacheCollectionRef& owner)
+{
+    // The descriptor may be borrowed from the previous owner.
+    auto previousOwner = std::move(owner);
+    auto cacheOp = BeginOperation();
+    auto& registry = Collections_.Registry();
+    THolder<TCollection> value;
+    TActorCollectionCandidate candidate(collection, value);
+    TOperationItemRef ref(cacheOp);
+    switch (cacheOp.FindOrInsert(candidate, ref.Get())) {
+        case ECacheResultStatus::Hit:
+            if (candidate.Borrowed) {
+                return candidate.Borrowed;
+            }
+            if (!cacheOp.AttachCollection(registry, ref.Get())) {
+                return nullptr;
+            }
+            break;
+        case ECacheResultStatus::Inserted:
+            Y_ENSURE(cacheOp.MakeReady(&registry, ref.CacheItem(), std::move(value)));
+            break;
+        case ECacheResultStatus::Pending:
+        case ECacheResultStatus::NoResource:
+            return nullptr;
+        default:
+            Y_UNREACHABLE();
+    }
+    owner = cacheOp.BuildCollectionRef(ref.Take());
+    return owner.Get();
+}
+
+CACHE_TEMPLATE
 ECacheResultStatus TCache::AdmitCollection(
     TSpaceOperation& spaceOp,
     TIntrusiveConstPtr<NPageCollection::IPageCollection> collection,
@@ -1310,6 +1344,26 @@ ECacheResultStatus TCache::FindOrInsertCollection(
 }
 
 CACHE_TEMPLATE
+Y_FORCE_INLINE bool TCache::TryBorrowAttachedCollection(
+    TSpaceOperation& spaceOp,
+    TActorCollectionCandidate& candidate,
+    const NDetail::TFoundItem& found) noexcept
+{
+    if (!candidate.CacheItem.IsNull() || !found.State.IsSticky() || !found.State.IsStickyField()) {
+        return false;
+    }
+
+    // The collection is already attached to this actor's registry.
+    const auto& handle = spaceOp.Handles()[found.Item.Index()];
+    auto* collection = handle.Payload.Collection.Value.load();
+    Y_DEBUG_ABORT_UNLESS(collection);
+    Y_DEBUG_ABORT_UNLESS(
+        collection->Registry_.load(std::memory_order_acquire) == &Collections_.Registry());
+    candidate.Borrowed = collection;
+    return true;
+}
+
+CACHE_TEMPLATE
 template <class TKeyedCandidate>
 ECacheResultStatus TCache::FindOrInsert(
     TSpaceOperation& spaceOp,
@@ -1336,6 +1390,11 @@ ECacheResultStatus TCache::FindOrInsert(
             inserted = true;
         } else {
             Y_DEBUG_ABORT_UNLESS(status == ECacheResultStatus::Hit);
+            if constexpr (std::is_same_v<TKeyedCandidate, TActorCollectionCandidate>) {
+                if (TryBorrowAttachedCollection(spaceOp, candidate, found)) {
+                    return ECacheResultStatus::Hit;
+                }
+            }
         }
 
         TOperationItemRef acquired(spaceOp);

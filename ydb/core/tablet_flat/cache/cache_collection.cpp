@@ -4,6 +4,10 @@
 
 namespace NKikimr::NSharedCache {
 
+TCacheCollectionConstRef TCollection::Borrow() const& noexcept {
+    return TCacheCollectionConstRef(CacheItem.CacheItem());
+}
+
 void TCollection::SetSkipBTreeIndexV1Shadow(bool skip) {
     auto& cache = TCache::Get();
     cache.Collections_.SetSkipBTreeIndexV1Shadow(*this, skip);
