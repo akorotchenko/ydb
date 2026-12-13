@@ -18,7 +18,9 @@ struct TCacheSeat final : public TSeat {
         }
     };
 
-    THashMap<TPageKey, TCachePageRef, TPageKeyHash> Pinned;
+    using TPinMap = THashMap<TPageKey, TCachePageRef, TPageKeyHash>;
+
+    TPinMap Pinned;
 };
 
 } // namespace NKikimr::NTabletFlatExecutor
