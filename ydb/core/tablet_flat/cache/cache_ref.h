@@ -227,6 +227,10 @@ private:
     template <class TCallback>
     Y_FORCE_INLINE decltype(auto) WithHandle(TCallback&& callback) const noexcept;
 
+    template <class TCallback>
+    Y_FORCE_INLINE decltype(auto) WithHandle(
+        const TCacheImpl<TTraits>& cache, TCallback&& callback) const noexcept;
+
     TCacheItem CacheItem_;
 };
 
@@ -282,12 +286,19 @@ public:
     }
 
     Y_FORCE_INLINE const NActors::TSharedData& GetData() const& noexcept {
-        return WithHandle([](const THandle& handle) -> const NActors::TSharedData& {
+        return GetData(TCacheImpl<TTraits>::Get());
+    }
+
+    Y_FORCE_INLINE const NActors::TSharedData& GetData(
+        const TCacheImpl<TTraits>& cache) const& noexcept
+    {
+        return Borrow().WithHandle(cache, [](const THandle& handle) -> const NActors::TSharedData& {
             return handle.Payload.Page;
         });
     }
 
     const NActors::TSharedData& GetData() const&& = delete;
+    const NActors::TSharedData& GetData(const TCacheImpl<TTraits>&) const&& = delete;
 
     Y_FORCE_INLINE NActors::TSharedData BuildSharedData() const noexcept {
         return WithHandle([](const THandle& handle) {
@@ -328,6 +339,10 @@ public:
 
     Y_FORCE_INLINE bool IsSticky() const noexcept {
         return Borrow().IsSticky();
+    }
+
+    Y_FORCE_INLINE bool IsSticky(const TCacheImpl<TTraits>& cache) const noexcept {
+        return Ref_ && cache.IsPageSticky(CacheItem());
     }
 
     Y_FORCE_INLINE void Drop() noexcept {
@@ -508,8 +523,16 @@ template <class TCallback>
 Y_FORCE_INLINE decltype(auto) TCachePageConstRefImpl<TTraits>::WithHandle(
     TCallback&& callback) const noexcept
 {
+    return WithHandle(TCacheImpl<TTraits>::Get(), std::forward<TCallback>(callback));
+}
+
+template <class TTraits>
+template <class TCallback>
+Y_FORCE_INLINE decltype(auto) TCachePageConstRefImpl<TTraits>::WithHandle(
+    const TCacheImpl<TTraits>& cache,
+    TCallback&& callback) const noexcept
+{
     Y_DEBUG_ABORT_UNLESS(*this);
-    TCacheImpl<TTraits>& cache = TCacheImpl<TTraits>::Get();
     const TCacheItem item = CacheItem_;
     const THandle& handle = cache.Space_->OwnedHandle(item);
     Y_DEBUG_ABORT_UNLESS([&] {
