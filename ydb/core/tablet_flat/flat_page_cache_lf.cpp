@@ -259,13 +259,12 @@ public:
         waitPad.HasPinnedPages.store(!waitPad.WorkingSetPages.empty(), std::memory_order_release);
 
         auto requests = pages.ObtainToLoad();
-        for (const auto& [collectionId, locations] : requests) {
-            TCacheCollectionRef collection;
-            NSharedCache::TCache::Get().Find(collectionId, collection);
-            Y_ENSURE(collection, "Trying to get unknown page collection " << collectionId);
-            for (const auto& location : locations) {
+        for (auto& [collectionId, request] : requests) {
+            NSharedCache::TCache::Get().Find(collectionId, request.Collection);
+            Y_ENSURE(request.Collection, "Trying to get unknown page collection " << collectionId);
+            for (const auto& location : request.Locations) {
                 waitPad.WorkingSetPages[collectionId].push_back(location);
-                if (collection->GetCacheMode() != NTable::NPage::ECacheMode::Sticky) {
+                if (request.Collection->GetCacheMode() != NTable::NPage::ECacheMode::Sticky) {
                     waitPad.WorkingSetBytes += location.Size + NActors::TSharedData::OverheadSize;
                 }
             }
@@ -275,25 +274,31 @@ public:
 
     void SendTransactionRequest(
         const TLogoBlobID& collectionId,
-        TVector<NTable::NPage::TPageLocation> locations,
+        TTransactionPageRequest request,
         TIntrusivePtr<NPageCollection::TPagesWaitPad> waitPad,
         NWilson::TTraceId traceId,
         TPageCacheEventSender send) override
     {
-        TCacheCollectionRef collection;
-        NSharedCache::TCache::Get().Find(collectionId, collection);
-        Y_ENSURE(collection, "Trying to get unknown page collection " << collectionId);
-        auto request = MakeHolder<NSharedCache::TEvRequest>(
-            NBlockIO::EPriority::Fast, collection->PageCollection(), std::move(locations), 0,
+        if (!request.Collection) {
+            NSharedCache::TCache::Get().Find(collectionId, request.Collection);
+            Y_ENSURE(request.Collection, "Trying to get unknown page collection " << collectionId);
+        }
+        auto event = MakeHolder<NSharedCache::TEvRequest>(
+            NBlockIO::EPriority::Fast, request.Collection->PageCollection(),
+            std::move(request.Locations), 0,
             NSharedCache::TEvRequest::TOptions{
                 .WaitPad = std::move(waitPad),
                 .TraceId = std::move(traceId),
             });
-        send(std::move(request));
+        send(std::move(event));
     }
 
     void ReleasePins(TSeat& seat) override {
-        CheckedCast<TCacheSeat*>(&seat)->Pinned.clear();
+        auto& pinned = CheckedCast<TCacheSeat*>(&seat)->Pinned;
+        auto* cache = TCache::TryGet();
+        pinned.clear_with([cache](auto& entry) noexcept {
+            entry.second.Drop(cache);
+        });
     }
 
 private:

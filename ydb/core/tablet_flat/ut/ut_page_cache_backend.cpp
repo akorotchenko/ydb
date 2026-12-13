@@ -255,16 +255,25 @@ Y_UNIT_TEST_SUITE_F(TLFPageCacheBackend, ::NKikimr::NTable::NTest::TTableCacheTe
         UNIT_ASSERT(!pages.TryGetPage(part.Get(), regularLocation, {}));
         UNIT_ASSERT(!pages.TryGetPage(part.Get(), stickyLocation, TGroupId(1)));
         auto waitPad = MakeIntrusive<NPageCollection::TPagesWaitPad>();
+        UNIT_ASSERT(regular.IsSoleReference());
+        UNIT_ASSERT(sticky.IsSoleReference());
         auto requests = backend->PreparePageRequests(*seat, pages, *waitPad);
         UNIT_ASSERT_VALUES_EQUAL(requests.size(), 2);
 
-        auto& regularPages = requests.at(regular->Id());
-        const auto* locations = regularPages.data();
+        auto& regularRequest = requests.at(regular->Id());
+        const auto& stickyRequest = requests.at(sticky->Id());
+        UNIT_ASSERT(
+            regularRequest.Collection
+            && regularRequest.Collection.CacheItem() == regular.CacheItem());
+        UNIT_ASSERT(
+            stickyRequest.Collection && stickyRequest.Collection.CacheItem() == sticky.CacheItem());
+        UNIT_ASSERT(!regular.IsSoleReference());
+        UNIT_ASSERT(!sticky.IsSoleReference());
+        const auto* locations = regularRequest.Locations.data();
         const auto trace = NWilson::TTraceId::NewTraceId(15, 4095);
         ui32 sent = 0;
-        UNIT_ASSERT(regular.IsSoleReference());
         backend->SendTransactionRequest(
-            regular->Id(), std::move(regularPages), waitPad, NWilson::TTraceId(trace),
+            regular->Id(), std::move(regularRequest), waitPad, NWilson::TTraceId(trace),
             [&](THolder<NActors::IEventBase> event) {
                 ++sent;
                 UNIT_ASSERT(!regular.IsSoleReference());
@@ -290,6 +299,7 @@ Y_UNIT_TEST_SUITE_F(TLFPageCacheBackend, ::NKikimr::NTable::NTest::TTableCacheTe
             });
         UNIT_ASSERT_VALUES_EQUAL(sent, 1);
         UNIT_ASSERT(regular.IsSoleReference());
+        UNIT_ASSERT(!sticky.IsSoleReference());
     }
 
     Y_UNIT_TEST(LegacyAndLFEventsKeepDistinctTypesAndPayloads) {

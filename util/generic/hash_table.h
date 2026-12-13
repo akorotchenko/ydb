@@ -855,14 +855,7 @@ public:
 
     Y_REINITIALIZES_OBJECT void clear(size_type downsize) {
         basic_clear();
-
-        if (downsize < buckets.size()) {
-            const TBucketDivisor newSize = HashBucketCountExt(downsize);
-            if (newSize() < buckets.size()) {
-                Y_ASSERT(newSize() >= 7); /* We cannot downsize static buckets. */
-                buckets.resize_noallocate(newSize);
-            }
-        }
+        downsize_buckets(downsize);
     }
 
     /**
@@ -885,12 +878,36 @@ public:
      * downsizing.
      */
     Y_REINITIALIZES_OBJECT void clear() {
+        clear_with([](value_type&) noexcept {
+        });
+    }
+
+    template <class TCallback>
+    Y_REINITIALIZES_OBJECT void clear_with(TCallback&& callback) {
+        static_assert(
+            noexcept(callback(std::declval<value_type&>())),
+            "clear_with callback must be noexcept");
         if (num_elements) {
-            clear((num_elements * 2 + buckets.size()) / 3);
+            const auto downsize = (num_elements * 2 + buckets.size()) / 3;
+            basic_clear_with(callback);
+            downsize_buckets(downsize);
         }
     }
 
 private:
+    template <class TCallback>
+    void basic_clear_with(TCallback&& callback);
+
+    void downsize_buckets(size_type downsize) {
+        if (downsize < buckets.size()) {
+            const TBucketDivisor newSize = HashBucketCountExt(downsize);
+            if (newSize() < buckets.size()) {
+                Y_ASSERT(newSize() >= 7); /* We cannot downsize static buckets. */
+                buckets.resize_noallocate(newSize);
+            }
+        }
+    }
+
     static void initialize_buckets(buckets_type& buckets, size_type sizeHint) {
         if (sizeHint == 0) {
             buckets.initialize_static(reinterpret_cast<node**>(const_cast<void**>(_yhashtable_empty_data)) + 1, TBucketDivisor::One());
@@ -1392,6 +1409,13 @@ void THashTable<V, K, HF, Ex, Eq, A>::erase_bucket(const size_type n, node* last
 
 template <class V, class K, class HF, class Ex, class Eq, class A>
 void THashTable<V, K, HF, Ex, Eq, A>::basic_clear() {
+    basic_clear_with([](value_type&) noexcept {
+    });
+}
+
+template <class V, class K, class HF, class Ex, class Eq, class A>
+template <class TCallback>
+void THashTable<V, K, HF, Ex, Eq, A>::basic_clear_with(TCallback&& callback) {
     if (!num_elements) {
         return;
     }
@@ -1403,6 +1427,7 @@ void THashTable<V, K, HF, Ex, Eq, A>::basic_clear() {
         if (cur) {                          /*y*/
             while (!((uintptr_t)cur & 1)) { /*y*/
                 node* next = cur->next;
+                callback(cur->val);
                 delete_node(cur);
                 cur = next;
             }

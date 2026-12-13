@@ -542,13 +542,6 @@ namespace NKikimr::NTable::NPage {
             return *TDeref<const TChildV2>::At(Children, pos * ChildStructSize());
         }
 
-        TPageId GetChildV1PageId(TRecIdx pos) const noexcept
-        {
-            Y_DEBUG_ABORT_UNLESS(!IsV2Format, "GetChildV1PageId called on v2 node");
-            return IsShortChildFormat() ? GetShortChildV1(pos).GetPageId()
-                                        : GetChildV1(pos).GetPageId();
-        }
-
         /// Returns the child's inline TPageLocation (v2 only).
         TPageLocation GetChildV2Location(TRecIdx pos, EPage type) const noexcept
         {
@@ -558,6 +551,18 @@ namespace NKikimr::NTable::NPage {
         }
 
     public:
+        TPageId GetChildV1PageId(TRecIdx pos) const noexcept {
+            Y_DEBUG_ABORT_UNLESS(!IsV2Format, "GetChildV1PageId called on v2 node");
+            return IsShortChildFormat() ? GetShortChildV1(pos).GetPageId()
+                                        : GetChildV1(pos).GetPageId();
+        }
+
+        TPageOffset GetChildV2Offset(TRecIdx pos) const noexcept {
+            Y_DEBUG_ABORT_UNLESS(IsV2Format);
+            return IsShortChildFormat() ? GetShortChildV2(pos).GetOffset()
+                                        : GetChildV2(pos).GetOffset();
+        }
+
         /// Returns the child at pos as a version-agnostic TPageRef.
         /// V2 children carry byte-offset TPageLocation inline.
         /// V1 children carry TPageId (resolve via ResolvePageLocation for data pages

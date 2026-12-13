@@ -3,6 +3,7 @@
 #include "flat_part_iface.h"
 #include "flat_bio_eggs.h"
 #include "flat_sausage_gut.h"
+#include "cache/cache_ref.h"
 
 #include <ydb/core/protos/base.pb.h>
 
@@ -81,7 +82,12 @@ struct TPageReadStats {
     ui64 ToLoadBytes = 0;
 };
 
-using TPageRequests = THashMap<TLogoBlobID, TVector<NTable::NPage::TPageLocation>>;
+struct TTransactionPageRequest {
+    TVector<NTable::NPage::TPageLocation> Locations;
+    TCacheCollectionRef Collection;
+};
+
+using TPageRequests = THashMap<TLogoBlobID, TTransactionPageRequest>;
 
 class ITransactionPages : public NTable::IPages {
 public:
@@ -305,7 +311,8 @@ public:
     // The sender runs synchronously while the backend retains the collection
     virtual void SendTransactionRequest(
         const TLogoBlobID& collectionId,
-        TVector<NTable::NPage::TPageLocation> locations, TIntrusivePtr<NPageCollection::TPagesWaitPad> waitPad,
+        TTransactionPageRequest request,
+        TIntrusivePtr<NPageCollection::TPagesWaitPad> waitPad,
         NWilson::TTraceId traceId,
         TPageCacheEventSender send) = 0;
 

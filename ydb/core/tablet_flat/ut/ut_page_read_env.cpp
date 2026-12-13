@@ -270,7 +270,7 @@ Y_UNIT_TEST_SUITE_F(TPageReadEnv, NTable::NTest::TTableCacheTest) {
                 const auto requests = pages.ObtainToLoad();
                 UNIT_ASSERT_VALUES_EQUAL(requests.size(), 1);
                 const auto& locations =
-                    requests.at(f.Part->GetPageCollection(f.Part->DataSlot({}))->Label());
+                    requests.at(f.Part->GetPageCollection(f.Part->DataSlot({}))->Label()).Locations;
                 UNIT_ASSERT_VALUES_EQUAL(locations.size(), 3);
                 for (ui32 index : xrange(3)) {
                     UNIT_ASSERT(locations[index].Offset == f.Locations[index].Offset);
@@ -302,7 +302,7 @@ Y_UNIT_TEST_SUITE_F(TPageReadEnv, NTable::NTest::TTableCacheTest) {
                                               const NTable::TPageLocation& expected) {
                     const auto requests = pages.ObtainToLoad();
                     UNIT_ASSERT_VALUES_EQUAL(requests.size(), 1);
-                    const auto& locations = requests.at(descriptor.Label());
+                    const auto& locations = requests.at(descriptor.Label()).Locations;
                     UNIT_ASSERT_VALUES_EQUAL(locations.size(), 1);
                     UNIT_ASSERT(locations.front().Offset == expected.Offset);
                     UNIT_ASSERT(locations.front().Type == expected.Type);
@@ -570,8 +570,8 @@ Y_UNIT_TEST_SUITE_F(TPageReadEnv, NTable::NTest::TTableCacheTest) {
             const auto* storage = locations.data();
             THolder<NActors::IEventBase> event;
             backend.SendTransactionRequest(
-                first->Id, std::move(locations), pad, traceId.Clone(),
-                [&](THolder<NActors::IEventBase> sent) {
+                first->Id, TTransactionPageRequest{ .Locations = std::move(locations) }, pad,
+                traceId.Clone(), [&](THolder<NActors::IEventBase> sent) {
                     const auto* typed = CheckedCast<NSharedCache::NLegacy::TEvRequest*>(sent.Get());
                     UNIT_ASSERT(typed->PageCollection == expected);
                     UNIT_ASSERT(typed->Pages.data() == storage);

@@ -321,6 +321,12 @@ public:
     Y_REINITIALIZES_OBJECT void clear(size_t downsize_hint) {
         rep.clear(downsize_hint);
     }
+
+    // The noexcept callback runs before each entry is destroyed and must not access the map
+    template <class TCallback>
+    Y_REINITIALIZES_OBJECT void clear_with(TCallback&& callback) {
+        rep.clear_with(std::forward<TCallback>(callback));
+    }
     Y_REINITIALIZES_OBJECT void basic_clear() {
         rep.basic_clear();
     }

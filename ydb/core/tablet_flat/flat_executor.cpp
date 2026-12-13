@@ -2680,17 +2680,18 @@ void TExecutor::PostponeTransaction(TSeat* seat, ITransactionPages& pages, TTran
         ++waitPad->PendingRequests;
         Send(MakeSharedPageCacheId(), std::move(event), 0, ui64(ERequestTypeCookie::Transaction));
     };
-    for (auto &[pageCollectionId, locations] : toLoad) {
-        Y_DEBUG_ABORT_UNLESS(locations);
+    for (auto& [pageCollectionId, request] : toLoad) {
+        Y_DEBUG_ABORT_UNLESS(request.Locations);
 
         if (auto logl = Logger->Log(ELnLev::Dbg03)) {
             logl
-                << NFmt::Do(*this) << " " << NFmt::Do(*seat) << " request page collection " << pageCollectionId
-                << " pages " << locations;
+                << NFmt::Do(*this) << " " << NFmt::Do(*seat)
+                << " request page collection " << pageCollectionId
+                << " pages " << request.Locations;
         }
 
         PageCache->SendTransactionRequest(
-            pageCollectionId, std::move(locations), waitPad, waitPad->GetWaitingTraceId(), send);
+            pageCollectionId, std::move(request), waitPad, waitPad->GetWaitingTraceId(), send);
     }
 
     if (auto logl = Logger->Log(ELnLev::Debug)) {

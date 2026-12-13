@@ -65,6 +65,10 @@ namespace NTabletFlatExecutor {
             OpBatch_.reset();
         }
 
+        const TBackend::TOpBatch* GetOpBatch() const noexcept {
+            return OpBatch_ ? &*OpBatch_ : nullptr;
+        }
+
         template <class TEnv, class TResolveLocation>
         const TSharedData* TryGetPage(
             NTable::TPageOffset offset,
@@ -72,15 +76,30 @@ namespace NTabletFlatExecutor {
             TEnv& env,
             TResolveLocation&& resolveLocation)
         {
-            const TCacheSeat::TPageKey key{ pageCollection->CacheItem, offset };
+            return TryGetPage(
+                offset, pageCollection, env, std::forward<TResolveLocation>(resolveLocation),
+                HashPageKey(pageCollection->CacheItem, static_cast<ui64>(offset)));
+        }
+
+        template <class TEnv, class TResolveLocation>
+        const TSharedData* TryGetPage(
+            NTable::TPageOffset offset,
+            TPageCollection* pageCollection,
+            TEnv& env,
+            TResolveLocation&& resolveLocation,
+            ui32 hash)
+        {
+            const TCacheSeat::TPageProbe probe{ pageCollection->CacheItem, offset, hash };
             TCacheSeat::TPinMap::insert_ctx insertCtx = nullptr;
-            if (const auto pinned = Seat.Pinned.find(key, insertCtx); pinned != Seat.Pinned.end()) {
+            if (const auto pinned = Seat.Pinned.find(probe, insertCtx);
+                pinned != Seat.Pinned.end())
+            {
                 return &pinned->second.GetData(Cache);
             }
 
             auto readScope = env.BeginOpBatch();
             auto sharedBody = OpBatch_->ProcessPage([&](auto& cacheOp) {
-                return pageCollection->TryGetPage(cacheOp, offset);
+                return pageCollection->TryGetPage(cacheOp, offset, probe.Hash);
             });
 
             if (!sharedBody) {
@@ -88,7 +107,9 @@ namespace NTabletFlatExecutor {
                 return nullptr;
             }
 
-            const auto pinned = Seat.Pinned.emplace_direct(insertCtx, key, std::move(sharedBody));
+            const auto pinned = Seat.Pinned.emplace_direct(
+                insertCtx, TCacheSeat::TPageKey{ probe.first, probe.second },
+                std::move(sharedBody));
             const auto& page = pinned->second;
             const auto& data = page.GetData(Cache);
 
@@ -195,14 +216,6 @@ namespace NTabletFlatExecutor {
             return index ? isIndex || type == NTable::NPage::EPage::Undef : !isIndex;
         }
 
-        static void CheckPageKind(const TPageLocation& location, bool index) {
-            Y_ENSURE(
-                IsExpectedPageKind(location.Type, index),
-                (index ? "Page " : "Index page ")
-                    << location
-                    << (index ? " is requested as an index page" : " is requested as a data page"));
-        }
-
         void ToLoadPage(const TPageLocation& location, TPageCollection *pageCollection) {
             auto res = ToLoad[Cache.GetCollectionId(pageCollection)].insert(location);
             if (res.second) {
@@ -214,24 +227,46 @@ namespace NTabletFlatExecutor {
             }
         }
 
-        const TSharedData* TryGetPage(const TPageLocation& location, TPageCollection *pageCollection)
-        {
-            return Cache.TryGetPage(
-                location.Offset, pageCollection, *this, [&]() -> const TPageLocation& {
-                    return location;
-                });
+    protected:
+        static void CheckPageKind(const TPageLocation& location, bool index) {
+            Y_ENSURE(
+                IsExpectedPageKind(location.Type, index),
+                (index ? "Page " : "Index page ")
+                    << location
+                    << (index ? " is requested as an index page" : " is requested as a data page"));
         }
 
+        template <class... TArgs>
+        const TSharedData* TryGetPage(
+            const TPageLocation& location,
+            TPageCollection* pageCollection,
+            TArgs&&... args)
+        {
+            return Cache.TryGetPage(
+                location.Offset, pageCollection, *this,
+                [&]() -> const TPageLocation& {
+                    return location;
+                },
+                std::forward<TArgs>(args)...);
+        }
+
+        template <class... TArgs>
         const TSharedData* TryGetPageById(
-            TPageId pageId, TPageCollection* pageCollection, bool index)
+            TPageId pageId,
+            TPageCollection* pageCollection,
+            bool index,
+            TArgs&&... args)
         {
             const auto& descriptor = Cache.GetDescriptor(*pageCollection);
             const auto [offset, type] = descriptor.GetPageOffsetAndType(pageId);
-            const auto* page = Cache.TryGetPage(offset, pageCollection, *this, [&] {
-                auto location = descriptor.CompleteLocation(pageId, offset, type);
-                CheckPageKind(location, index);
-                return location;
-            });
+            const auto* page = Cache.TryGetPage(
+                offset, pageCollection, *this,
+                [&] {
+                    auto location = descriptor.CompleteLocation(pageId, offset, type);
+                    CheckPageKind(location, index);
+                    return location;
+                },
+                std::forward<TArgs>(args)...);
             Y_DEBUG_ABORT_UNLESS(
                 !page || IsExpectedPageKind(type, index),
                 "Page %u has type %u and was requested as %s page", pageId,
@@ -241,11 +276,12 @@ namespace NTabletFlatExecutor {
 
     public:
         TPageRequests ObtainToLoad() override {
-            THashMap<TLogoBlobID, TVector<TPageLocation>> result;
+            TPageRequests result;
             for (auto& [pageCollectionId, pages_] : ToLoad) {
                 TVector<TPageLocation> pages(pages_.begin(), pages_.end());
                 std::sort(pages.begin(), pages.end());
-                result.emplace(pageCollectionId, std::move(pages));
+                result.emplace(
+                    pageCollectionId, TTransactionPageRequest{ .Locations = std::move(pages) });
             }
             ToLoad.clear();
             return result;
@@ -476,7 +512,38 @@ namespace NTabletFlatExecutor {
         }
     };
 
-    using TPageCollectionTxEnv = TPageCollectionTxEnvImpl<TPageCollectionReadEnv>;
+    struct TPageCollectionTxEnv final : TPageCollectionTxEnvImpl<TPageCollectionReadEnv> {
+        using TPageCollectionTxEnvImpl::TPageCollectionTxEnvImpl;
+
+    protected:
+        const TSharedData* TryGetPrefetchedPage(
+            const TPart* part,
+            const NTable::NPage::TPageRef& ref,
+            TGroupId groupId,
+            ui32 hash) override
+        {
+            const auto* partStore = CheckedCast<const NTable::TPartStore*>(part);
+            auto* collection = Cache.GetPageCollection(partStore, part->DataSlot(groupId));
+            if (const auto* location = std::get_if<TPageLocation>(&ref)) {
+                CheckPageKind(*location, false);
+                return TryGetPage(*location, collection, hash);
+            }
+            return TryGetPageById(std::get<TPageId>(ref), collection, false, hash);
+        }
+
+        bool DoBeginOpBatch() noexcept override {
+            if (!Cache.BeginOpBatch()) {
+                return false;
+            }
+            SetOpBatch(Cache.GetOpBatch());
+            return true;
+        }
+
+        void DoEndOpBatch() noexcept override {
+            SetOpBatch(nullptr);
+            Cache.EndOpBatch();
+        }
+    };
 
 }
 }

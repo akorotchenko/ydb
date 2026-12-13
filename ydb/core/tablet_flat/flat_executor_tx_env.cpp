@@ -496,17 +496,17 @@ namespace {
 
         void SendTransactionRequest(
             const TLogoBlobID& collectionId,
-            TVector<TPageLocation> locations,
+            TTransactionPageRequest request,
             TIntrusivePtr<NPageCollection::TPagesWaitPad> waitPad,
             NWilson::TTraceId traceId,
             TPageCacheEventSender send) override
         {
             TIntrusivePtr<TPrivatePageCollection> collection(
                 Cache->GetPageCollection(collectionId));
-            auto request = MakeHolder<NLegacy::TEvRequest>(
-                NBlockIO::EPriority::Fast, collection->PageCollection, std::move(locations), 0,
-                std::move(waitPad), std::move(traceId));
-            send(std::move(request));
+            auto event = MakeHolder<NLegacy::TEvRequest>(
+                NBlockIO::EPriority::Fast, collection->PageCollection, std::move(request.Locations),
+                0, std::move(waitPad), std::move(traceId));
+            send(std::move(event));
         }
 
         void ReleasePins(TSeat& seat) override {
