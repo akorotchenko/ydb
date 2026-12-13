@@ -73,8 +73,9 @@ namespace NTabletFlatExecutor {
             TResolveLocation&& resolveLocation)
         {
             const TCacheSeat::TPageKey key{ pageCollection->CacheItem, offset };
-            if (const auto* pinned = Seat.Pinned.FindPtr(key)) {
-                return &pinned->GetData();
+            TCacheSeat::TPinMap::insert_ctx insertCtx = nullptr;
+            if (const auto pinned = Seat.Pinned.find(key, insertCtx); pinned != Seat.Pinned.end()) {
+                return &pinned->second.GetData();
             }
 
             auto readScope = env.BeginOpBatch();
@@ -87,8 +88,7 @@ namespace NTabletFlatExecutor {
                 return nullptr;
             }
 
-            const auto [pinned, inserted] = Seat.Pinned.emplace(key, std::move(sharedBody));
-            Y_DEBUG_ABORT_UNLESS(inserted);
+            const auto pinned = Seat.Pinned.emplace_direct(insertCtx, key, std::move(sharedBody));
             const auto& page = pinned->second;
 
             env.Stats.NewlyPinnedPages++;
