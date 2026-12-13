@@ -59,6 +59,7 @@ class THashTest: public TTestBase {
     UNIT_TEST(TestNonCopyable);
     UNIT_TEST(TestValueInitialization);
     UNIT_TEST(TestAssignmentClear);
+    UNIT_TEST(TestClearWith);
     UNIT_TEST(TestReleaseNodes);
     UNIT_TEST(TestAt);
     UNIT_TEST(TestHMapInitializerList);
@@ -128,6 +129,7 @@ protected:
     void TestNonCopyable();
     void TestValueInitialization();
     void TestAssignmentClear();
+    void TestClearWith();
     void TestReleaseNodes();
     void TestAt();
     void TestHMapInitializerList();
@@ -1255,6 +1257,36 @@ void THashTest::TestAssignmentClear() {
     hash = THashMap<int, int>();
 
     UNIT_ASSERT_VALUES_EQUAL(hash.bucket_count(), emptyBucketCount);
+}
+
+void THashTest::TestClearWith() {
+    THashMap<size_t, size_t> map;
+    map.reserve(4096);
+    for (size_t key = 0; key < 3; ++key) {
+        map.emplace(key, key + 1);
+    }
+    const auto initialBuckets = map.bucket_count();
+    auto expected = map;
+    expected.clear();
+
+    size_t calls = 0;
+    ui32 visited = 0;
+    const auto visit = [&](auto& entry) noexcept {
+        ++calls;
+        if (entry.first < 3 && entry.second == entry.first + 1) {
+            visited |= 1u << entry.first;
+        }
+    };
+    map.clear_with(visit);
+    UNIT_ASSERT(map.empty());
+    UNIT_ASSERT_VALUES_EQUAL(calls, 3);
+    UNIT_ASSERT_VALUES_EQUAL(visited, 7);
+    UNIT_ASSERT_LT(map.bucket_count(), initialBuckets);
+    UNIT_ASSERT_VALUES_EQUAL(map.bucket_count(), expected.bucket_count());
+
+    map.clear_with(visit);
+    UNIT_ASSERT_VALUES_EQUAL(calls, 3);
+    UNIT_ASSERT_VALUES_EQUAL(map.bucket_count(), expected.bucket_count());
 }
 
 void THashTest::TestReleaseNodes() {

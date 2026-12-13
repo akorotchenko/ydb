@@ -1181,19 +1181,31 @@ public: // Cache table operations
         TCacheItemRefImpl<TTraits>& ref,
         bool preload = false) noexcept
     {
+        return FindPage(collection, offset, HashPageKey(collection, offset), ref, preload);
+    }
+
+    Y_FORCE_INLINE ECacheResultStatus FindPage(
+        TCollectionCacheItem collection,
+        ui64 offset,
+        ui32 hash,
+        TCacheItemRefImpl<TTraits>& ref,
+        bool preload = false) noexcept
+    {
         struct TLookup {
             TCacheOperationView& CacheOp;
             TCollectionCacheItem Collection;
             ui64 Offset;
+            ui32 Hash;
 
             Y_FORCE_INLINE ECacheResultStatus
             operator()(NDetail::TFoundItem& found) const noexcept
             {
-                return CacheOp.FindPage(Collection, Offset, found);
+                return CacheOp.Cache_.Table_.FindPage(
+                    CacheOp.SpaceOp_, Collection, Offset, Hash, found);
             }
         };
 
-        return Cache_.Find(*this, TLookup{ *this, collection, offset }, ref, preload);
+        return Cache_.Find(*this, TLookup{ *this, collection, offset, hash }, ref, preload);
     }
 
     // An owning presence probe for optional loads, using free in-memory credit without reheating
@@ -1584,6 +1596,29 @@ public:
     // Return independent owners or values
     template <class TAction>
     Y_FORCE_INLINE auto ProcessPage(TAction&& action);
+
+    Y_FORCE_INLINE ui32 PrefetchPageBucket(
+        TCollectionCacheItem collection, ui64 offset) const noexcept
+    {
+        const auto hash = HashPageKey(collection, offset);
+        const auto bucket = hash & Operation_->EntrySpaceState().BucketMask();
+        Y_PREFETCH_READ(Operation_->Buckets() + bucket, 3);
+        return hash;
+    }
+
+    Y_FORCE_INLINE std::optional<ui32> PrefetchPageBucketById(
+        const TCacheCollectionRefImpl<TTraits>& collection,
+        NTable::NPage::TPageId pageId) const noexcept
+    {
+        const auto& descriptor = *collection.GetCollection(Cache_).PageCollection();
+        if (pageId >= descriptor.MetaPages()
+            || (pageId == 0 && descriptor.Page(0).Type == ui32(NTable::NPage::EPage::Skip)))
+        {
+            return std::nullopt;
+        }
+        const auto offset = descriptor.GetPageOffsetAndType(pageId).first;
+        return PrefetchPageBucket(collection.CacheItem(), static_cast<ui64>(offset));
+    }
 
     Y_FORCE_INLINE void Restart() noexcept;
 

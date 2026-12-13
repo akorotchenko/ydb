@@ -82,20 +82,26 @@ namespace NTable {
     protected:
         bool LoadPage() {
             const auto baseRow = Index.GetRowId();
-            if (const auto* ref = Index.GetStoredPageRef()) {
-                return LoadPage(*ref, baseRow);
+            if (const auto [ref, hash] = Index.GetStoredPageRef(); ref) {
+                return LoadPage(*ref, baseRow, hash);
             }
             return LoadPage(Index.GetLocation(), baseRow);
         }
 
-        bool LoadPage(const TPageRef& ref, TRowId baseRow) {
+        bool LoadPage(const TPageRef& ref, TRowId baseRow, std::optional<ui32> hash = {}) {
             const auto* location = std::get_if<TPageLocation>(&ref);
             const TPageId pageId = location ? Max<TPageId>() : std::get<TPageId>(ref);
             const auto pageKey = location ? location->Offset : TPageOffset::FromPageIndex(pageId);
             if (CurrentPageKey != pageKey) {
                 Data = { };
-                const auto* page = location ? Env->TryGetPage(Part, *location, GroupId)
-                                            : Env->TryGetPageById(Part, pageId, GroupId);
+                const TSharedData* page;
+                if (hash) {
+                    page = Env->TryGetPrefetchedPage(Part, ref, GroupId, *hash);
+                } else if (location) {
+                    page = Env->TryGetPage(Part, *location, GroupId);
+                } else {
+                    page = Env->TryGetPageById(Part, pageId, GroupId);
+                }
                 if (!Page.Set(page)) {
                     CurrentPageKey = TPageOffset::Max();
                     return false;

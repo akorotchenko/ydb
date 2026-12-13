@@ -3,6 +3,9 @@
 #include "flat_part_iface.h"
 #include "flat_table_part.h"
 #include "flat_part_index_iter_iface.h"
+#include "flat_part_store_cache.h"
+
+#include <util/generic/cast.h>
 
 namespace NKikimr::NTable {
 
@@ -197,7 +200,29 @@ public:
             if (State.back().IsLastPos()) {
                 return Exhaust();
             }
-            PushNextState(*State.back().Pos + 1);
+            const TRecIdx next = *State.back().Pos + 1;
+            if (const auto* batch = Env->GetOpBatch();
+                batch && State.size() == Meta.LevelCount())
+            {
+                CurrentHash = std::exchange(NextHash, std::nullopt);
+                const auto& node = *State.back().Node;
+                const TRecIdx lookahead = next + 1;
+                if (lookahead < node.GetChildrenCount()) {
+                    const auto* partStore = CheckedCast<const TCachePartStore*>(Part);
+                    const auto& collection = partStore->PageCollections.at(Part->DataSlot(GroupId));
+                    if (Meta.HasRootV2()) {
+                        const auto offset = node.GetChildV2Offset(lookahead);
+                        NextHash = batch->PrefetchPageBucket(
+                            collection.CacheItem(), static_cast<ui64>(offset));
+                    } else {
+                        NextHash = batch->PrefetchPageBucketById(
+                            collection, node.GetChildV1PageId(lookahead));
+                    }
+                }
+            } else {
+                ResetPrefetchedHashes();
+            }
+            PushNextState(next);
         }
 
         for (ui32 level : xrange<ui32>(State.size() - 1, Meta.LevelCount())) {
@@ -216,6 +241,7 @@ public:
 
     EReady Prev() override {
         Y_ENSURE(!IsExhausted());
+        ResetPrefetchedHashes();
 
         if (Meta.LevelCount() == 0) {
             return Exhaust();
@@ -256,12 +282,12 @@ public:
     }
 
     TPageLocation GetLocation() const override {
-        return ResolvePageLocation(Part, *GetStoredPageRef(), GroupId);
+        return ResolvePageLocation(Part, *GetStoredPageRef().Ref, GroupId);
     }
 
-    const TPageRef* GetStoredPageRef() const override {
+    TStoredPageRef GetStoredPageRef() const override {
         Y_ENSURE(IsLeaf());
-        return &State.back().Ref;
+        return { &State.back().Ref, CurrentHash };
     }
 
     TRowId GetRowId() const override {
@@ -297,8 +323,14 @@ public:
     }
 
 private:
+    void ResetPrefetchedHashes() noexcept {
+        CurrentHash.reset();
+        NextHash.reset();
+    }
+
     template<typename TSeek>
     EReady DoSeek(TSeek seek) {
+        ResetPrefetchedHashes();
         while (State.size() > 1 && !seek.BelongsTo(State.back())) {
             State.pop_back();
         }
@@ -342,6 +374,7 @@ private:
     }
 
     EReady Exhaust() {
+        ResetPrefetchedHashes();
         while (State.size() > 1) {
             State.pop_back();
         }
@@ -387,6 +420,8 @@ private:
     const TPartScheme::TGroupInfo& GroupInfo;
     const TBtreeIndexMeta Meta;
     TVector<TNodeState> State;
+    std::optional<ui32> CurrentHash;
+    std::optional<ui32> NextHash;
 };
 
 }

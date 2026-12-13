@@ -17,6 +17,18 @@ const TSharedData* IPages::TryGetPageById(const TPart* part, TPageId pageId, TGr
     return TryGetPage(part, part->GetPageLocation(pageId, groupId), groupId);
 }
 
+const TSharedData* IPages::TryGetPrefetchedPage(
+    const TPart* part,
+    const NPage::TPageRef& ref,
+    TGroupId groupId,
+    ui32)
+{
+    if (const auto* location = std::get_if<TPageLocation>(&ref)) {
+        return TryGetPage(part, *location, groupId);
+    }
+    return TryGetPageById(part, std::get<TPageId>(ref), groupId);
+}
+
 const TSharedData* IPages::TryGetIndexPageById(
     const TPart* part, TPageId pageId, TGroupId groupId)
 {

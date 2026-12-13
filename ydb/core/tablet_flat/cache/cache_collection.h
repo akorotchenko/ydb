@@ -95,7 +95,8 @@ public:
 
     TCachePageRef TryGetPage(
         TCacheOperationView<TProdTraits>& cacheOp,
-        NTable::NPage::TPageOffset offset) const;
+        NTable::NPage::TPageOffset offset,
+        ui32 hash) const;
 
     ui64 TotalSize() const noexcept {
         return NActors::TSharedData::OverheadSize * PageCollection()->Total()

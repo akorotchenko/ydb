@@ -16,6 +16,12 @@
 namespace NKikimr {
 namespace NTable {
 
+namespace NPage {
+
+struct TPageRef;
+
+}
+
     class TColdPart;
     class TPart;
     class TMemTable;
@@ -57,6 +63,10 @@ namespace NTable {
         using TGroupId = NPage::TGroupId;
 
         virtual ~IPages() = default;
+
+        const NSharedCache::TCache::TOpBatch* GetOpBatch() const noexcept {
+            return OpBatch_;
+        }
 
         class TReadScope {
         public:
@@ -118,6 +128,13 @@ namespace NTable {
         virtual const TSharedData*
         TryGetPageById(const TPart* part, TPageId pageId, TGroupId groupId);
 
+        // The hash is for this exact data page in the group's data collection
+        virtual const TSharedData* TryGetPrefetchedPage(
+            const TPart* part,
+            const NPage::TPageRef& ref,
+            TGroupId groupId,
+            ui32 hash);
+
         /**
          * Returns an index page (flat or b-tree) of the column group, or an empty reference if it is not loaded yet
          *
@@ -136,11 +153,18 @@ namespace NTable {
         }
 
     protected:
+        void SetOpBatch(const NSharedCache::TCache::TOpBatch* batch) noexcept {
+            OpBatch_ = batch;
+        }
+
         virtual bool DoBeginOpBatch() noexcept {
             return false;
         }
 
         virtual void DoEndOpBatch() noexcept {}
+
+    private:
+        const NSharedCache::TCache::TOpBatch* OpBatch_ = nullptr;
     };
 
 }

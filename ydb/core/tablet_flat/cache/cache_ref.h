@@ -78,9 +78,12 @@ private:
     Y_FORCE_INLINE void Drop(TSpaceOperation& spaceOp) noexcept;
 
     template <class TItem>
-    static Y_FORCE_INLINE void Release(TItem item) noexcept {
+    static Y_FORCE_INLINE void Release(
+        TItem item,
+        TCacheImpl<TTraits>* cache = TCacheImpl<TTraits>::TryGet()) noexcept
+    {
         // A missing resolver is the explicit terminal-shutdown abandonment path
-        if (TCacheImpl<TTraits>* cache = TCacheImpl<TTraits>::TryGet()) {
+        if (cache) {
             cache->Items_.Release(item);
         }
     }
@@ -346,9 +349,15 @@ public:
     }
 
     Y_FORCE_INLINE void Drop() noexcept {
+        if (Ref_) {
+            Drop(TCacheImpl<TTraits>::TryGet());
+        }
+    }
+
+    Y_FORCE_INLINE void Drop(TCacheImpl<TTraits>* cache) noexcept {
         const TCacheItem item = Ref_.Take();
         if (!item.IsNull()) {
-            TCacheItemRefImpl<TTraits>::Release(TPageCacheItem::FromValidated(item));
+            TCacheItemRefImpl<TTraits>::Release(TPageCacheItem::FromValidated(item), cache);
         }
     }
 
@@ -432,6 +441,7 @@ public:
     }
 
     Y_FORCE_INLINE TCollection& GetCollection() const noexcept;
+    Y_FORCE_INLINE TCollection& GetCollection(const TCacheImpl<TTraits>& cache) const noexcept;
 
     Y_FORCE_INLINE TCacheCollectionRefImpl Acquire() const& noexcept {
         if (!Ref_) {
@@ -599,8 +609,14 @@ Y_FORCE_INLINE const TCollection& TCacheCollectionConstRefImpl<TTraits>::GetColl
 
 template <class TTraits>
 Y_FORCE_INLINE TCollection& TCacheCollectionRefImpl<TTraits>::GetCollection() const noexcept {
+    return GetCollection(TCacheImpl<TTraits>::Get());
+}
+
+template <class TTraits>
+Y_FORCE_INLINE TCollection& TCacheCollectionRefImpl<TTraits>::GetCollection(
+    const TCacheImpl<TTraits>& cache) const noexcept
+{
     Y_DEBUG_ABORT_UNLESS(Ref_);
-    TCacheImpl<TTraits>& cache = TCacheImpl<TTraits>::Get();
     const THandle& handle = cache.Space_->OwnedHandle(Ref_.CacheItem());
     const THandleState state = THandleState::FromRaw(handle.State.load(std::memory_order_acquire));
     Y_DEBUG_ABORT_UNLESS(

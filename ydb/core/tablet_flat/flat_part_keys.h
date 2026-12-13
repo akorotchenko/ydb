@@ -127,7 +127,7 @@ namespace NTable {
         }
 
         bool LoadPage() {
-            if (const auto* ref = Index->GetStoredPageRef()) {
+            if (const auto* ref = Index->GetStoredPageRef().Ref) {
                 return LoadPage(*ref);
             }
             return LoadPage(Index->GetLocation());

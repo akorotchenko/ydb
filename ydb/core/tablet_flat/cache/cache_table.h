@@ -159,6 +159,13 @@ public: // Cache table operations
         ui64 offset,
         NDetail::TFoundItem& found) noexcept;
 
+    Y_FORCE_INLINE ECacheResultStatus FindPage(
+        TSpaceOperation& spaceOp,
+        TCollectionCacheItem collection,
+        ui64 offset,
+        ui32 hash,
+        NDetail::TFoundItem& found) noexcept;
+
     Y_FORCE_INLINE ECacheResultStatus FindCollection(
         TSpaceOperation& spaceOp,
         const TLogoBlobID& id,
@@ -598,9 +605,19 @@ Y_FORCE_INLINE ECacheResultStatus TCacheTableImpl<TTraits>::FindPage(
     ui64 offset,
     NDetail::TFoundItem& found) noexcept
 {
+    return FindPage(spaceOp, collection, offset, HashPageKey(collection, offset), found);
+}
+
+template <class TTraits>
+Y_FORCE_INLINE ECacheResultStatus TCacheTableImpl<TTraits>::FindPage(
+    TSpaceOperation& spaceOp,
+    TCollectionCacheItem collection,
+    ui64 offset,
+    ui32 hash,
+    NDetail::TFoundItem& found) noexcept
+{
     return FindOrInsert<false, true>(
-        spaceOp, TCacheKey::Page(collection, offset), HashPageKey(collection, offset),
-        spaceOp.EntrySpaceState(), found);
+        spaceOp, TCacheKey::Page(collection, offset), hash, spaceOp.EntrySpaceState(), found);
 }
 
 template <class TTraits>
