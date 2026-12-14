@@ -1127,6 +1127,7 @@ Y_UNIT_TEST_SUITE_F(TPartLoaderMetadata, NTest::TTableCacheTest) {
                   .SeparateDescriptorCollection = true,
                   .KeyIndexInDescriptor = false,
                   .GroupIndexesInDescriptor = false,
+                  .LegacyGroupIndexPlacement = true,
               } });
 
         struct TTrackingLoaderEnv : TLoader::TLoaderEnv {
@@ -1669,17 +1670,20 @@ Y_UNIT_TEST_SUITE_F(TPartLoaderRoot, NTest::TTableCacheTest) {
             loader.PrepareRoot();
             UNIT_ASSERT(!root->PageCollection()->SkipBTreeIndexV1Shadow());
             flags.SetEnableLocalDBBtreeIndexV2(false);
+            // Both groups' indexes are in slot 1. Slot 2 contains only data pages.
             if (!rawTail) {
                 for (ui32 slot = 1; slot < written.PageCollections.size(); ++slot) {
                     auto collection = AdmitCollection(written, slot);
                     loader.SetPageCollection(slot, collection.Acquire());
-                    UNIT_ASSERT(collection->PageCollection()->SkipBTreeIndexV1Shadow());
+                    UNIT_ASSERT_VALUES_EQUAL(
+                        collection->PageCollection()->SkipBTreeIndexV1Shadow(), slot == 1);
                 }
             }
             auto result = Finish(loader, written);
             UNIT_ASSERT(!result.Part->GetPageCollection(0)->SkipBTreeIndexV1Shadow());
             for (ui32 slot = 1; slot < written.PageCollections.size(); ++slot) {
-                UNIT_ASSERT(result.Part->GetPageCollection(slot)->SkipBTreeIndexV1Shadow());
+                UNIT_ASSERT_VALUES_EQUAL(
+                    result.Part->GetPageCollection(slot)->SkipBTreeIndexV1Shadow(), slot == 1);
             }
             for (const auto& index : result.Part->IndexPages.BTreeGroups) {
                 UNIT_ASSERT(index.HasRootV2() && !index.HasRootV1());
