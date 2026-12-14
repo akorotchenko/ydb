@@ -2201,7 +2201,7 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
         TIntrusiveConstPtr<TPageCollectionMock> invalid =
             MakeIntrusive<TPageCollectionMock>(ui64{ 8 }, ui32{ 1 }, TSharedData{}, Max<ui64>());
         const ui64 handles = cache.AvailableHandleCount();
-        // Track rejects the negative footprint before allocating or publishing a Begin item
+        // Reject the oversized metadata footprint before allocating or publishing a Begin item
         UNIT_ASSERT_EXCEPTION(NTable::NTest::AdmitCollection(cache, invalid), yexception);
         UNIT_ASSERT_VALUES_EQUAL(invalid->MetadataReads.load(), 1);
         TCacheCollectionRef missing;
