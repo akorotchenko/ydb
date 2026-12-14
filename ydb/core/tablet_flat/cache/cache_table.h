@@ -9,6 +9,7 @@
 #include <util/generic/bitops.h>
 
 #include <array>
+#include <bit>
 #include <utility>
 
 namespace NKikimr::NSharedCache {
@@ -376,7 +377,9 @@ Y_FORCE_INLINE ui32 FinishCacheKeyHash(ui64 hash) noexcept {
 } // namespace NDetail
 
 Y_FORCE_INLINE ui32 HashPageKey(TCollectionCacheItem collection, ui64 offset) noexcept {
-    const ui64 hash = NDetail::HashCacheKeyWord(offset, collection.Raw());
+    ui64 hash = offset + std::rotl(collection.Raw(), 32);
+    hash ^= hash >> 32;
+    hash *= 0xD6E8FEB86659FD93ULL;
     return NDetail::FinishCacheKeyHash(hash);
 }
 
