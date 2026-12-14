@@ -1,6 +1,8 @@
 #include "cache_accounting.h"
 
 #include <util/generic/algorithm.h>
+#include <util/generic/yexception.h>
+#include <util/generic/ylimits.h>
 
 #include <utility>
 
@@ -71,6 +73,9 @@ void TCacheAccounting::ReleaseBuffer(const TSharedData& buffer) noexcept {
 
 ui64 TCacheAccounting::MetadataFootprint(const NPageCollection::IPageCollection& collection) {
     const ui64 footprint = collection.GetMetadataMemoryUsage();
+    Y_ENSURE(
+        footprint <= static_cast<ui64>(Max<i64>()),
+        "Metadata footprint " << footprint << " exceeds the cache accounting limit");
     Y_DEBUG_ABORT_UNLESS(
         footprint >= collection.GetMetadataBuffer().GetAllocationSize(),
         "Metadata footprint omits its backing allocation");
