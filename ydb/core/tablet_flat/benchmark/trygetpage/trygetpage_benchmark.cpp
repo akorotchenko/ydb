@@ -243,11 +243,13 @@ NSharedCache::TCacheCapacityConfig MakeLockFreeCapacity(
     }
     Y_ENSURE(pages > 0);
 
-    // Include all copied pages and collection owners, with room in the Hot rings
-    // for pages displaced from their initial level
+    // Include all copied pages and collection owners. Fresh pages occupy L1 and L0,
+    // which together have room for about three fifths of the handles.
     const ui64 entries = (pages + slots.size()) * partCount;
-    Y_ENSURE(entries > 0 && entries <= (ui64{ 1 } << NSharedCache::MaxCacheAddressBits) / 3);
-    const auto addressBits = std::bit_width(3 * entries - 1);
+    const ui64 maxHandles = ui64{ 1 } << NSharedCache::MaxCacheAddressBits;
+    Y_ENSURE(entries > 0 && entries <= maxHandles * 3 / 5);
+    const ui64 minHandles = (5 * entries + 2) / 3;
+    const auto addressBits = std::bit_width(minHandles - 1);
     const ui64 expectedPageSize = Max<ui64>(128, (bytes + pages - 1) / pages);
     NSharedCache::TCacheCapacityConfig capacity;
     Y_ENSURE(
