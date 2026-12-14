@@ -147,7 +147,8 @@ Y_UNIT_TEST_SUITE(TFlatTableLongTxLarge) {
 // Note: this test requires too much memory when sanitizers are enabled
 #if !defined(_tsan_enabled_) && !defined(_msan_enabled_) && !defined(_asan_enabled_)
     Y_UNIT_TEST(LargeDeltaChain) {
-        TMyEnvBase env;
+        // Allow for the oversized compacted page and the many sticky metadata handles.
+        TMyEnvBase env(5_GB, 8_MB);
 
         //env->SetLogPriority(NKikimrServices::RESOURCE_BROKER, NActors::NLog::PRI_DEBUG);
         //env->SetLogPriority(NKikimrServices::TABLET_EXECUTOR, NActors::NLog::PRI_DEBUG);
@@ -213,7 +214,7 @@ Y_UNIT_TEST_SUITE(TFlatTableLongTxLarge) {
     }
 
     Y_UNIT_TEST(LargeDeltaChainRoundTrip) {
-        TMyEnvBase env;
+        TMyEnvBase env(5_GB, 8_MB);
 
         env.FireDummyTablet(ui32(NFake::TDummy::EFlg::Comp));
 
