@@ -204,18 +204,22 @@ public:
             if (const auto* batch = Env->GetOpBatch();
                 batch && State.size() == Meta.LevelCount())
             {
-                CurrentHash = std::exchange(NextHash, std::nullopt);
+                CurrentHash = NextHash;
+                NextHash = std::exchange(Next2Hash, std::nullopt);
+                if (NextHash) {
+                    batch->PrefetchPageHandle(*NextHash);
+                }
                 const auto& node = *State.back().Node;
-                const TRecIdx lookahead = next + 1;
-                if (lookahead < node.GetChildrenCount()) {
+                if (node.GetChildrenCount() - next > 2) {
+                    const TRecIdx lookahead = next + 2;
                     const auto* partStore = CheckedCast<const TCachePartStore*>(Part);
                     const auto& collection = partStore->PageCollections.at(Part->DataSlot(GroupId));
                     if (Meta.HasRootV2()) {
                         const auto offset = node.GetChildV2Offset(lookahead);
-                        NextHash = batch->PrefetchPageBucket(
+                        Next2Hash = batch->PrefetchPageBucket(
                             collection.CacheItem(), static_cast<ui64>(offset));
                     } else {
-                        NextHash = batch->PrefetchPageBucketById(
+                        Next2Hash = batch->PrefetchPageBucketById(
                             collection, node.GetChildV1PageId(lookahead));
                     }
                 }
@@ -326,6 +330,7 @@ private:
     void ResetPrefetchedHashes() noexcept {
         CurrentHash.reset();
         NextHash.reset();
+        Next2Hash.reset();
     }
 
     template<typename TSeek>
@@ -422,6 +427,7 @@ private:
     TVector<TNodeState> State;
     std::optional<ui32> CurrentHash;
     std::optional<ui32> NextHash;
+    std::optional<ui32> Next2Hash;
 };
 
 }

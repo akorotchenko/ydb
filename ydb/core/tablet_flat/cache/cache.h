@@ -1606,6 +1606,15 @@ public:
         return hash;
     }
 
+    Y_FORCE_INLINE void PrefetchPageHandle(ui32 hash) const noexcept {
+        const auto bucket = hash & Operation_->EntrySpaceState().BucketMask();
+        const auto item =
+            TCacheItem::FromRaw(Operation_->Buckets()[bucket].load(std::memory_order_relaxed));
+        if (Operation_->Contains(item)) {
+            Y_PREFETCH_READ(Operation_->Handles() + item.Index(), 3);
+        }
+    }
+
     Y_FORCE_INLINE std::optional<ui32> PrefetchPageBucketById(
         const TCacheCollectionRefImpl<TTraits>& collection,
         NTable::NPage::TPageId pageId) const noexcept
