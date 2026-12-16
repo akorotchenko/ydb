@@ -93,13 +93,10 @@ Y_FORCE_INLINE int CompareKnownCacheKeys(
     const TCacheKey& right,
     ui32 rightHash) noexcept
 {
-    const ui32 leftOrder = ReverseBits(leftHash);
-    const ui32 rightOrder = ReverseBits(rightHash);
-    if (leftOrder < rightOrder) {
-        return -1;
-    }
-    if (leftOrder > rightOrder) {
-        return 1;
+    // The lowest differing bit decides the reversed-bit order.
+    if (const ui32 diff = rightHash - leftHash) {
+        const ui32 lowestDifferingBit = diff & (0u - diff);
+        return (leftHash & lowestDifferingBit) ? 1 : -1;
     }
     constexpr EItemKind rightKind = IsPage ? EItemKind::Page : EItemKind::Collection;
     if (left.Kind() < rightKind) {
