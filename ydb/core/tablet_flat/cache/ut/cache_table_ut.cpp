@@ -1803,6 +1803,26 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         UNIT_ASSERT(!SpaceHazardIsActive(CurrentThreadHazard().State.load()));
     }
 
+    Y_UNIT_TEST(MismatchedPrefetchedPageHeadFallsBackToLookup) {
+        TFixture fixture;
+        auto& cache = *fixture.Cache;
+        const auto collection = CreateModeCollection(
+            cache, fixture.Registry, TLogoBlobID(295, 297, 6), ECacheMode::Regular);
+        InsertReadyPage(cache, TCacheKey::Page(collection, 1));
+
+        auto batch = cache.BeginOpBatch();
+        batch.PrefetchPageHandle(HashPageKey(collection, 1));
+        batch.PrefetchPageHandle(std::nullopt);
+
+        const auto expected = InsertReadyPage(cache, TCacheKey::Page(collection, 2));
+        const auto page = batch.ProcessPage([&](auto& cacheOp) {
+            TOperationItemRef<TTestTraits> ref(cacheOp.SpaceOperation());
+            UNIT_ASSERT(cacheOp.FindPage(collection, 2, ref.Get()) == ECacheResultStatus::Hit);
+            return cacheOp.BuildPageRef(ref.Take());
+        });
+        UNIT_ASSERT(page && page.CacheItem() == expected);
+    }
+
     Y_UNIT_TEST(OperationCollectionAdmissionReturnsCanonicalReadyOwner) {
         TFixture fixture;
         auto& cache = *fixture.Cache;

@@ -1201,7 +1201,8 @@ public: // Cache table operations
             operator()(NDetail::TFoundItem& found) const noexcept
             {
                 return CacheOp.Cache_.Table_.FindPage(
-                    CacheOp.SpaceOp_, Collection, Offset, Hash, found);
+                    CacheOp.SpaceOp_, Collection, Offset, Hash, found,
+                    std::exchange(CacheOp.PrefetchedPageHead_, {}));
             }
         };
 
@@ -1541,6 +1542,10 @@ public: // Resizing
 private:
     friend class TCacheImpl<TTraits>;
     friend class TCacheOperation<TTraits>;
+    friend class TCacheOpBatch<TTraits>;
+
+    // An unowned hint for this pinned space operation
+    mutable TCacheItem PrefetchedPageHead_;
 
     Y_FORCE_INLINE TCacheOperationView(
             TCacheImpl<TTraits>& cache,
@@ -1606,11 +1611,16 @@ public:
         return hash;
     }
 
-    Y_FORCE_INLINE void PrefetchPageHandle(ui32 hash) const noexcept {
-        const auto bucket = hash & Operation_->EntrySpaceState().BucketMask();
+    Y_FORCE_INLINE void PrefetchPageHandle(std::optional<ui32> hash) const noexcept {
+        Operation_->PrefetchedPageHead_ = std::exchange(NextPrefetchedPageHead_, {});
+        if (!hash) {
+            return;
+        }
+        const auto bucket = *hash & Operation_->EntrySpaceState().BucketMask();
         const auto item =
-            TCacheItem::FromRaw(Operation_->Buckets()[bucket].load(std::memory_order_relaxed));
-        if (Operation_->Contains(item)) {
+            TCacheItem::FromRaw(Operation_->Buckets()[bucket].load(std::memory_order_acquire));
+        if (Operation_->Contains(item) && !item.IsFrozen() && !item.IsResizeMarker()) {
+            NextPrefetchedPageHead_ = item;
             Y_PREFETCH_READ(Operation_->Handles() + item.Index(), 3);
         }
     }
@@ -1639,6 +1649,7 @@ private:
 
     TCacheImpl<TTraits>& Cache_;
     std::optional<TOperation> Operation_;
+    mutable TCacheItem NextPrefetchedPageHead_;
     ui32 OpPageCount_ = 0;
 };
 
@@ -1647,7 +1658,9 @@ Y_FORCE_INLINE TCacheOpBatch<TTraits>::TCacheOpBatch(TCacheOpBatch&& other) noex
     : Cache_(other.Cache_)
     , Operation_(std::move(other.Operation_))
     , OpPageCount_(other.OpPageCount_)
-{}
+{
+    // Discard prefetched heads when moving the batch
+}
 
 template <class TTraits>
 Y_FORCE_INLINE TCacheOpBatch<TTraits>::TCacheOpBatch(TCacheImpl<TTraits>& cache) noexcept
@@ -1674,6 +1687,7 @@ Y_FORCE_INLINE auto TCacheOpBatch<TTraits>::ProcessPage(TAction&& action) {
 template <class TTraits>
 Y_FORCE_INLINE void TCacheOpBatch<TTraits>::Restart() noexcept {
     Operation_.reset();
+    NextPrefetchedPageHead_ = {};
     OpPageCount_ = 0;
     Operation_.emplace(Cache_.BeginOperation());
 }
