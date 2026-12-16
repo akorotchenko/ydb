@@ -206,9 +206,7 @@ public:
             {
                 CurrentHash = NextHash;
                 NextHash = std::exchange(Next2Hash, std::nullopt);
-                if (NextHash) {
-                    batch->PrefetchPageHandle(*NextHash);
-                }
+                batch->PrefetchPageHandle(NextHash);
                 const auto& node = *State.back().Node;
                 if (node.GetChildrenCount() - next > 2) {
                     const TRecIdx lookahead = next + 2;
