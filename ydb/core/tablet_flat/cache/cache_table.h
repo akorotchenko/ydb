@@ -157,14 +157,12 @@ public: // Cache table operations
         ui64 offset,
         NDetail::TFoundItem& found) noexcept;
 
-    // A non-null prefetched head must be validated in this pinned space operation
     Y_FORCE_INLINE ECacheResultStatus FindPage(
         TSpaceOperation& spaceOp,
         TCollectionCacheItem collection,
         ui64 offset,
         ui32 hash,
-        NDetail::TFoundItem& found,
-        TCacheItem prefetchedHead = {}) noexcept;
+        NDetail::TFoundItem& found) noexcept;
 
     Y_FORCE_INLINE ECacheResultStatus FindCollection(
         TSpaceOperation& spaceOp,
@@ -616,31 +614,8 @@ Y_FORCE_INLINE ECacheResultStatus TCacheTableImpl<TTraits>::FindPage(
     TCollectionCacheItem collection,
     ui64 offset,
     ui32 hash,
-    NDetail::TFoundItem& found,
-    TCacheItem prefetchedHead) noexcept
+    NDetail::TFoundItem& found) noexcept
 {
-    if (!prefetchedHead.IsNull()) {
-        Y_DEBUG_ABORT_UNLESS(
-            spaceOp.Contains(prefetchedHead)
-            && !prefetchedHead.IsFrozen()
-            && !prefetchedHead.IsResizeMarker());
-        const auto& handle = spaceOp.Handles()[prefetchedHead.Index()];
-        const auto next = TCacheItem::FromRaw(handle.Next.load(std::memory_order_acquire));
-        const auto key0 = handle.Key0.load(std::memory_order_acquire);
-        const auto key1 = handle.Key1.load(std::memory_order_acquire);
-        Cache_.InvokeHook(ECacheHookPoint::BeforeTableItemValidation, prefetchedHead);
-        const auto state = THandleState::FromRaw(handle.State.load(std::memory_order_acquire));
-        if (!next.IsFrozen()
-            && prefetchedHead.Matches(state)
-            && state.IsPageKind()
-            && state.IsReady()
-            && key0 == collection.Raw()
-            && key1 == offset)
-        {
-            found = { .Item = prefetchedHead, .State = state, .Equal = true };
-            return ECacheResultStatus::Hit;
-        }
-    }
     return FindOrInsert<false, true>(
         spaceOp, TCacheKey::Page(collection, offset), hash, spaceOp.EntrySpaceState(), found);
 }

@@ -206,7 +206,9 @@ public:
             {
                 CurrentHash = NextHash;
                 NextHash = std::exchange(Next2Hash, std::nullopt);
-                batch->PrefetchPageHandle(NextHash);
+                if (NextHash) {
+                    batch->PrefetchHandle(*NextHash);
+                }
                 const auto& node = *State.back().Node;
                 if (node.GetChildrenCount() - next > 2) {
                     const TRecIdx lookahead = next + 2;
@@ -214,10 +216,10 @@ public:
                     const auto& collection = partStore->PageCollections.at(Part->DataSlot(GroupId));
                     if (Meta.HasRootV2()) {
                         const auto offset = node.GetChildV2Offset(lookahead);
-                        Next2Hash = batch->PrefetchPageBucket(
+                        Next2Hash = batch->PrefetchBucket(
                             collection.CacheItem(), static_cast<ui64>(offset));
                     } else {
-                        Next2Hash = batch->PrefetchPageBucketById(
+                        Next2Hash = batch->PrefetchBucketById(
                             collection, node.GetChildV1PageId(lookahead));
                     }
                 }
