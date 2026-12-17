@@ -326,7 +326,9 @@ Y_UNIT_TEST_SUITE(TCacheItemTest) {
         UNIT_ASSERT_VALUES_EQUAL(handle.Next.load(), 0);
         UNIT_ASSERT_VALUES_EQUAL(handle.Key0.load(), 0);
         UNIT_ASSERT_VALUES_EQUAL(handle.Key1.load(), 0);
-        UNIT_ASSERT_VALUES_EQUAL(handle.Metadata.PayloadBytes, 0);
+        UNIT_ASSERT(handle.Metadata.Type == NTable::NPage::EPage::Undef);
+        UNIT_ASSERT_VALUES_EQUAL(handle.Metadata.HashHigh16.load(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(handle.Metadata.Crc32, 0);
         UNIT_ASSERT_VALUES_EQUAL(handle.ColdVersion.load(), 0);
         UNIT_ASSERT_VALUES_EQUAL(handle.NextInOwner.load(), 0);
     }

@@ -233,8 +233,8 @@ Y_FORCE_INLINE NTable::NPage::TPageLocation TPageFetchImpl<TTraits>::Location() 
     return {
         NTable::NPage::TPageOffset::FromRaw(handle.Key1.load(std::memory_order_relaxed)),
         handle.Payload.PendingPage.Size.load(std::memory_order_relaxed),
-        handle.Metadata.Page.Type,
-        handle.Metadata.Page.Crc32,
+        handle.Metadata.Type,
+        handle.Metadata.Crc32,
     };
 }
 

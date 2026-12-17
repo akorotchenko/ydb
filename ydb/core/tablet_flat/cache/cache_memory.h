@@ -132,25 +132,6 @@ public:
     // Sticky ownership counts page payloads; collection records contribute only to the resident-state estimates.
     void ReleaseStickyOwnedBytes(EItemKind kind, ui64 bytes) noexcept;
 
-    ui64 Collections() const noexcept {
-        return Collections_.load(std::memory_order_relaxed);
-    }
-
-    ui64 CollectionBytes() const noexcept {
-        return CollectionBytes_.load(std::memory_order_relaxed);
-    }
-
-    void AddCollection(ui64 bytes) noexcept {
-        CollectionBytes_.fetch_add(bytes, std::memory_order_relaxed);
-        Collections_.fetch_add(1, std::memory_order_relaxed);
-    }
-
-    void RemoveCollection(ui64 bytes) noexcept {
-        const ui64 previous = Collections_.fetch_sub(1, std::memory_order_relaxed);
-        Y_ABORT_UNLESS(previous != 0);
-        SubtractExactBytes(CollectionBytes_, bytes);
-    }
-
     ui64 InMemoryEligibleResidentBytes() const noexcept {
         return InMemoryEligibleResidentBytes_.load(std::memory_order_relaxed);
     }
@@ -249,8 +230,6 @@ private: // Data members
     std::atomic<ui64> InMemoryPageLimit_{ 0 };
     std::atomic<ui64> InMemoryOwnedBytes_{ 0 };
     std::atomic<ui64> InMemoryOwnedPages_{ 0 };
-    std::atomic<ui64> Collections_{ 0 };
-    std::atomic<ui64> CollectionBytes_{ 0 };
     std::atomic<ui64> InMemoryEligibleResidentBytes_{ 0 };
     std::atomic<ui64> InMemoryEligibleReadyBytes_{ 0 };
     std::atomic<ui64> CurrentLimit_{ 0 };

@@ -127,8 +127,6 @@ inline int CompareCacheKeys(const TCacheKey& left, const TCacheKey& right) noexc
     return CompareCacheKeys(left, left.Hash(), right, right.Hash());
 }
 
-// The caller owns a fresh handle or has observed its current generation before rewriting its key
-void StoreCacheKey(THandle& handle, const TCacheKey& key) noexcept;
 TCacheKey LoadCacheKey(const THandle& handle, EItemKind kind) noexcept;
 
 template <class TTraits = TProdTraits>
@@ -172,11 +170,13 @@ public: // Cache table operations
     ECacheResultStatus FindPageForInsert(
         TSpaceOperation& spaceOp,
         const TCacheKey& key,
+        ui32 hash,
         TInsertPosition& found) noexcept;
 
     ECacheResultStatus FindCollectionForInsert(
         TSpaceOperation& spaceOp,
         const TCacheKey& key,
+        ui32 hash,
         TInsertPosition& found) noexcept;
 
     bool InsertAt(
@@ -281,6 +281,7 @@ private: // Table helpers
         ui32 hash,
         ui32 bucket,
         bool followsSplitSuffix,
+        bool sameLow16HashBits,
         TFoundItem& result) noexcept;
 
     template <ETombstoneMode Mode, bool IsPage, bool ResizeActive>
@@ -386,6 +387,16 @@ Y_FORCE_INLINE ui32 HashCollectionKey(const TLogoBlobID& id) noexcept {
     return NDetail::FinishCacheKeyHash(NDetail::HashCacheKeyWord(hash, words[2]));
 }
 
+// The caller owns a fresh handle or has observed its current generation before rewriting its key
+Y_FORCE_INLINE void StoreCacheKey(THandle& handle, const TCacheKey& key, ui16 hashHigh16) noexcept {
+    handle.Key0.store(key.Word(0), std::memory_order_release);
+    handle.Key1.store(key.Word(1), std::memory_order_release);
+    if (key.IsCollectionKind()) {
+        handle.Payload.InitializeCollection(key.Word(2));
+    }
+    handle.Metadata.HashHigh16.store(hashHigh16, std::memory_order_release);
+}
+
 template <class TTraits>
 template <typename TCacheTableImpl<TTraits>::ETombstoneMode Mode, bool IsPage>
 Y_FORCE_INLINE bool TCacheTableImpl<TTraits>::FindInBucket(
@@ -394,9 +405,11 @@ Y_FORCE_INLINE bool TCacheTableImpl<TTraits>::FindInBucket(
     ui32 hash,
     ui32 bucket,
     bool followsSplitSuffix,
+    bool sameLow16HashBits,
     TFoundItem& result) noexcept
 {
     Y_DEBUG_ABORT_UNLESS(key.IsPageKind() == IsPage);
+    const ui32 orderHash = sameLow16HashBits ? hash >> 16 : hash;
 
 restart:
     result.Link = &spaceOp.Buckets()[bucket];
@@ -425,6 +438,8 @@ restart:
         const ui64 key0 = handle.Key0.load(std::memory_order_acquire);
         const ui64 key1 = handle.Key1.load(std::memory_order_acquire);
         const ui64 key2 = handle.Payload.LoadWord(0);
+        const ui16 hashHigh16 =
+            sameLow16HashBits ? handle.Metadata.HashHigh16.load(std::memory_order_acquire) : 0;
         Cache_.InvokeHook(ECacheHookPoint::BeforeTableItemValidation, result.Item);
         const THandleState state =
             THandleState::FromRaw(handle.State.load(std::memory_order_acquire));
@@ -471,7 +486,8 @@ restart:
             result.State = state;
             return true;
         }
-        if (NDetail::CompareKnownCacheKeys<IsPage>(itemKey, itemKey.Hash(), key, hash) > 0) {
+        const ui32 itemOrderHash = sameLow16HashBits ? hashHigh16 : itemKey.Hash();
+        if (NDetail::CompareKnownCacheKeys<IsPage>(itemKey, itemOrderHash, key, orderHash) > 0) {
             return true;
         }
         result.Link = &handle.Next;
@@ -529,8 +545,12 @@ TCacheTableImpl<TTraits>::FindRoute(
     TBucketRoute& route,
     TFoundItem& result) noexcept
 {
+    // Both sides of the route must share the low 16 bits before using the stored hash.
+    const bool sameLow16HashBits =
+        ResizeActive ? route.Resize.SplitBit() >= (1u << 16) : spaceState.BucketMask() >= 0xffff;
     if (!FindInBucket<Mode, IsPage>(
-            spaceOp, key, hash, route.Bucket, route.FollowsSplitSuffix, result))
+            spaceOp, key, hash, route.Bucket, route.FollowsSplitSuffix, sameLow16HashBits,
+            result))
     {
         Cache_.Space_->RefreshBucketRoute(spaceState, route.Resize);
         return EBucketRouteResult::Retry;

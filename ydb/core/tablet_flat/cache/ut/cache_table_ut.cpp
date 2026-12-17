@@ -214,10 +214,11 @@ public:
         return cache.AllocatePage(collection, offset, size, type, crc32, sticky);
     }
 
-    static TCollectionCacheItem
-    AllocateCollection(TTestCache& cache, const TLogoBlobID& id, ui64 bytes) noexcept
+    static TCollectionCacheItem AllocateCollection(
+        TTestCache& cache,
+        const TLogoBlobID& id) noexcept
     {
-        return cache.AllocateCollection(id, bytes);
+        return cache.AllocateCollection(id);
     }
 
     template <class TTraits>
@@ -470,13 +471,13 @@ public:
 
     static NTable::NPage::EPage PageType(TTestCache& cache, ui32 index) noexcept {
         return WithHandle(cache, index, [](THandle& handle) {
-            return handle.Metadata.Page.Type;
+            return handle.Metadata.Type;
         });
     }
 
     static ui32 PageCrc32(TTestCache& cache, ui32 index) noexcept {
         return WithHandle(cache, index, [](THandle& handle) {
-            return handle.Metadata.Page.Crc32;
+            return handle.Metadata.Crc32;
         });
     }
 
@@ -1452,11 +1453,8 @@ ECacheResultStatus FindOrInsertPage(
     return TCacheTestAccess::FindOrInsert(cache, collection, page, sticky, inserted, hit);
 }
 
-TCollectionCacheItem
-AllocateCollection(TTestCache& cache, const TCacheKey& key, size_t backingSize = 0)
-{
-    Y_UNUSED(backingSize);
-    return TCacheTestAccess::AllocateCollection(cache, CollectionId(key), 0);
+TCollectionCacheItem AllocateCollection(TTestCache& cache, const TCacheKey& key) {
+    return TCacheTestAccess::AllocateCollection(cache, CollectionId(key));
 }
 
 TCollectionResult FindCollection(TTestCache& cache, const TCacheKey& key) {
@@ -1596,18 +1594,22 @@ Y_UNIT_TEST_SUITE(TCacheTableKeyTest) {
     Y_UNIT_TEST(PageKeyRoundTripIgnoresSizeWord) {
         THandle handle;
         const auto key = TCacheKey::Page(MakeCollectionCacheItem(5, 17), 1234);
-        StoreCacheKey(handle, key);
+        const auto hashHigh16 = static_cast<ui16>(key.Hash() >> 16);
+        StoreCacheKey(handle, key, hashHigh16);
         handle.Payload.InitializeCollection(98765);
 
         UNIT_ASSERT(LoadCacheKey(handle, EItemKind::Page) == key);
+        UNIT_ASSERT_VALUES_EQUAL(handle.Metadata.HashHigh16.load(), hashHigh16);
     }
     Y_UNIT_TEST(CollectionKeyRoundTripUsesAllWords) {
         THandle handle;
         const auto key = TCacheKey::Collection(TLogoBlobID(11, 22, 33));
-        StoreCacheKey(handle, key);
+        const auto hashHigh16 = static_cast<ui16>(key.Hash() >> 16);
+        StoreCacheKey(handle, key, hashHigh16);
 
         UNIT_ASSERT(LoadCacheKey(handle, EItemKind::Collection) == key);
         UNIT_ASSERT_VALUES_EQUAL(handle.Payload.LoadWord(0), 33);
+        UNIT_ASSERT_VALUES_EQUAL(handle.Metadata.HashHigh16.load(), hashHigh16);
     }
     Y_UNIT_TEST(HashUsesEveryTypedKeyWord) {
         const auto token = MakeCollectionCacheItem(1, 2);
@@ -5954,13 +5956,16 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
                 constexpr ui64 size = 64;
                 candidate = cacheOp.TryAllocateReservedItem(size + TSharedData::OverheadSize, 1);
                 UNIT_ASSERT(!candidate.IsNull());
+                const auto hashHigh16 = static_cast<ui16>(HashPageKey({}, 1) >> 16);
                 cacheOp.Items().InitializePage(
-                    candidate, {}, 1, size, NTable::NPage::EPage::DataPage, 0, EStickyState::None,
-                    true, false);
+                    candidate, {}, 1, hashHigh16, size, NTable::NPage::EPage::DataPage, 0,
+                    EStickyState::None, true, false);
             } else {
                 candidate = cacheOp.Allocate();
                 UNIT_ASSERT(!candidate.IsNull());
-                cacheOp.Items().InitializeCollection(candidate, TLogoBlobID(235, 236, 1), 0);
+                const TLogoBlobID id(235, 236, 1);
+                cacheOp.Items().InitializeCollection(
+                    candidate, id, static_cast<ui16>(HashCollectionKey(id) >> 16));
             }
         }
         observation.Cache = fixture.Cache.Get();
@@ -9601,7 +9606,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
             TCacheTestAccess::MakeReady(
                 *fixture.Cache, fixture.Registry, inserted,
                 MakeCollection(id, location.BackingSize)));
-        UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->CollectionBytes(), location.AccountedBytes());
+        UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->Collections(), 1);
         UNIT_ASSERT_VALUES_EQUAL(TCacheTestAccess::FreeCount(*fixture.Cache), freeBefore - 2);
         UNIT_ASSERT_VALUES_EQUAL(
             TCacheTestAccess::CollectionListHead(fixture.Registry), inserted.Index());
@@ -10822,35 +10827,42 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         UNIT_ASSERT(TCacheTestAccess::TryReleaseTransition(*fixture.Cache, shrink));
         UNIT_ASSERT(TCacheTestAccess::CommitTransition(*fixture.Cache, shrink));
     }
-    void CheckTypedLookupAcrossResize(bool growing, bool entryActive, bool assignedEntry = false) {
+    void CheckTypedLookupAcrossResize(
+        bool growing, bool entryActive, bool assignedEntry = false, ui8 addressBits = 6)
+    {
+        const ui8 grownAddressBits = addressBits + 1;
+        const ui32 splitBit = ui32{ 1 } << addressBits;
+        const ui32 mask = (splitBit << 1) - 1;
         TCacheCapacityConfig reserved;
-        UNIT_ASSERT(TryCalculateCacheFootprint(7, 4096, 0, 8, reserved));
-        TFixture fixture(6, 8, 7, reserved.Limit);
+        UNIT_ASSERT(TryCalculateCacheFootprint(grownAddressBits, 4096, 0, 8, reserved));
+        TFixture fixture(addressBits, 8, grownAddressBits, reserved.Limit);
         auto& cache = *fixture.Cache;
         if (!growing) {
             TTransition growth;
             UNIT_ASSERT(
                 TCacheTestAccess::PrepareTransition(cache, fixture.ReservedCapacity, growth)
                 == EPrepareResult::Prepared);
-            UNIT_ASSERT(TCacheTestAccess::PublishMigrationView(cache, growth));
+            do {
+                UNIT_ASSERT(TCacheTestAccess::PublishMigrationView(cache, growth));
+            } while (growth.Phase() == ETransitionPhase::InitializeGrowth);
             UNIT_ASSERT(TCacheTestAccess::TryDrainTransition(cache, growth));
-            UNIT_ASSERT(TCacheTestAccess::BeginBucketResize(cache, 7));
+            UNIT_ASSERT(TCacheTestAccess::BeginBucketResize(cache, grownAddressBits));
             CompleteBucketResize(cache, *fixture.Space);
             CommitTransition(cache, growth);
         }
 
         auto parent = MakeReviewRetainedCollection(fixture, TLogoBlobID(111, 50021, 1));
         UNIT_ASSERT(cache.SetCollectionPagesCacheMode(parent.CacheItem(), ECacheMode::Regular));
-        const auto pageKey = ReviewKeyForBucket(parent.CacheItem(), 127, 64, 110000);
+        const auto pageKey = ReviewKeyForBucket(parent.CacheItem(), mask, splitBit, 110000);
         const auto missingPageKey =
-            ReviewKeyForBucket(parent.CacheItem(), 127, 64, pageKey.Word(1) + 1);
+            ReviewKeyForBucket(parent.CacheItem(), mask, splitBit, pageKey.Word(1) + 1);
         const auto page = InsertReadyPage(cache, pageKey);
         TLogoBlobID collectionId;
         TLogoBlobID missingCollectionId;
         for (ui64 value = 1; !missingCollectionId; ++value) {
             UNIT_ASSERT(value < (1u << 20));
             const TLogoBlobID id(111, 50022, value);
-            if ((HashCollectionKey(id) & 127) == 64) {
+            if ((HashCollectionKey(id) & mask) == splitBit) {
                 if (!collectionId) {
                     collectionId = id;
                 } else {
@@ -10864,7 +10876,9 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         UNIT_ASSERT(
             TCacheTestAccess::PrepareTransition(cache, target, transition)
             == EPrepareResult::Prepared);
-        UNIT_ASSERT(TCacheTestAccess::PublishMigrationView(cache, transition));
+        do {
+            UNIT_ASSERT(TCacheTestAccess::PublishMigrationView(cache, transition));
+        } while (transition.Phase() == ETransitionPhase::InitializeGrowth);
         UNIT_ASSERT(TCacheTestAccess::TryDrainTransition(cache, transition));
         if (entryActive) {
             UNIT_ASSERT(TCacheTestAccess::BeginBucketResize(cache, target.AddressBits));
@@ -10938,6 +10952,11 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
 
     Y_UNIT_TEST(TypedLookupUsesAssignedRoutingSeedAcrossShrink) {
         CheckTypedLookupAcrossResize(false, true, true);
+    }
+
+    Y_UNIT_TEST(TypedLookupUsesStoredHashAcrossResize) {
+        CheckTypedLookupAcrossResize(true, false, false, 16);
+        CheckTypedLookupAcrossResize(false, false, false, 16);
     }
 
     Y_UNIT_TEST(LiveColdReferenceDoesNotPinRingAlias) {
@@ -12020,6 +12039,41 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->ColdBytes(), 0);
         UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->ColdReclaimableBytes(), 0);
         UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->ColdReclaimableItems(), 0);
+    }
+
+    Y_UNIT_TEST(ColdCollectionMetadataIsReclaimableWhenUnowned) {
+        TFixture fixture;
+        auto& cache = *fixture.Cache;
+        const TLogoBlobID id(505, 506, 1);
+        TCollectionCacheItem collection;
+        TTestCacheCollectionRef held;
+        UNIT_ASSERT(
+            cache.FindOrInsert({ .Id = id }, collection, held) == ECacheResultStatus::Inserted);
+        auto value = MakeCollection(id);
+        const auto metadataBytes = value->PageCollection()->GetMetadataMemoryUsage();
+        UNIT_ASSERT(cache.MakeReady(collection, std::move(value), held));
+        UNIT_ASSERT(cache.DetachCollection(collection));
+        held.Drop();
+
+        const auto checkReclaimable = [&](ui64 bytes, ui64 items) {
+            UNIT_ASSERT_VALUES_EQUAL(cache.ColdReclaimableBytes(), 0);
+            UNIT_ASSERT_VALUES_EQUAL(cache.ColdReclaimableBytes(EItemKind::Collection), bytes);
+            UNIT_ASSERT_VALUES_EQUAL(cache.ColdReclaimableItems(), items);
+        };
+
+        UNIT_ASSERT(TCacheTestAccess::EvictFromHot(cache, collection));
+        checkReclaimable(metadataBytes, 1);
+        UNIT_ASSERT_VALUES_EQUAL(cache.MetadataBytes(), metadataBytes);
+        UNIT_ASSERT(cache.Find(id, held) == ECacheResultStatus::Hit);
+        checkReclaimable(0, 0);
+        UNIT_ASSERT_VALUES_EQUAL(cache.MetadataBytes(), metadataBytes);
+        held.Drop();
+        checkReclaimable(metadataBytes, 1);
+
+        UNIT_ASSERT(cache.ReclaimCold());
+        checkReclaimable(0, 0);
+        UNIT_ASSERT_VALUES_EQUAL(cache.MetadataBytes(), 0);
+        UNIT_ASSERT(cache.Find(id, held) == ECacheResultStatus::Miss);
     }
 
     Y_UNIT_TEST(HeldColdBytesDoNotSuppressHotShrinkUnderPressure) {
@@ -13309,7 +13363,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
             TCacheTestAccess::MakeReady(
                 *fixture.Cache, fixture.Registry, inserted, std::move(value)));
         UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->ResidentBytes(), 0);
-        UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->CollectionBytes(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->Collections(), 1);
         UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->MetadataBytes(), bytes);
         UNIT_ASSERT_VALUES_EQUAL(
             fixture.Cache->OverallUsage(), ExpectedOverallUsage(*fixture.Cache, 0, bytes));
@@ -16950,23 +17004,22 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
 
         const auto collectionKey = TCacheKey::Collection(TLogoBlobID(4, 5, 6));
         constexpr size_t BackingSize = 317;
-        const ui64 collectionBytes = 0;
-        const auto collection = AllocateCollection(*fixture.Cache, collectionKey, BackingSize);
+        const auto collection = AllocateCollection(*fixture.Cache, collectionKey);
         UNIT_ASSERT(collection);
         UNIT_ASSERT(
             TCacheTestAccess::MakeReadyUnregistered(
                 *fixture.Cache, collection,
                 MakeCollection(CollectionId(collectionKey), BackingSize)));
-        UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->ResidentBytes(), collectionBytes);
-        UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->StickyBytes(), collectionBytes);
-        UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->CollectionBytes(), collectionBytes);
+        UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->ResidentBytes(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->StickyBytes(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->Collections(), 1);
 
         TCacheTestAccess::DiscardCandidate(*fixture.Cache, collection);
         UNIT_ASSERT_VALUES_EQUAL(
             TCacheTestAccess::CollectionValue(*fixture.Cache, collection.Index()), nullptr);
         UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->ResidentBytes(), 0);
         UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->StickyBytes(), 0);
-        UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->CollectionBytes(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->Collections(), 0);
         UNIT_ASSERT_VALUES_EQUAL(
             fixture.Cache->OverallUsage(), ExpectedOverallUsage(*fixture.Cache, 0));
     }

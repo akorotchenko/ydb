@@ -25,14 +25,6 @@ int CompareCacheKeys(
     return NDetail::CompareKnownCacheKeys<false>(left, leftHash, right, rightHash);
 }
 
-void StoreCacheKey(THandle& handle, const TCacheKey& key) noexcept {
-    handle.Key0.store(key.Word(0), std::memory_order_release);
-    handle.Key1.store(key.Word(1), std::memory_order_release);
-    if (key.IsCollectionKind()) {
-        handle.Payload.InitializeCollection(key.Word(2));
-    }
-}
-
 TCacheKey LoadCacheKey(const THandle& handle, EItemKind kind) noexcept {
     const ui64 word0 = handle.Key0.load(std::memory_order_relaxed);
     const ui64 word1 = handle.Key1.load(std::memory_order_relaxed);
@@ -50,22 +42,20 @@ CACHE_TEMPLATE
 ECacheResultStatus TCacheTable::FindPageForInsert(
     TSpaceOperation& spaceOp,
     const TCacheKey& key,
+    ui32 hash,
     TInsertPosition& found) noexcept
 {
-    const auto collection = TCollectionCacheItem::FromValidated(TCacheItem::FromRaw(key.Word(0)));
-    return FindOrInsert<true, true>(
-        spaceOp, key, HashPageKey(collection, key.Word(1)), spaceOp.EntrySpaceState(), found);
+    return FindOrInsert<true, true>(spaceOp, key, hash, spaceOp.EntrySpaceState(), found);
 }
 
 CACHE_TEMPLATE
 ECacheResultStatus TCacheTable::FindCollectionForInsert(
     TSpaceOperation& spaceOp,
     const TCacheKey& key,
+    ui32 hash,
     TInsertPosition& found) noexcept
 {
-    const TLogoBlobID id(key.Word(0), key.Word(1), key.Word(2));
-    return FindOrInsert<true, false>(
-        spaceOp, key, HashCollectionKey(id), spaceOp.EntrySpaceState(), found);
+    return FindOrInsert<true, false>(spaceOp, key, hash, spaceOp.EntrySpaceState(), found);
 }
 
 CACHE_TEMPLATE

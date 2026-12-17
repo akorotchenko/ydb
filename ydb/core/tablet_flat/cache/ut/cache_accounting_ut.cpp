@@ -177,9 +177,13 @@ Y_UNIT_TEST_SUITE(TCacheAccountingTest) {
         const ui64 footprint = accounting.MetadataFootprint(*descriptor);
         UNIT_ASSERT_VALUES_EQUAL(footprint, raw.GetAllocationSize() + 12);
         UNIT_ASSERT_VALUES_EQUAL(accounting.MetadataBytes(), 0);
-        accounting.AddMetadataBytes(footprint);
+        UNIT_ASSERT_VALUES_EQUAL(accounting.Collections(), 0);
+        accounting.AddCollection(footprint);
         UNIT_ASSERT_VALUES_EQUAL(accounting.MetadataBytes(), footprint);
-        accounting.RemoveMetadataBytes(footprint);
+        UNIT_ASSERT_VALUES_EQUAL(accounting.Collections(), 1);
+        accounting.RemoveCollection(footprint);
+        UNIT_ASSERT_VALUES_EQUAL(accounting.MetadataBytes(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(accounting.Collections(), 0);
         UNIT_ASSERT_VALUES_EQUAL(accounting.GetMemoryUsage(), 0);
         UNIT_ASSERT_VALUES_EQUAL(destroyed.load(), 0);
         descriptor.Reset();

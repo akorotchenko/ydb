@@ -398,8 +398,9 @@ bool TCacheEviction<TTraits>::EnforceCurrentLimit(
             const ui64 physical = Cache_.Memory_.PayloadUsage();
             const ui64 limit = Cache_.Memory_.CurrentLimit();
             const ui64 free = limit - Min(limit, physical);
-            const ui64 headroom =
-                Cache_.Memory_.Residency.ColdReclaimableBytes() + free - Min(free, bytes);
+            const ui64 headroom = Cache_.Memory_.Residency.ColdReclaimableBytes(EItemKind::Page)
+                + free
+                - Min(free, bytes);
             const ui64 freeHandles =
                 Cache_.Memory_.Residency.ColdReclaimableItems() + current.View().FreeState->Count();
             const ui64 usable = current.AllocationLimit()

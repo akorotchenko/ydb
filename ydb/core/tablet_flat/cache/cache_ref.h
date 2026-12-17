@@ -198,7 +198,7 @@ public:
         return WithHandle([](const THandle& handle) {
             return NTable::NPage::TPageLocation(
                 NTable::NPage::TPageOffset::FromRaw(handle.Key1.load(std::memory_order_relaxed)),
-                handle.Payload.Page.size(), handle.Metadata.Page.Type, handle.Metadata.Page.Crc32);
+                handle.Payload.Page.size(), handle.Metadata.Type, handle.Metadata.Crc32);
         });
     }
 
@@ -206,7 +206,7 @@ public:
 
     Y_FORCE_INLINE NTable::NPage::EPage GetType() const noexcept {
         return WithHandle([](const THandle& handle) {
-            return handle.Metadata.Page.Type;
+            return handle.Metadata.Type;
         });
     }
 

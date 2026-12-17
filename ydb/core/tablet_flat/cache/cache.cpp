@@ -245,8 +245,8 @@ bool TCache::MatchesCandidateMetadata(
     const ui64 existingSize = existingHandle.Payload.LoadPageSize();
     return (
         candidateSize == existingSize
-        && candidateHandle.Metadata.Page.Type == existingHandle.Metadata.Page.Type
-        && candidateHandle.Metadata.Page.Crc32 == existingHandle.Metadata.Page.Crc32);
+        && candidateHandle.Metadata.Type == existingHandle.Metadata.Type
+        && candidateHandle.Metadata.Crc32 == existingHandle.Metadata.Crc32);
 }
 
 CACHE_TEMPLATE
@@ -282,7 +282,9 @@ TPageCacheItem TCache::AllocatePage(
             owner ? owner->CacheMode_.load(std::memory_order_acquire) : ECacheMode::Regular;
         const EStickyState pageSticky =
             admissionMode == ECacheMode::TryKeepInMemory ? EStickyState::None : sticky;
-        cacheOp.InitializePage(cacheItem, collection, offset, size, type, crc32, pageSticky);
+        const auto hashHigh16 = static_cast<ui16>(HashPageKey(collection, offset) >> 16);
+        cacheOp.InitializePage(
+            cacheItem, collection, offset, hashHigh16, size, type, crc32, pageSticky);
         cacheOp.RefillSpareItem();
     }
     return TPageCacheItem::FromValidated(cacheItem);
@@ -467,12 +469,10 @@ bool TCache::MakeReady(
     Y_DEBUG_ABORT_UNLESS(cacheItem.Matches(state) && state.IsCollectionKind() && state.IsBegin());
     Y_DEBUG_ABORT_UNLESS(
         LoadCacheKey(handle, EItemKind::Collection) == TCacheKey::Collection(value->Id()));
-    Y_DEBUG_ABORT_UNLESS(handle.Metadata.PayloadBytes == value->AccountedBytes());
+    Y_DEBUG_ABORT_UNLESS(value->AccountedBytes() == 0);
 
     const TLogoBlobID id = value->Id();
-    const ui64 bytes = handle.Metadata.PayloadBytes;
-    Memory_.AddCollection(bytes);
-    Accounting().AddMetadataBytes(value->MetadataBytes_);
+    Accounting().AddCollection(value->MetadataBytes_);
     handle.Payload.Collection.Value = value.Get();
     value->CacheItem = TCollectionCacheItem::FromValidated(cacheItem);
     if (registry) {
@@ -523,7 +523,7 @@ void TCache::MakeReadyState(
         const bool wantsInMemory = page
             && pageOwner
             && pageOwner->GetCacheMode() == ECacheMode::TryKeepInMemory
-            && pageOwner->IsInMemoryEligiblePage(handle.Metadata.Page.Type);
+            && pageOwner->IsInMemoryEligiblePage(handle.Metadata.Type);
         if (!sticky && wantsInMemory && !inMemory) {
             inMemory = Memory_.TryReserveInMemory(bytes, Eviction_.InMemoryLimit());
         }
@@ -568,9 +568,9 @@ void TCache::MakeReadyState(
             usage.AddPage(initial.Kind());
             if (pageOwner) {
                 Collections_.AddResidentPageBytes(
-                    *pageOwner, handle.Metadata.Page.Type, static_cast<i64>(bytes));
+                    *pageOwner, handle.Metadata.Type, static_cast<i64>(bytes));
                 Collections_.AddReadyPageBytes(
-                    *pageOwner, handle.Metadata.Page.Type, static_cast<i64>(bytes));
+                    *pageOwner, handle.Metadata.Type, static_cast<i64>(bytes));
             }
             Memory_.CompleteReservedBytes(bytes);
             accounted = destination;
@@ -603,12 +603,12 @@ void TCache::MakeReadyState(
 }
 
 CACHE_TEMPLATE
-TCollectionCacheItem TCache::AllocateCollection(const TLogoBlobID& id, ui64 bytes) noexcept {
-    Y_DEBUG_ABORT_UNLESS(bytes == 0);
+TCollectionCacheItem TCache::AllocateCollection(const TLogoBlobID& id) noexcept {
     auto cacheOp = BeginOperation();
-    const TCacheItem cacheItem = cacheOp.TryAllocateReservedItem(bytes);
+    const TCacheItem cacheItem = cacheOp.TryAllocateReservedItem(0);
     if (!cacheItem.IsNull()) {
-        cacheOp.Items().InitializeCollection(cacheItem, id, bytes);
+        cacheOp.Items().InitializeCollection(
+            cacheItem, id, static_cast<ui16>(HashCollectionKey(id) >> 16));
         cacheOp.RefillSpareItem();
     }
     return TCollectionCacheItem::FromValidated(cacheItem);
@@ -799,8 +799,9 @@ bool TCache::PrepareCandidate(TSpaceOperation& spaceOp, TPageInsertCandidate& ca
         : admissionMode == ECacheMode::TryKeepInMemory ? EStickyState::None
                                                        : candidate.Sticky;
     cacheOp.InitializePage(
-        cacheItem, collection, candidate.Key.Word(1), candidate.Size, candidate.Type,
-        candidate.Crc32, sticky, reserved, candidate.CollectionOwnerHeld);
+        cacheItem, collection, candidate.Key.Word(1), static_cast<ui16>(candidate.Hash >> 16),
+        candidate.Size, candidate.Type, candidate.Crc32, sticky, reserved,
+        candidate.CollectionOwnerHeld);
     THandle& initialized = spaceOp.Handles()[cacheItem.Index()];
     const bool wantsInMemory =
         !THandleState::FromRaw(initialized.State.load(std::memory_order_relaxed)).IsStickyField()
@@ -836,7 +837,7 @@ bool TCache::PrepareCandidate(
     }
     cacheOp.Items().InitializeCollection(
         cacheItem, TLogoBlobID(candidate.Key.Word(0), candidate.Key.Word(1), candidate.Key.Word(2)),
-        candidate.Bytes);
+        static_cast<ui16>(candidate.Hash >> 16));
     candidate.CacheItem = cacheItem;
     return true;
 }
@@ -983,7 +984,8 @@ bool TCache::PreparePageBatch(
         // Only pages that are absent from the table need admission budget: a page that is already resident is
         // a hit or a pending subscription and must be admitted even when the cache is at its limit.
         NDetail::TFoundItem resident;
-        candidate.Prepare = cacheOp.FindPage(collection.CacheItem, candidate.Key.Word(1), resident)
+        candidate.Prepare =
+            cacheOp.FindPage(collection.CacheItem, candidate.Key.Word(1), candidate.Hash, resident)
                 == ECacheResultStatus::Miss
             && preparedOffsets.insert(static_cast<ui64>(request.Location.Offset)).second;
         if (candidate.Prepare) {
@@ -1068,7 +1070,8 @@ bool TCache::AllocatePageBatch(
             ? EStickyState::Sticky
             : EStickyState::None;
         cacheOp.InitializePage(
-            cacheItem, collection.CacheItem, candidate.Key.Word(1), candidate.Size, candidate.Type,
+            cacheItem, collection.CacheItem, candidate.Key.Word(1),
+            static_cast<ui16>(candidate.Hash >> 16), candidate.Size, candidate.Type,
             candidate.Crc32, sticky, reserved, true);
         spaceOp.Handles()[cacheItem.Index()].Payload.PendingPage.Fetch->InMemoryReservation_ =
             std::move(candidate.InMemoryReservation);

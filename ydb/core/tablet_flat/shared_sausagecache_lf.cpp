@@ -735,6 +735,8 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
             Counters.PassiveBytes->Set(Cache->ColdBytes());
             Counters.BufferBytes->Set(Cache->BufferBytes());
             Counters.MetadataBytes->Set(Cache->MetadataBytes());
+            Counters.ColdReclaimableMetadataBytes->Set(
+                Cache->ColdReclaimableBytes(EItemKind::Collection));
         }
         LastInMemoryEligibleResidentBytes = Cache ? Cache->InMemoryEligibleResidentBytes() : 0;
         if (MemoryConsumer) {
