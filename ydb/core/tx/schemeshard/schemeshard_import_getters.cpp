@@ -7,6 +7,7 @@
 #include <ydb/core/backup/common/checksum.h>
 #include <ydb/core/backup/common/encryption.h>
 #include <ydb/core/backup/common/fields_wrappers.h>
+#include <ydb/core/backup/common/index_metadata_scheme.h>
 #include <ydb/core/backup/common/metadata.h>
 #include <ydb/core/backup/common/omit_backup.h>
 #include <ydb/core/backup/regexp/regexp.h>
@@ -228,9 +229,19 @@ protected:
     }
 
     bool MaybeDecrypt(const TString& content, TString& result, NBackup::EBackupFileType fileType, ui32 shardNumber = 0) {
-        if (Key && IV) {
+        return MaybeDecryptWithIV(content, result, fileType, IV, shardNumber);
+    }
+
+    bool MaybeDecryptWithIV(
+        const TString& content,
+        TString& result,
+        NBackup::EBackupFileType fileType,
+        const TMaybe<NBackup::TEncryptionIV>& itemIV,
+        ui32 shardNumber = 0) {
+        if (Key && itemIV) {
             try {
-                NBackup::TEncryptionIV expectedIV = NBackup::TEncryptionIV::Combine(*IV, fileType, 0 /* backupItemNumber: already combined */, shardNumber);
+                NBackup::TEncryptionIV expectedIV = NBackup::TEncryptionIV::Combine(
+                    *itemIV, fileType, 0 /* backupItemNumber: already combined */, shardNumber);
                 auto buffer = NBackup::TEncryptedFileDeserializer::DecryptFullFile(*Key, expectedIV, TBuffer(content.data(), content.size()));
                 result.assign(buffer.Data(), buffer.Size());
                 return true;
@@ -388,6 +399,14 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
             return IndexFileKey(indexes.at(*DownloadingIndexMetadataIdx).Index, fileName);
         }
         return SchemeKeyFromSettings(*ImportInfo, ItemIdx, fileName);
+    }
+
+    const TMaybe<NBackup::TEncryptionIV>& CurrentTableIV() const {
+        if (DownloadingIndexMetadataIdx) {
+            const auto& indexes = ImportInfo->Items.at(ItemIdx).MaterializedIndexes;
+            return indexes.at(*DownloadingIndexMetadataIdx).Index.IV;
+        }
+        return IV;
     }
 
     NBackup::TMetadata& CurrentMetadata() {
@@ -584,17 +603,51 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
         );
 
         const bool canSkip = IndexPopulationMode != Ydb::Import::ImportFromS3Settings::INDEX_POPULATION_MODE_IMPORT;
-        if (canSkip
-            && !result.IsSuccess()
-            && NoObjectFound(result.GetError().GetErrorType())
-            && !NWrappers::ShouldRetry(result.GetError()))
-        {
+        auto skipIndex = [&]() {
             Y_ABORT_UNLESS(ItemIdx < ImportInfo->Items.size());
             auto& item = ImportInfo->Items.at(ItemIdx);
-            item.MaterializedIndexes.clear();
-            return StartDownloadingChangefeeds();
+            const TString name(
+                TStringBuf(IndexImplTablePrefixes.at(IndexCheckedMaterializedIndexImplTable)
+                               .ImplTablePrefix)
+                    .Before('/'));
+            IndexesToRebuild.insert(name);
+            EraseIf(item.MaterializedIndexes, [&](const auto& entry) {
+                return TStringBuf(entry.Index.ImplTablePrefix).Before('/') == name;
+            });
+            ResetRetries();
+            DownloadMaterializedIndexes();
+        };
+
+        if (IsNoSuchKeyError(result) && !NWrappers::ShouldRetry(result.GetError())) {
+            if (canSkip) {
+                return skipIndex();
+            }
+            return Reply(
+                Ydb::StatusIds::BAD_REQUEST,
+                TStringBuilder()
+                    << CurrentMaterializedIndexSchemeKey()
+                    << ": materialized index data is missing from the backup. IMPORT mode requires "
+                       "exported index data. "
+                    << "Use BUILD or AUTO to rebuild indexes from table data, or export with "
+                       "include_index_data=true");
         } else if (!CheckResult(result, "HeadObject")) {
             return;
+        }
+
+        Y_ABORT_UNLESS(IndexCheckedMaterializedIndexImplTable < IndexImplTablePrefixes.size());
+        if (Key && !IndexImplTablePrefixes[IndexCheckedMaterializedIndexImplTable].IV) {
+            // Index data cannot be decrypted without its IV
+            if (canSkip) {
+                YDB_LOG_NOTICE(
+                    "No index IV in schema mapping, index will be rebuilt", { "self", SelfId() },
+                    { "key", CurrentMaterializedIndexSchemeKey() }, );
+                return skipIndex();
+            }
+            return Reply(
+                Ydb::StatusIds::BAD_REQUEST,
+                TStringBuilder()
+                    << CurrentMaterializedIndexSchemeKey()
+                    << ": no index IV in schema mapping");
         }
 
         GetObject(CurrentMaterializedIndexSchemeKey(), result.GetResult().GetContentLength());
@@ -644,7 +697,8 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
         }
 
         TString content;
-        if (!MaybeDecrypt(msg.Body, content, NBackup::EBackupFileType::Metadata)) {
+        if (!MaybeDecryptWithIV(
+                msg.Body, content, NBackup::EBackupFileType::Metadata, CurrentTableIV())) {
             return;
         }
 
@@ -812,7 +866,8 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
             return;
         }
         TString content;
-        if (!MaybeDecrypt(msg.Body, content, NBackup::EBackupFileType::TableChecksum)) {
+        if (!MaybeDecryptWithIV(
+                msg.Body, content, NBackup::EBackupFileType::TableChecksum, CurrentTableIV())) {
             return;
         }
         auto& metadata = CurrentMetadata();
@@ -1012,8 +1067,14 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
             return;
         }
 
+        Y_ABORT_UNLESS(IndexCheckedMaterializedIndexImplTable < IndexImplTablePrefixes.size());
+        const auto& indexImplTablePrefix =
+            IndexImplTablePrefixes[IndexCheckedMaterializedIndexImplTable];
+
         TString content;
-        if (!MaybeDecrypt(msg.Body, content, NBackup::EBackupFileType::TableSchema, IndexCheckedMaterializedIndexImplTable)) {
+        if (!MaybeDecryptWithIV(
+                msg.Body, content, NBackup::EBackupFileType::TableSchema,
+                indexImplTablePrefix.IV)) {
             return;
         }
 
@@ -1031,8 +1092,7 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
                 TStringBuilder() << CurrentMaterializedIndexSchemeKey() << ": cannot parse index");
         }
 
-        const auto& index = IndexImplTablePrefixes.at(IndexCheckedMaterializedIndexImplTable);
-        item.MaterializedIndexes.push_back({ index, std::move(request), {}, {} });
+        item.MaterializedIndexes.push_back({ indexImplTablePrefix, std::move(request), {}, {} });
 
         auto nextStep = [this]() {
             ++IndexCheckedMaterializedIndexImplTable;
@@ -1145,8 +1205,7 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
         while (size--) repeatedField->Add();
     }
 
-    // Backups made before export learned to skip them may still carry the
-    // changefeed that async replication installed on the source table.
+    // Older backups may contain streams created by async replication or incremental backup.
     void DropOmittedChangefeeds() {
         Y_ABORT_UNLESS(ItemIdx < ImportInfo->Items.size());
         auto& changefeeds = *ImportInfo->Items.at(ItemIdx).Changefeeds.MutableChangefeeds();
@@ -1255,61 +1314,78 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
         IndexCheckedMaterializedIndexImplTable = 0;
         item.MaterializedIndexes.clear();
 
-        // Older backups may contain async index data inconsistent with the base table.
-        // Leave these indexes out of the materialized items so import builds them instead.
-        AsyncIndexes.clear();
-        if (item.Table) {
-            for (const auto& index : item.Table->indexes()) {
-                if (index.has_global_async_index()) {
-                    AsyncIndexes.insert(index.name());
-                }
+        const auto backupIndexes =
+            item.Table ? NBackup::GetBackupIndexes(*item.Table) : TVector<NBackup::TBackupIndex>{};
+        IndexesToRebuild.clear();
+        for (const auto& index : backupIndexes) {
+            if (index.ImplTables.empty()) {
+                IndexesToRebuild.insert(index.Name);
             }
         }
 
-        if (const auto& indexes = item.Metadata.GetIndexes()) {
-            IndexImplTablePrefixes.reserve(indexes->size());
-            for (const auto& index : *indexes) {
-                IndexImplTablePrefixes.push_back(index);
+        const auto& prefixes = item.ExportIndexIVs.GetExportPrefixes();
+        const auto& indexIVs = item.ExportIndexIVs.GetIVs();
+        const bool strict =
+            IndexPopulationMode == Ydb::Import::ImportFromS3Settings::INDEX_POPULATION_MODE_IMPORT;
+        if (Key && item.Table && !prefixes.empty()) {
+            // SchemeShard records the directories it actually exported. An older DataShard
+            // can list a different full-text layout in metadata.json and renumber later indexes.
+            THashSet<TStringBuf> mappedIndexes;
+            for (const auto& [path, prefix] : prefixes) {
+                mappedIndexes.insert(TStringBuf(path).Before('/'));
             }
-
-            DownloadMaterializedIndexes();
-        } else {
-            if (!Key) { // not encrypted
-                if (item.Table) {
-                    IndexImplTablePrefixes.reserve(item.Table->indexes_size());
-
-                    for (const auto& index : item.Table->indexes()) {
-                        if (index.has_global_async_index()) {
-                            continue;
+            for (auto& index : NBackup::MakeIndexesMetadata(backupIndexes, 0, false)) {
+                const auto it = prefixes.find(index.ImplTablePrefix);
+                if (it != prefixes.end()) {
+                    index.ExportPrefix = it->second;
+                    IndexImplTablePrefixes.push_back(std::move(index));
+                } else {
+                    const auto name = TStringBuf(index.ImplTablePrefix).Before('/');
+                    if (mappedIndexes.contains(name) || indexIVs.contains(index.ImplTablePrefix)) {
+                        if (strict) {
+                            return Reply(
+                                Ydb::StatusIds::BAD_REQUEST,
+                                TStringBuilder()
+                                    << "Missing index export prefix in schema mapping: "
+                                    << index.ImplTablePrefix);
                         }
-                        const auto indexType = NTableIndex::TryConvertIndexType(index.type_case(), AppData()->FeatureFlags.GetEnableCompactFulltextIndex());
-                        if (!indexType) {
-                            return Reply(Ydb::StatusIds::BAD_REQUEST, TStringBuilder() << MetadataKey << ": unsupported index"
-                                << ": name# " << index.name()
-                                << ": type# " << static_cast<int>(index.type_case()));
-                        }
-
-                        const TVector<TString> indexColumns(index.index_columns().begin(), index.index_columns().end());
-
-                        for (const auto& implTable : NTableIndex::GetImplTables(*indexType, indexColumns)) {
-                            const TString implTablePrefix = TStringBuilder() << index.name() << "/" << implTable;
-                            IndexImplTablePrefixes.push_back({implTablePrefix, implTablePrefix});
-                        }
+                        IndexesToRebuild.emplace(name);
                     }
                 }
+            }
+        } else if (const auto& indexes = item.Metadata.GetIndexes()) {
+            // Without a directory mapping, a layout mismatch can shift all encrypted prefixes.
+            if (item.Table && (Key || strict)) {
+                if (const auto issue = NBackup::GetIndexMetadataIssue(backupIndexes, *indexes)) {
+                    if (strict) {
+                        return Reply(
+                            Ydb::StatusIds::BAD_REQUEST,
+                            TStringBuilder() << MetadataKey << ": " << issue);
+                    }
+                    return StartDownloadingChangefeeds();
+                }
+            }
+            IndexImplTablePrefixes.assign(indexes->begin(), indexes->end());
+        } else if (!Key) {
+            IndexImplTablePrefixes = NBackup::MakeIndexesMetadata(backupIndexes, 0, false);
+        } else {
+            return Reply(
+                Ydb::StatusIds::BAD_REQUEST,
+                TStringBuilder() << MetadataKey << ": no indexes described in table metadata");
+        }
 
-                DownloadMaterializedIndexes();
-            } else {
-                Reply(Ydb::StatusIds::BAD_REQUEST, TStringBuilder() << MetadataKey << ": no indexes described in table metadata");
+        for (auto& index : IndexImplTablePrefixes) {
+            if (const auto it = indexIVs.find(index.ImplTablePrefix); it != indexIVs.end()) {
+                index.IV = NBackup::TEncryptionIV::FromBinaryString(it->second);
             }
         }
+        DownloadMaterializedIndexes();
     }
 
     void DownloadMaterializedIndexes() {
-        // Preserve metadata positions: encrypted index schemes use them to derive their IVs.
         while (IndexCheckedMaterializedIndexImplTable < IndexImplTablePrefixes.size()) {
             const auto& prefix = IndexImplTablePrefixes[IndexCheckedMaterializedIndexImplTable].ImplTablePrefix;
-            if (!AsyncIndexes.contains(prefix.substr(0, prefix.find('/')))) {
+            if (!IndexesToRebuild.contains(prefix.substr(0, prefix.find('/')))) {
                 break;
             }
             ++IndexCheckedMaterializedIndexImplTable;
@@ -1537,7 +1613,7 @@ private:
     ui64 IndexDownloadedChangefeed = 0;
 
     TVector<NBackup::TIndexMetadata> IndexImplTablePrefixes;
-    THashSet<TString> AsyncIndexes;
+    THashSet<TString> IndexesToRebuild;
     ui64 IndexCheckedMaterializedIndexImplTable = 0;
     TMaybe<size_t> DownloadingIndexMetadataIdx;
     Ydb::Import::ImportFromS3Settings::IndexPopulationMode IndexPopulationMode;
