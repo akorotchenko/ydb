@@ -21,17 +21,27 @@ public:
 
     // Payload sizes
     static ui64 PayloadBytes(const THandle& handle, EItemKind kind) noexcept {
-        return kind == EItemKind::Page ? PageBytes(handle) : handle.Metadata.PayloadBytes;
+        return kind == EItemKind::Page ? PageBytes(handle) : 0;
     }
 
     static ui64 PageBytes(const THandle& handle) noexcept {
         return AccountedPageBytes(handle.Payload.Page.size());
     }
 
+    // Call while a reference or exclusive claim protects the published payload
+    static ui64 ReclaimableBytes(const THandle& handle, EItemKind kind) noexcept {
+        if (kind == EItemKind::Page) {
+            return PageBytes(handle);
+        }
+        const auto* collection = handle.Payload.Collection.Value.load(std::memory_order_acquire);
+        Y_DEBUG_ABORT_UNLESS(collection);
+        return collection->MetadataBytes_;
+    }
+
     static ui64 PendingPayloadBytes(const THandle& handle, EItemKind kind) noexcept {
         return kind == EItemKind::Page
             ? AccountedPageBytes(handle.Payload.PendingPage.Size.load(std::memory_order_relaxed))
-            : handle.Metadata.PayloadBytes;
+            : 0;
     }
 
     // Sticky accounting can read PendingPage.Size or Page.size() while Completing replaces the payload
@@ -135,6 +145,7 @@ private:
         TCacheItem cacheItem,
         TCollectionCacheItem collection,
         ui64 offset,
+        ui16 hashHigh16,
         ui64 size,
         NTable::NPage::EPage type,
         ui32 crc32,
@@ -145,7 +156,7 @@ private:
         TSpaceOperation& spaceOp,
         TCacheItem cacheItem,
         const TLogoBlobID& id,
-        ui64 bytes) noexcept;
+        ui16 hashHigh16) noexcept;
 
 private:
     friend class TCacheItemRefImpl<TTraits>;
@@ -262,6 +273,7 @@ public:
         TCacheItem cacheItem,
         TCollectionCacheItem collection,
         ui64 offset,
+        ui16 hashHigh16,
         ui64 size,
         NTable::NPage::EPage type,
         ui32 crc32,
@@ -270,14 +282,14 @@ public:
         bool collectionOwnerHeld) noexcept
     {
         Cache_.Items_.InitializePage(
-            SpaceOp_, cacheItem, collection, offset, size, type, crc32, sticky, reserved,
-            collectionOwnerHeld);
+            SpaceOp_, cacheItem, collection, offset, hashHigh16, size, type, crc32, sticky,
+            reserved, collectionOwnerHeld);
     }
 
-    Y_FORCE_INLINE void
-    InitializeCollection(TCacheItem cacheItem, const TLogoBlobID& id, ui64 bytes) noexcept
+    Y_FORCE_INLINE void InitializeCollection(
+        TCacheItem cacheItem, const TLogoBlobID& id, ui16 hashHigh16) noexcept
     {
-        Cache_.Items_.InitializeCollection(SpaceOp_, cacheItem, id, bytes);
+        Cache_.Items_.InitializeCollection(SpaceOp_, cacheItem, id, hashHigh16);
     }
 
 private:
@@ -423,7 +435,8 @@ Y_FORCE_INLINE typename TCacheItems<TTraits>::EAcquireStatus TCacheItems<TTraits
             continue;
         }
         if (expected.IsCold()) {
-            Cache_.UpdateColdReclaimable(PayloadBytes(handle, expected.Kind()), expected, desired);
+            Cache_.UpdateColdReclaimable(
+                ReclaimableBytes(handle, expected.Kind()), expected, desired);
         }
         if (expected.IsCold() && expected.IsPageKind()) {
             TOperationItemRef<TTraits> owned(spaceOp, TCacheItemRefImpl<TTraits>(cacheItem));
@@ -594,7 +607,12 @@ Y_FORCE_INLINE bool TCacheItems<TTraits>::TryReleaseItemRef(
     const THandleState expected = THandleState::FromRaw(expectedRaw);
     const bool publishCold = expected.IsCold() && expected.Refs() == 1;
     const ECacheTier coldTier = publishCold ? expected.Tier() : ECacheTier::Regular;
-    const ui64 coldBytes = publishCold ? PayloadBytes(handle, expected.Kind()) : 0;
+    ui64 coldBytes = 0;
+    if (publishCold) {
+        // Acquire the Cold payload before releasing its last reference.
+        std::atomic_thread_fence(std::memory_order_acquire);
+        coldBytes = ReclaimableBytes(handle, expected.Kind());
+    }
     // Capture while the handle ref protects the payload; detach/reclaim may follow the final CAS.
     const bool lastCollectionRef = expected.IsCollectionKind()
         && expected.IsSticky()
@@ -605,7 +623,6 @@ Y_FORCE_INLINE bool TCacheItems<TTraits>::TryReleaseItemRef(
         && expected.IsStickyNoneField()
         && expected.Refs() == 1
         && !expected.HasPageAttachment();
-    const ui64 collectionBytes = releaseCollection ? handle.Metadata.PayloadBytes : 0;
     ui32 collectionEpoch = 0;
     bool notifyCollectionRelease = false;
     if (lastCollectionRef) {
@@ -648,8 +665,6 @@ Y_FORCE_INLINE bool TCacheItems<TTraits>::TryReleaseItemRef(
                 collectionId, TCollectionCacheItem::FromValidated(cacheItem));
         }
         if (releaseCollection) {
-            Cache_.Memory_.Residency.Sticky().TransferBytesTo(
-                Cache_.Memory_.Residency.Hot(), collectionBytes);
             Cache_.InvokeHook(ECacheHookPoint::BeforeCollectionHotPublished, cacheItem);
             cacheOp.Eviction().RouteHot(EHotLevel::L1, cacheItem);
         }
@@ -704,8 +719,10 @@ inline TCacheItemRefImpl<TTraits> TCacheItems<TTraits>::TryAcquireItemRef(
                 expectedRaw, desired.Raw(), std::memory_order_relaxed, std::memory_order_relaxed))
         {
             if (expected.IsCold()) {
+                // Acquire the payload published through State before reading its size.
+                std::atomic_thread_fence(std::memory_order_acquire);
                 Cache_.UpdateColdReclaimable(
-                    PayloadBytes(handle, expected.Kind()), expected, desired);
+                    ReclaimableBytes(handle, expected.Kind()), expected, desired);
             }
             return TCacheItemRefImpl<TTraits>(cacheItem);
         }

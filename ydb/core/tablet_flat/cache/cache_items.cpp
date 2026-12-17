@@ -407,7 +407,7 @@ void TCacheItems<TTraits>::DiscardCandidate(
         owner = collectionsOp.PageCollection(handle);
     }
     if (expected.IsCold()) {
-        Cache_.UpdateColdReclaimable(PayloadBytes(handle, expected.Kind()), expected, desired);
+        Cache_.UpdateColdReclaimable(ReclaimableBytes(handle, expected.Kind()), expected, desired);
     }
     handle.State.store(desired.Raw(), std::memory_order_release);
     if (expected.IsPageKind() && expected.IsStickyField() && !expected.IsReady()) {
@@ -436,6 +436,7 @@ void TCacheItems<TTraits>::InitializePage(
     TCacheItem cacheItem,
     TCollectionCacheItem collection,
     ui64 offset,
+    ui16 hashHigh16,
     ui64 size,
     NTable::NPage::EPage type,
     ui32 crc32,
@@ -459,12 +460,10 @@ void TCacheItems<TTraits>::InitializePage(
         THandleState::FromRaw(handle.State.load(std::memory_order_acquire));
     Y_DEBUG_ABORT_UNLESS(cacheItem.Matches(claimed) && claimed.IsBegin() && claimed.Refs() == 0);
     Cache_.AdvanceColdMembership(handle);
-    handle.Key0.store(collection.Raw(), std::memory_order_release);
-    handle.Key1.store(offset, std::memory_order_release);
+    StoreCacheKey(handle, TCacheKey::Page(collection, offset), hashHigh16);
     handle.Payload.PendingPage.Size.store(size, std::memory_order_release);
-    handle.Metadata.Page.Type = type;
-    handle.Metadata.Page.Reserved = 0;
-    handle.Metadata.Page.Crc32 = crc32;
+    handle.Metadata.Type = type;
+    handle.Metadata.Crc32 = crc32;
     Y_DEBUG_ABORT_UNLESS(!handle.Payload.PendingPage.Fetch);
     if (TCollection* owner = collectionsOp.PageCollection(handle)) {
         const THandle& collection = spaceOp.Handles()[owner->CacheItem.CacheItem().Index()];
@@ -502,7 +501,7 @@ void TCacheItems<TTraits>::InitializeCollection(
     TSpaceOperation& spaceOp,
     TCacheItem cacheItem,
     const TLogoBlobID& id,
-    ui64 bytes) noexcept
+    ui16 hashHigh16) noexcept
 {
     Y_DEBUG_ABORT_UNLESS(
         cacheItem.Index() >= 2 && cacheItem.Index() < spaceOp.AccessibleHandleCount());
@@ -511,11 +510,7 @@ void TCacheItems<TTraits>::InitializeCollection(
         THandleState::FromRaw(handle.State.load(std::memory_order_acquire));
     Y_DEBUG_ABORT_UNLESS(cacheItem.Matches(claimed) && claimed.IsBegin() && claimed.Refs() == 0);
     Cache_.AdvanceColdMembership(handle);
-    const ui64* words = id.GetRaw();
-    handle.Key0.store(words[0], std::memory_order_release);
-    handle.Key1.store(words[1], std::memory_order_release);
-    handle.Payload.InitializeCollection(words[2]);
-    handle.Metadata.PayloadBytes = bytes;
+    StoreCacheKey(handle, TCacheKey::Collection(id), hashHigh16);
     handle.Next.store(TCacheItem::Make(claimed.Version(), 0).Raw(), std::memory_order_release);
     handle.NextInOwner.store(0, std::memory_order_relaxed);
     const THandleState initialized =
@@ -555,7 +550,7 @@ void TCacheItems<TTraits>::RetirePayload(
                 Cache_.Collections_.BindOperation(spaceOp).PageCollection(handle))
         {
             Cache_.Collections_.AddReadyPageBytes(
-                *owner, handle.Metadata.Page.Type, -static_cast<i64>(bytes));
+                *owner, handle.Metadata.Type, -static_cast<i64>(bytes));
         }
     }
 }
@@ -575,10 +570,10 @@ void TCacheItems<TTraits>::DeletePayload(
     if (kind == EItemKind::Page) {
         if (hasPayload && owner) {
             Cache_.Collections_.AddResidentPageBytes(
-                *owner, handle.Metadata.Page.Type, -static_cast<i64>(bytes));
+                *owner, handle.Metadata.Type, -static_cast<i64>(bytes));
             if (state != EHandleState::Tombstone) {
                 Cache_.Collections_.AddReadyPageBytes(
-                    *owner, handle.Metadata.Page.Type, -static_cast<i64>(bytes));
+                    *owner, handle.Metadata.Type, -static_cast<i64>(bytes));
             }
         }
         if (hasPayload) {
@@ -588,10 +583,10 @@ void TCacheItems<TTraits>::DeletePayload(
     } else {
         Y_DEBUG_ABORT_UNLESS(hasPayload);
         TCollection* collection = handle.Payload.Collection.Value;
+        const ui64 metadataBytes = collection->MetadataBytes_;
         handle.Payload.Collection.Value = nullptr;
-        Cache_.Accounting().RemoveMetadataBytes(collection->MetadataBytes_);
         delete collection;
-        Cache_.Memory_.RemoveCollection(bytes);
+        Cache_.Accounting().RemoveCollection(metadataBytes);
     }
     if (hasPayload) {
         const i64 estimatedBytes = static_cast<i64>(bytes);

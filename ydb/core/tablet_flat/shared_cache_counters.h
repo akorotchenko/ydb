@@ -42,6 +42,7 @@ struct TCacheCounters final : public TAtomicRefCount<TCacheCounters>, public TPa
     const TCounterPtr PageCollections;
     const TCounterPtr BufferBytes;
     const TCounterPtr MetadataBytes;
+    const TCounterPtr ColdReclaimableMetadataBytes;
     const TCounterPtr Owners;
     const TCounterPtr PageCollectionOwners;
 

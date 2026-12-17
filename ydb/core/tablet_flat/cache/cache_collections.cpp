@@ -387,7 +387,11 @@ bool TCacheCollections<TTraits>::TryBeginAttach(
         if (handle.State.compare_exchange_weak(
                 expectedRaw, claimed.Raw(), std::memory_order_acq_rel, std::memory_order_relaxed))
         {
-            Cache_.UpdateColdReclaimable(handle.Metadata.PayloadBytes, expected, claimed);
+            if (expected.IsCold()) {
+                Cache_.UpdateColdReclaimable(
+                    TCacheItems<TTraits>::ReclaimableBytes(handle, EItemKind::Collection), expected,
+                    claimed);
+            }
             attachState = claimed;
             return true;
         }
@@ -401,14 +405,8 @@ void TCacheCollections<TTraits>::FinishAttach(
     EHandleState detachedState) noexcept
 {
     THandle& handle = spaceOp.Handles()[collectionItem.Index()];
-    const ui64 bytes = handle.Metadata.PayloadBytes;
     if (detachedState == EHandleState::Cold) {
         Cache_.AdvanceColdMembership(handle);
-        Cache_.Memory_.AddRetainedBytes(bytes);
-        Cache_.Memory_.Residency.Cold().TransferBytesTo(Cache_.Memory_.Residency.Sticky(), bytes);
-
-    } else if (detachedState == EHandleState::Hot) {
-        Cache_.Memory_.Residency.Hot().TransferBytesTo(Cache_.Memory_.Residency.Sticky(), bytes);
     }
     ui64 expectedRaw = handle.State.load(std::memory_order_relaxed);
     for (;;) {
@@ -1144,7 +1142,11 @@ bool TCacheCollections<TTraits>::TryClaimDeletion(
                                              .WithState(EHandleState::Tombstone)
                                              .WithFrequency(0)
                                              .WithShrinkWaiter(expected.HasShrinkWaiter());
-            Cache_.UpdateColdReclaimable(handle.Metadata.PayloadBytes, expected, desired);
+            if (expected.IsCold()) {
+                Cache_.UpdateColdReclaimable(
+                    TCacheItems<TTraits>::ReclaimableBytes(handle, EItemKind::Collection), expected,
+                    desired);
+            }
             sourceState = expected;
             Cache_.InvokeHook(ECacheHookPoint::AfterTombstoneOwnerClaim, collectionItem);
             return true;

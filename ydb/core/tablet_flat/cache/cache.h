@@ -484,7 +484,7 @@ public:
     }
 
     ui64 Collections() const noexcept {
-        return Memory_.Collections();
+        return Accounting().Collections();
     }
 
     ui64 ColdBytes() const noexcept {
@@ -493,8 +493,8 @@ public:
             + Memory_.Residency.Retired().Bytes();
     }
 
-    ui64 ColdReclaimableBytes() const noexcept {
-        return Memory_.Residency.ColdReclaimableBytes();
+    ui64 ColdReclaimableBytes(EItemKind kind = EItemKind::Page) const noexcept {
+        return Memory_.Residency.ColdReclaimableBytes(kind);
     }
 
     ui64 ColdReclaimableItems() const noexcept {
@@ -515,10 +515,6 @@ public:
 
     ui64 InMemoryEligibleReadyBytes() const noexcept {
         return Memory_.InMemoryEligibleReadyBytes();
-    }
-
-    ui64 CollectionBytes() const noexcept {
-        return Memory_.CollectionBytes();
     }
 
     ui64 BufferBytes() const noexcept {
@@ -691,6 +687,7 @@ private:
         NTable::NPage::EPage Type = NTable::NPage::EPage::Undef;
         ui32 Crc32 = 0;
         EStickyState Sticky = EStickyState::None;
+        ui32 Hash = Key.Hash();
         TCacheItem CacheItem;
         bool CollectionOwnerHeld = false; // a batch owns the collection through candidate retries
         bool Prepare =
@@ -705,6 +702,7 @@ private:
         }
 
         TCacheKey Key;
+        ui32 Hash = Key.Hash();
         ui64 Bytes = 0;
         TCacheItem CacheItem;
     };
@@ -735,6 +733,7 @@ private:
         }
 
         TCacheKey Key;
+        ui32 Hash = Key.Hash();
         TCacheItem CacheItem;
     };
 
@@ -746,7 +745,7 @@ private:
         ui32 crc32,
         EStickyState sticky) noexcept;
 
-    TCollectionCacheItem AllocateCollection(const TLogoBlobID& id, ui64 bytes) noexcept;
+    TCollectionCacheItem AllocateCollection(const TLogoBlobID& id) noexcept;
 
     Y_FORCE_INLINE bool MakeReady(
         TCollectionRegistry& registry,
@@ -1073,8 +1072,8 @@ private:
         Y_DEBUG_ABORT_UNLESS(existing.Matches(state) && state.IsPageKind());
         const ui64 size = handle.Payload.LoadPageSize();
         return size == candidate.Size
-            && handle.Metadata.Page.Type == candidate.Type
-            && handle.Metadata.Page.Crc32 == candidate.Crc32;
+            && handle.Metadata.Type == candidate.Type
+            && handle.Metadata.Crc32 == candidate.Crc32;
     }
 
     Y_FORCE_INLINE bool MatchesCandidateMetadata(
@@ -1086,7 +1085,8 @@ private:
         const THandleState state =
             THandleState::FromRaw(handle.State.load(std::memory_order_relaxed));
         Y_DEBUG_ABORT_UNLESS(existing.Matches(state) && state.IsCollectionKind());
-        return handle.Metadata.PayloadBytes == candidate.Bytes;
+        Y_DEBUG_ABORT_UNLESS(candidate.Bytes == 0);
+        return true;
     }
 
     template <bool IsPage>
@@ -1098,10 +1098,10 @@ private:
         return MatchesCandidateMetadata(spaceOp, candidate.CacheItem, existing);
     }
 
-    Y_FORCE_INLINE void
-    UpdateColdReclaimable(ui64 payloadBytes, THandleState before, THandleState after) noexcept
+    Y_FORCE_INLINE void UpdateColdReclaimable(
+        ui64 reclaimableBytes, THandleState before, THandleState after) noexcept
     {
-        if (Memory_.Residency.UpdateColdReclaimable(payloadBytes, before, after)) {
+        if (Memory_.Residency.UpdateColdReclaimable(reclaimableBytes, before, after)) {
             NotifyResourcesAvailable();
         }
     }
@@ -1178,6 +1178,15 @@ public: // Cache table operations
     Y_FORCE_INLINE ECacheResultStatus FindPage(
         TCollectionCacheItem collection,
         ui64 offset,
+        ui32 hash,
+        NDetail::TFoundItem& found) noexcept
+    {
+        return Cache_.Table_.FindPage(SpaceOp_, collection, offset, hash, found);
+    }
+
+    Y_FORCE_INLINE ECacheResultStatus FindPage(
+        TCollectionCacheItem collection,
+        ui64 offset,
         TCacheItemRefImpl<TTraits>& ref,
         bool preload = false) noexcept
     {
@@ -1245,9 +1254,10 @@ public: // Cache table operations
     FindForInsert(const TKeyedCandidate& candidate, TInsertPosition& found) noexcept
     {
         if constexpr (TKeyedCandidate::IsPageKind()) {
-            return Cache_.Table_.FindPageForInsert(SpaceOp_, candidate.Key, found);
+            return Cache_.Table_.FindPageForInsert(SpaceOp_, candidate.Key, candidate.Hash, found);
         } else {
-            return Cache_.Table_.FindCollectionForInsert(SpaceOp_, candidate.Key, found);
+            return Cache_.Table_.FindCollectionForInsert(
+                SpaceOp_, candidate.Key, candidate.Hash, found);
         }
     }
 
@@ -1447,6 +1457,7 @@ public: // Cache helpers
         TCacheItem cacheItem,
         TCollectionCacheItem collection,
         ui64 offset,
+        ui16 hashHigh16,
         ui64 size,
         NTable::NPage::EPage type,
         ui32 crc32,
@@ -1455,7 +1466,7 @@ public: // Cache helpers
         bool collectionOwnerHeld = false) noexcept
     {
         Items().InitializePage(
-            cacheItem, collection, offset, size, type, crc32, sticky, reserved,
+            cacheItem, collection, offset, hashHigh16, size, type, crc32, sticky, reserved,
             collectionOwnerHeld);
     }
 

@@ -71,7 +71,7 @@ struct TCacheTierUsage {
     TCacheCategoryUsage Hot;
     TCacheCategoryUsage Cold;
     TCacheCategoryUsage Pending;
-    std::atomic<i64> ReclaimableBytes{ 0 };
+    std::array<std::atomic<i64>, 2> ReclaimableBytes{};
     std::atomic<i64> ReclaimableItems{ 0 };
 };
 
@@ -127,14 +127,14 @@ public:
         return Hot(tier).Pages() + Cold(tier).Pages();
     }
 
-    ui64 ColdReclaimableBytes(ECacheTier tier) const noexcept {
-        return static_cast<ui64>(
-            Max<i64>(Tier(tier).ReclaimableBytes.load(std::memory_order_relaxed), 0));
+    ui64 ColdReclaimableBytes(ECacheTier tier, EItemKind kind = EItemKind::Page) const noexcept {
+        const auto& bytes = Tier(tier).ReclaimableBytes[static_cast<ui32>(kind)];
+        return static_cast<ui64>(Max<i64>(bytes.load(std::memory_order_relaxed), 0));
     }
 
-    ui64 ColdReclaimableBytes() const noexcept {
-        return ColdReclaimableBytes(ECacheTier::Regular)
-            + ColdReclaimableBytes(ECacheTier::InMemory);
+    ui64 ColdReclaimableBytes(EItemKind kind = EItemKind::Page) const noexcept {
+        return ColdReclaimableBytes(ECacheTier::Regular, kind)
+            + ColdReclaimableBytes(ECacheTier::InMemory, kind);
     }
 
     ui64 ColdReclaimableItems(ECacheTier tier) const noexcept {
@@ -148,7 +148,8 @@ public:
     }
 
     // Returns true when a newly unreferenced Cold item can make progress
-    bool UpdateColdReclaimable(ui64 payloadBytes, THandleState before, THandleState after) noexcept;
+    bool UpdateColdReclaimable(
+        ui64 reclaimableBytes, THandleState before, THandleState after) noexcept;
 
 private:
     std::array<TCacheTierUsage, CacheTierCount> Tiers_;
@@ -158,7 +159,7 @@ private:
 };
 
 inline bool TCacheResidency::UpdateColdReclaimable(
-    ui64 payloadBytes,
+    ui64 reclaimableBytes,
     THandleState before,
     THandleState after) noexcept
 {
@@ -170,15 +171,17 @@ inline bool TCacheResidency::UpdateColdReclaimable(
     if (wasReclaimable == isReclaimable && (!wasReclaimable || before.Tier() == after.Tier())) {
         return false;
     }
-    const i64 bytes = static_cast<i64>(payloadBytes);
+    const i64 bytes = static_cast<i64>(reclaimableBytes);
     if (wasReclaimable) {
         auto& tier = Tier(before.Tier());
-        tier.ReclaimableBytes.fetch_sub(bytes, std::memory_order_relaxed);
+        tier.ReclaimableBytes[static_cast<ui32>(before.Kind())].fetch_sub(
+            bytes, std::memory_order_relaxed);
         tier.ReclaimableItems.fetch_sub(1, std::memory_order_relaxed);
     }
     if (isReclaimable) {
         auto& tier = Tier(after.Tier());
-        tier.ReclaimableBytes.fetch_add(bytes, std::memory_order_relaxed);
+        tier.ReclaimableBytes[static_cast<ui32>(after.Kind())].fetch_add(
+            bytes, std::memory_order_relaxed);
         tier.ReclaimableItems.fetch_add(1, std::memory_order_relaxed);
     }
     return isReclaimable;

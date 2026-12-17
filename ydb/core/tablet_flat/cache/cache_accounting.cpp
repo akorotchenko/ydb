@@ -13,6 +13,7 @@ TCacheAccount::~TCacheAccount() {
         !Buffers_.load(std::memory_order_relaxed)
         && !MetadataBuffers_.load(std::memory_order_relaxed)
         && !Metadata_.load(std::memory_order_relaxed)
+        && !Collections_.load(std::memory_order_relaxed)
         && !PendingBuffers_.load(std::memory_order_relaxed));
 }
 
@@ -38,12 +39,19 @@ void TCacheAccount::RemovePendingBufferBytes(ui64 bytes) noexcept {
     PendingBuffers_.fetch_sub(bytes, std::memory_order_release);
 }
 
-void TCacheAccount::AddMetadataBytes(ui64 bytes) noexcept {
-    Metadata_.fetch_add(bytes, std::memory_order_relaxed);
+void TCacheAccount::AddCollection(ui64 metadataBytes) noexcept {
+    Collections_.fetch_add(1, std::memory_order_relaxed);
+    Metadata_.fetch_add(metadataBytes, std::memory_order_relaxed);
 }
 
-void TCacheAccount::RemoveMetadataBytes(ui64 bytes) noexcept {
-    Metadata_.fetch_sub(bytes, std::memory_order_relaxed);
+void TCacheAccount::RemoveCollection(ui64 metadataBytes) noexcept {
+    const ui64 previous = Collections_.fetch_sub(1, std::memory_order_relaxed);
+    Y_ABORT_UNLESS(previous != 0);
+    Metadata_.fetch_sub(metadataBytes, std::memory_order_relaxed);
+}
+
+ui64 TCacheAccount::Collections() const noexcept {
+    return Collections_.load(std::memory_order_relaxed);
 }
 
 ui64 TCacheAccount::BufferBytes() const noexcept {
@@ -82,12 +90,16 @@ ui64 TCacheAccounting::MetadataFootprint(const NPageCollection::IPageCollection&
     return footprint;
 }
 
-void TCacheAccounting::AddMetadataBytes(ui64 bytes) noexcept {
-    Account_.AddMetadataBytes(bytes);
+void TCacheAccounting::AddCollection(ui64 metadataBytes) noexcept {
+    Account_.AddCollection(metadataBytes);
 }
 
-void TCacheAccounting::RemoveMetadataBytes(ui64 bytes) noexcept {
-    Account_.RemoveMetadataBytes(bytes);
+void TCacheAccounting::RemoveCollection(ui64 metadataBytes) noexcept {
+    Account_.RemoveCollection(metadataBytes);
+}
+
+ui64 TCacheAccounting::Collections() const noexcept {
+    return Account_.Collections();
 }
 
 ui64 TCacheAccounting::BufferBytes() const noexcept {

@@ -17,9 +17,10 @@ public:
     void AddBufferBytes(ui64 bytes, bool metadata, bool prepaid) noexcept;
     void RemoveBufferBytes(ui64 bytes, bool metadata) noexcept;
     void RemovePendingBufferBytes(ui64 bytes) noexcept;
-    void AddMetadataBytes(ui64 bytes) noexcept;
-    void RemoveMetadataBytes(ui64 bytes) noexcept;
+    void AddCollection(ui64 metadataBytes) noexcept;
+    void RemoveCollection(ui64 metadataBytes) noexcept;
 
+    ui64 Collections() const noexcept;
     ui64 BufferBytes() const noexcept;
     ui64 MetadataBytes() const noexcept;
     ui64 GetMemoryUsage() const noexcept;
@@ -29,6 +30,7 @@ private:
     std::atomic<ui64> Buffers_{ 0 };
     std::atomic<ui64> MetadataBuffers_{ 0 };
     std::atomic<ui64> Metadata_{ 0 };
+    std::atomic<ui64> Collections_{ 0 };
     std::atomic<ui64> PendingBuffers_{ 0 };
 };
 
@@ -74,9 +76,10 @@ public:
 
     void ReleaseBuffer(const TSharedData& buffer) noexcept;
     static ui64 MetadataFootprint(const NPageCollection::IPageCollection& collection);
-    void AddMetadataBytes(ui64 bytes) noexcept;
-    void RemoveMetadataBytes(ui64 bytes) noexcept;
+    void AddCollection(ui64 metadataBytes) noexcept;
+    void RemoveCollection(ui64 metadataBytes) noexcept;
 
+    ui64 Collections() const noexcept;
     // Exact after concurrent registration/destruction settles; hard admission uses its own ledger
     ui64 BufferBytes() const noexcept;
     // Metadata objects, Steps and their Raw/Globs allocations

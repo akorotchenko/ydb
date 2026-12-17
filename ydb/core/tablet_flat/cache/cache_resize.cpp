@@ -55,13 +55,15 @@ TCacheItem TCache::PreparePageReplacement(
         TCacheItem::FromRaw(source.Key0.load(std::memory_order_relaxed)));
     const ui64 offset = source.Key1.load(std::memory_order_relaxed);
     const ui64 size = source.Payload.Page.size();
-    const NTable::NPage::EPage type = source.Metadata.Page.Type;
-    const ui32 crc32 = source.Metadata.Page.Crc32;
+    const NTable::NPage::EPage type = source.Metadata.Type;
+    const ui16 hashHigh16 = source.Metadata.HashHigh16.load(std::memory_order_relaxed);
+    const ui32 crc32 = source.Metadata.Crc32;
     NActors::TSharedData data = source.Payload.Page;
 
     // Relocation transfers the source's sticky charge; claiming a second budget slot would double count it.
     cacheOp.InitializePage(
-        replacementItem, collection, offset, size, type, crc32, EStickyState::None, true, true);
+        replacementItem, collection, offset, hashHigh16, size, type, crc32, EStickyState::None,
+        true, true);
     THandle& replacement = spaceOp.Handles()[replacementItem.Index()];
     Fetches_.DeletePendingFetch(replacement);
     replacement.Payload.InitializePage(std::move(data));

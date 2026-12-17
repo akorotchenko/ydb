@@ -11,7 +11,7 @@ bool TCacheEviction<TTraits>::WantsInMemoryPage(
 {
     if (TCollection* owner = Cache_.Collections_.BindOperation(spaceOp).PageCollection(page)) {
         return owner->GetCacheMode() == ECacheMode::TryKeepInMemory
-            && owner->IsInMemoryEligiblePage(page.Metadata.Page.Type);
+            && owner->IsInMemoryEligiblePage(page.Metadata.Type);
     }
     return false;
 }
@@ -414,13 +414,13 @@ void TCacheEviction<TTraits>::FinishPageErase(
     Cache_.InvokeHook(ECacheHookPoint::AfterTombstoneOwnerClaim, cacheItem);
     if (TCollection* owner = cacheOp.Collections().PageCollection(handle); owner
         && owner->GetCacheMode() == ECacheMode::TryKeepInMemory
-        && owner->IsInMemoryEligiblePage(handle.Metadata.Page.Type))
+        && owner->IsInMemoryEligiblePage(handle.Metadata.Type))
     {
         Cache_.NotifyInMemoryPageEviction(
             owner->Id(), owner->CacheItem, owner->InMemoryGeneration(),
             NTable::NPage::TPageLocation(
                 NTable::NPage::TPageOffset::FromRaw(handle.Key1.load(std::memory_order_relaxed)),
-                handle.Payload.Page.size(), handle.Metadata.Page.Type, handle.Metadata.Page.Crc32));
+                handle.Payload.Page.size(), handle.Metadata.Type, handle.Metadata.Crc32));
     }
     Cache_.AdvanceColdMembership(handle);
     cacheOp.FinishErase(cacheItem, LoadCacheKey(handle, EItemKind::Page));
@@ -500,7 +500,7 @@ bool TCacheEviction<TTraits>::EraseCold(
             pageCollection = expected.IsPageKind()
                 ? Cache_.Collections_.BindOperation(spaceOp).PageCollection(handle)
                 : nullptr;
-            const ui64 bytes = TCacheItems<TTraits>::PayloadBytes(handle, expected.Kind());
+            const ui64 bytes = TCacheItems<TTraits>::ReclaimableBytes(handle, expected.Kind());
             const THandleState desired =
                 expected.IncrementRefs().WithState(EHandleState::Tombstone).WithFrequency(0);
             if (Cache_.Memory_.Residency.UpdateColdReclaimable(bytes, expected, desired)) {
@@ -524,13 +524,13 @@ bool TCacheEviction<TTraits>::EraseCold(
     if (coldState.IsPageKind()
         && pageCollection
         && pageCollection->GetCacheMode() == ECacheMode::TryKeepInMemory
-        && pageCollection->IsInMemoryEligiblePage(handle.Metadata.Page.Type))
+        && pageCollection->IsInMemoryEligiblePage(handle.Metadata.Type))
     {
         Cache_.NotifyInMemoryPageEviction(
             pageCollection->Id(), pageCollection->CacheItem, pageCollection->InMemoryGeneration(),
             NTable::NPage::TPageLocation(
                 NTable::NPage::TPageOffset::FromRaw(key.Word(1)), handle.Payload.Page.size(),
-                handle.Metadata.Page.Type, handle.Metadata.Page.Crc32));
+                handle.Metadata.Type, handle.Metadata.Crc32));
     }
     Cache_.AdvanceColdMembership(handle);
     Cache_.Table_.FinishErase(spaceOp, cacheItem, key);

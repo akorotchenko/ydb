@@ -850,18 +850,10 @@ struct alignas(64) THandle {
         }
     } Payload;
 
-    union TMetadata {
-        struct TPageMetadata {
-            NTable::NPage::EPage Type = NTable::NPage::EPage::Undef;
-            ui16 Reserved = 0;
-            ui32 Crc32 = 0;
-        } Page;
-
-        ui64 PayloadBytes;
-
-        constexpr TMetadata() noexcept
-            : PayloadBytes(0)
-        {}
+    struct TMetadata {
+        NTable::NPage::EPage Type = NTable::NPage::EPage::Undef;
+        std::atomic<ui16> HashHigh16{ 0 };
+        ui32 Crc32 = 0;
     } Metadata;
 
     std::atomic<ui32> ColdVersion{ 0 };
@@ -879,6 +871,8 @@ static_assert(std::atomic<ui64>::is_always_lock_free);
 static_assert(sizeof(std::atomic<ui64>) == sizeof(ui64));
 static_assert(std::atomic<ui32>::is_always_lock_free);
 static_assert(sizeof(std::atomic<ui32>) == sizeof(ui32));
+static_assert(std::atomic<ui16>::is_always_lock_free);
+static_assert(sizeof(std::atomic<ui16>) == sizeof(ui16));
 
 static_assert(sizeof(TCacheItem) == sizeof(ui64));
 static_assert(std::is_trivially_copyable_v<TCacheItem>);
@@ -899,6 +893,7 @@ static_assert(offsetof(THandle, Key0) == 16);
 static_assert(offsetof(THandle, Key1) == 24);
 static_assert(offsetof(THandle, Payload) == 32);
 static_assert(offsetof(THandle, Metadata) == 48);
+static_assert(offsetof(THandle, Metadata) + offsetof(THandle::TMetadata, HashHigh16) == 50);
 static_assert(offsetof(THandle, ColdVersion) == 56);
 static_assert(offsetof(THandle, NextInOwner) == 60);
 

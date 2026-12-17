@@ -34,6 +34,7 @@ TCacheCounters::TCacheCounters(const TIntrusivePtr<::NMonitoring::TDynamicCounte
     , PageCollections(counters->GetCounter("PageCollections"))
     , BufferBytes(counters->GetCounter("BufferBytes"))
     , MetadataBytes(counters->GetCounter("MetadataBytes"))
+    , ColdReclaimableMetadataBytes(counters->GetCounter("ColdReclaimableMetadataBytes"))
     , Owners(counters->GetCounter("Owners"))
     , PageCollectionOwners(counters->GetCounter("PageCollectionOwners"))
     // request counters:
