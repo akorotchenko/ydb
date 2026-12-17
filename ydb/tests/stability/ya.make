@@ -6,5 +6,6 @@ RECURSE(
 )
 
 RECURSE_FOR_TESTS(
+    table_checksums
     tests
 )
