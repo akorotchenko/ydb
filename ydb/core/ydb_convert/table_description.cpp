@@ -34,6 +34,7 @@
 
 #include <util/generic/hash_set.h>
 #include <util/generic/hash.h>
+#include <util/string/cast.h>
 
 namespace NKikimr {
 
@@ -2285,31 +2286,52 @@ bool IsSingleIntegerPrimaryKey(const Ydb::Table::CreateTableRequest& in) {
             continue;
         }
 
-        const auto& type = column.type().has_optional_type() ? column.type().optional_type().item() : column.type();
+        const auto& type = column.type().has_optional_type() ? column.type().optional_type().item()
+                                                             : column.type();
         if (!type.has_type_id()) {
             return false;
         }
 
         switch (type.type_id()) {
-        case Ydb::Type::UINT64:
-        case Ydb::Type::INT64:
-        case Ydb::Type::UINT32:
-        case Ydb::Type::INT32:
-            return true;
-        default:
-            return false;
+            case Ydb::Type::UINT64:
+            case Ydb::Type::INT64:
+            case Ydb::Type::UINT32:
+            case Ydb::Type::INT32:
+                return true;
+            default:
+                return false;
         }
     }
 
     return false;
 }
 
-} // anonymous
+} // namespace
 
-bool FillIndexDescription(NKikimrSchemeOp::TIndexedTableCreationConfig& out,
-    const Ydb::Table::CreateTableRequest& in, bool enableCompactFulltext, Ydb::StatusIds::StatusCode& status, TString& error) {
+static bool IsGeneratedBloomIndexName(TStringBuf name, ui32 prefixLength) {
+    const TString generatedName = TStringBuilder() << "idx_bloom_" << prefixLength;
+    if (!name.SkipPrefix(generatedName)) {
+        return false;
+    }
+    if (name.empty()) {
+        return true;
+    }
+    ui32 suffix;
+    return name.SkipPrefix("_")
+        && TryFromString(name, suffix)
+        && suffix > 0
+        && name == ToString(suffix);
+}
 
-    auto returnError = [&status, &error](Ydb::StatusIds::StatusCode code, const TString& msg) -> bool {
+bool FillIndexDescription(
+    NKikimrSchemeOp::TIndexedTableCreationConfig& out,
+    const Ydb::Table::CreateTableRequest& in,
+    bool enableCompactFulltext,
+    Ydb::StatusIds::StatusCode& status,
+    TString& error,
+    bool physicalBloomOnly) {
+    auto returnError = [&status, &error](
+                           Ydb::StatusIds::StatusCode code, const TString& msg) -> bool {
         status = code;
         error = msg;
         return false;
@@ -2322,6 +2344,9 @@ bool FillIndexDescription(NKikimrSchemeOp::TIndexedTableCreationConfig& out,
     const bool rowIdMode = !IsSingleIntegerPrimaryKey(in);
 
     for (const auto& index : in.indexes()) {
+        if (physicalBloomOnly && index.has_local_bloom_filter_index()) {
+            continue;
+        }
         auto indexDesc = out.MutableIndexDescription()->Add();
 
         if (index.name().empty()) {
@@ -3078,6 +3103,52 @@ bool FillTableDescription(NKikimrSchemeOp::TModifyScheme& out,
     }
 
     return true;
+}
+
+void RestoreRowTableBloomFilterSettings(
+    NKikimrSchemeOp::TTableDescription& out,
+    const Ydb::Table::CreateTableRequest& in) {
+    TMap<ui32, std::optional<double>> prefixes;
+    for (const auto& index : in.indexes()) {
+        if (!index.has_local_bloom_filter_index()) {
+            continue;
+        }
+        // Old Describe hid a physical prefix whenever a named Bloom index had the same
+        // column count. Multiple entries of one length must therefore be named objects.
+        const ui32 prefixLength = index.index_columns_size();
+        const auto [it, inserted] = prefixes.try_emplace(prefixLength);
+        if (!inserted) {
+            it->second.reset();
+            continue;
+        }
+        if (!index.data_columns().empty()
+            || !NTable::IsBloomFilterKeyPrefix(index.index_columns(), in.primary_key())
+            || !IsGeneratedBloomIndexName(index.name(), prefixLength)) {
+            continue;
+        }
+        const auto& bloom = index.local_bloom_filter_index();
+        const double fpp = bloom.has_false_positive_probability()
+            ? bloom.false_positive_probability()
+            : NTable::DefaultBloomFilterFpp;
+        if (NTable::IsValidBloomFilterFpp(fpp)) {
+            it->second = fpp;
+        }
+    }
+    std::erase_if(prefixes, [](const auto& item) {
+        return !item.second;
+    });
+
+    if (prefixes.empty()) {
+        return;
+    }
+
+    auto& config = *out.MutablePartitionConfig();
+    config.ClearByKeyFilterPrefixes();
+    for (const auto& [length, fpp] : prefixes) {
+        auto* prefix = config.AddByKeyFilterPrefixes();
+        prefix->SetPrefixLength(length);
+        prefix->SetFalsePositiveProbability(*fpp);
+    }
 }
 
 bool FillColumnTableDescription(NKikimrSchemeOp::TModifyScheme& out,

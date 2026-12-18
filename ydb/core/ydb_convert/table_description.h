@@ -111,8 +111,13 @@ void FillIndexDescription(Ydb::Table::DescribeTableResult& out,
 void FillIndexDescription(Ydb::Table::CreateTableRequest& out,
     const NKikimrSchemeOp::TTableDescription& in);
 // in
-bool FillIndexDescription(NKikimrSchemeOp::TIndexedTableCreationConfig& out,
-    const Ydb::Table::CreateTableRequest& in, bool enableCompactFulltext, Ydb::StatusIds::StatusCode& status, TString& error);
+bool FillIndexDescription(
+    NKikimrSchemeOp::TIndexedTableCreationConfig& out,
+    const Ydb::Table::CreateTableRequest& in,
+    bool enableCompactFulltext,
+    Ydb::StatusIds::StatusCode& status,
+    TString& error,
+    bool physicalBloomOnly = false);
 
 // out
 void FillMultiColumnStatisticsDescription(Ydb::Table::DescribeTableResult& out,
@@ -199,6 +204,10 @@ void FillMetricsSettings(Ydb::Table::CreateTableRequest& out,
 bool FillTableDescription(NKikimrSchemeOp::TModifyScheme& out,
     const Ydb::Table::CreateTableRequest& in, const TTableProfiles& profiles,
     Ydb::StatusIds::StatusCode& status, TString& error, bool indexedTable = false);
+// Restore physical Bloom prefixes without creating index objects
+void RestoreRowTableBloomFilterSettings(
+    NKikimrSchemeOp::TTableDescription& out,
+    const Ydb::Table::CreateTableRequest& in);
 bool FillColumnTableDescription(NKikimrSchemeOp::TModifyScheme& out,
     const Ydb::Table::CreateTableRequest& in, Ydb::StatusIds::StatusCode& status, TString& error,
     const TString& sourceDatabase = {}, const TString& targetDatabase = {});
