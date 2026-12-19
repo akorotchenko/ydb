@@ -363,6 +363,60 @@ Y_UNIT_TEST_SUITE(TSharedPageCollectionMetadata) {
         UNIT_ASSERT_VALUES_EQUAL(fetches.size(), 2);
     }
 
+    Y_UNIT_TEST(MixedFetchStillReportsDataFailureAfterGlobsPromotion) {
+        using NTable::NPage::TExtBlobs;
+        TCacheFixture fixture;
+        const auto reader = fixture.Runtime.AllocateEdgeActor();
+        const auto metadataOwner = fixture.Runtime.AllocateEdgeActor();
+        const auto timeout = TDuration::Seconds(5);
+
+        NTable::NPage::TExtBlobsWriter writer;
+        writer.Put(TGlobId(TLogoBlobID(1, 1, 1, 1, 100, 1), 0));
+        const auto raw = writer.Make();
+        const TString dataBody(16, 'x');
+        const auto source = MakeGlobsSource(raw, dataBody);
+        const auto blobs = MakeIntrusiveConst<TExtBlobs>(
+            raw, TExtBlobs::CollectionLabel(source->Label()),
+            TExtBlobs::TOrigin{ source->Label(), 0 });
+
+        constexpr ui64 requestCookie = 42;
+        constexpr ui64 envelopeCookie = 99;
+        const TVector<TPageId> pages{ 0, 1 };
+        TBlockEvents<NTabletFlatExecutor::NBlockIO::TEvFetch> fetches(fixture.Runtime);
+        fixture.Runtime.Send(new IEventHandle(
+            fixture.Cache, reader, new TEvRequest(EPriority::Fast, source, pages, requestCookie), 0,
+            envelopeCookie));
+        fixture.Runtime.WaitFor(
+            "mixed fetch is in flight",
+            [&] {
+                return fetches.size() == 1;
+            },
+            timeout);
+        UNIT_ASSERT_VALUES_EQUAL(fetches.front()->Get()->Pages, pages);
+
+        fixture.Lookup(metadataOwner, { blobs }, 1);
+        UNIT_ASSERT_VALUES_EQUAL(fixture.Counters->PendingRequests->Val(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(fixture.Counters->LoadInFlyPages->Val(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(fixture.Counters->SucceedRequests->Val(), 0);
+
+        constexpr ui64 noQueueCookie = 1;
+        auto error = MakeHolder<NTabletFlatExecutor::NBlockIO::TEvData>(
+            NKikimrProto::ERROR, source, fetches.front()->Get()->Cookie);
+        error->Pages.emplace_back(0, TSharedData{});
+        error->Pages.emplace_back(1, TSharedData{});
+        fixture.Runtime.Send(new IEventHandle(
+            fixture.Cache, fetches.front()->GetRecipientRewrite(), error.Release(), 0,
+            noQueueCookie));
+        auto reply = fixture.Runtime.GrabEdgeEventRethrow<TEvResult>(reader, timeout);
+        UNIT_ASSERT(reply && reply->Get()->Status == NKikimrProto::ERROR);
+        UNIT_ASSERT_VALUES_EQUAL(reply->Cookie, envelopeCookie);
+        UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Cookie, requestCookie);
+        UNIT_ASSERT(reply->Get()->Pages.empty());
+        UNIT_ASSERT_VALUES_EQUAL(fixture.Counters->PendingRequests->Val(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(fixture.Counters->LoadInFlyPages->Val(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(fixture.Counters->LoadInFlyBytes->Val(), 0);
+    }
+
     Y_UNIT_TEST(GlobsPromotionKeepsAResidentPageInTheRegularTier) {
         using NTable::NPage::TExtBlobs;
         TCacheFixture fixture;
