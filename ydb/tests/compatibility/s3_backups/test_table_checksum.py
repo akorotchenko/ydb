@@ -18,7 +18,6 @@ from ydb.tests.library.clients.kikimr_http_client import DEFAULT_HIVE_ID, Swagge
 from ydb.tests.library.common.types import Erasure, TabletStates, TabletTypes
 from ydb.tests.library.common.protobuf_ss import SchemeDescribeRequest
 from ydb.tests.library.compatibility.fixtures import (
-    CompatibilityReadinessMixin,
     MixedClusterFixture,
     RestartToAnotherVersionFixture,
     all_binary_combinations_ids_restart,
@@ -41,7 +40,6 @@ CHECKSUM_FLAGS = {
     "enable_backup_table_checksum": True,
     "enable_checksum_table": True,
     "enable_snapshots_locking": True,
-    "enable_data_shard_snapshot_locking": True,
 }
 EXPECTED_ROWS = [(1, "one"), (9223372036854775808, None), (18446744073709551615, "three")]
 RPC_TIMEOUT_SECONDS = 60
@@ -175,8 +173,44 @@ class TableChecksumCompatibilityBase:
             with pool.checkout() as session:
                 session.execute_scheme(query, settings=settings)
 
+    def _wait_for_readiness(self, *, probe_data=False):
+        if getattr(self, "recreate_driver", False):
+            self.stop_driver()
+            self.driver = self.create_driver()
 
-class CurrentBackupCompatibilityBase(TableChecksumCompatibilityBase, MixedClusterFixture, CompatibilityReadinessMixin):
+        settings = (
+            ydb.BaseRequestSettings().with_timeout(30).with_operation_timeout(30).with_cancel_after(30)
+        )
+        table = f"test_readiness_{uuid.uuid4().hex}"
+        deadline = time.monotonic() + 120
+        created = False
+        while True:
+            try:
+                if not created:
+                    self._execute_scheme_query(
+                        f"CREATE TABLE IF NOT EXISTS `{table}` (id Int64 NOT NULL, PRIMARY KEY (id))", settings
+                    )
+                    created = True
+                if probe_data:
+                    with ydb.SessionPool(self.driver, size=1) as pool:
+                        with pool.checkout() as session:
+                            session.transaction().execute(
+                                f"UPSERT INTO `{table}` (id) VALUES (1)", commit_tx=True, settings=settings
+                            )
+                            result = session.transaction().execute(
+                                f"SELECT id FROM `{table}` WHERE id = 1", commit_tx=True, settings=settings
+                            )
+                            assert result[0].rows
+                self._execute_scheme_query(f"DROP TABLE IF EXISTS `{table}`", settings)
+                return
+            except ydb.issues.Error:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise
+                time.sleep(min(2, remaining))
+
+
+class CurrentBackupCompatibilityBase(TableChecksumCompatibilityBase, MixedClusterFixture):
     recreate_driver = True
     scheme_shard_node = 1
 

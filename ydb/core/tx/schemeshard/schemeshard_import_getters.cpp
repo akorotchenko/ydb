@@ -96,16 +96,21 @@ protected:
     }
 
     void HeadObject(const TString& key, bool autoAddEncSuffix = true) {
-        auto request = Model::HeadObjectRequest()
-            .WithKey(GetKey(key, autoAddEncSuffix));
+        CurrentRequestKey = GetKey(key, autoAddEncSuffix);
+        auto request = Model::HeadObjectRequest().WithKey(CurrentRequestKey);
 
         this->Send(Client, new TEvExternalStorage::TEvHeadObjectRequest(request));
     }
 
-    void GetObject(const TString& key, const std::pair<ui64, ui64>& range, bool autoAddEncSuffix = true) {
-        auto request = Model::GetObjectRequest()
-            .WithKey(GetKey(key, autoAddEncSuffix))
-            .WithRange(TStringBuilder() << "bytes=" << range.first << "-" << range.second);
+    void GetObject(
+        const TString& key,
+        const std::pair<ui64, ui64>& range,
+        bool autoAddEncSuffix = true) {
+        CurrentRequestKey = GetKey(key, autoAddEncSuffix);
+        auto request =
+            Model::GetObjectRequest()
+                .WithKey(CurrentRequestKey)
+                .WithRange(TStringBuilder() << "bytes=" << range.first << "-" << range.second);
 
         this->Send(Client, new TEvExternalStorage::TEvGetObjectRequest(request));
     }
@@ -115,8 +120,8 @@ protected:
     }
 
     void ListObjects(const TString& prefix) {
-        auto request = Model::ListObjectsRequest()
-            .WithPrefix(prefix);
+        CurrentRequestKey = prefix;
+        auto request = Model::ListObjectsRequest().WithPrefix(prefix);
 
         this->Send(Client, new TEvExternalStorage::TEvListObjectsRequest(request));
     }
@@ -151,19 +156,15 @@ protected:
             return true;
         }
 
-<<<<<<< HEAD
-        LOG_E("Error at '" << marker << "'"
-            << ": self# " << this->SelfId()
-            << ", error# " << result);
-        MaybeRetry(result.GetError());
-=======
-        YDB_LOG_ERROR("Error at '" << marker << "'",
-            {"self", this->SelfId()},
-            {"key", CurrentRequestKey},
-            {"error", result},
-        );
+        LOG_E(
+            "Error at '"
+            << marker
+            << "'"
+            << ": self# "
+            << this->SelfId()
+            << ", error# "
+            << result);
         MaybeRetry(result.GetError(), IsNoSuchKeyError(result));
->>>>>>> 3e19a964fcc (KIKIMR-27634 Preserve read failures during index import)
 
         return false;
     }
@@ -174,11 +175,12 @@ protected:
             Delay = Min(Delay * ++Attempt, MaxDelay);
             this->Schedule(Delay, new TEvents::TEvWakeup());
         } else {
-<<<<<<< HEAD
-            Reply(shouldRetry ? Ydb::StatusIds::EXTERNAL_ERROR : Ydb::StatusIds::BAD_REQUEST, TStringBuilder() << StoragePrefix << " error: " << error);
-=======
             const TString message = TStringBuilder()
-                << CurrentRequestKey << ": " << StoragePrefix << " error: " << error;
+                << CurrentRequestKey
+                << ": "
+                << StoragePrefix
+                << " error: "
+                << error;
             if (missingKey && !shouldRetry) {
                 ReplyInvalidBackup(message);
             } else {
@@ -186,7 +188,6 @@ protected:
                     shouldRetry ? Ydb::StatusIds::EXTERNAL_ERROR : Ydb::StatusIds::BAD_REQUEST,
                     message);
             }
->>>>>>> 3e19a964fcc (KIKIMR-27634 Preserve read failures during index import)
         }
     }
 
@@ -282,9 +283,12 @@ protected:
         if (expectedChecksum != CurrentObjectChecksum) {
             return ReplyInvalidBackup(
                 TStringBuilder()
-                    << "Checksum mismatch for " << CurrentObjectKey
-                    << " expected# " << expectedChecksum
-                    << ", got# " << CurrentObjectChecksum);
+                << "Checksum mismatch for "
+                << CurrentObjectKey
+                << " expected# "
+                << expectedChecksum
+                << ", got# "
+                << CurrentObjectChecksum);
         }
 
         ChecksumValidatedCallback();
@@ -327,6 +331,7 @@ protected:
 
     TString CurrentObjectChecksum;
     TString CurrentObjectKey;
+    TString CurrentRequestKey;
     std::function<void()> ChecksumValidatedCallback;
 
     const TStringBuf StoragePrefix;
@@ -373,8 +378,6 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
         return TStringBuilder() << GetItemSource(importInfo, itemIdx) << "/" << changefeedPrefix << "/topic_description.pb";
     }
 
-<<<<<<< HEAD
-=======
     TString CurrentMaterializedIndexSchemeKey() const {
         Y_ABORT_UNLESS(IndexCheckedMaterializedIndexImplTable < IndexImplTablePrefixes.size());
         return IndexFileKey(
@@ -389,14 +392,6 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
         return SchemeKeyFromSettings(*ImportInfo, ItemIdx, fileName);
     }
 
-    const TMaybe<NBackup::TEncryptionIV>& CurrentTableIV() const {
-        if (DownloadingIndexMetadataIdx) {
-            const auto& indexes = ImportInfo->Items.at(ItemIdx).MaterializedIndexes;
-            return indexes.at(*DownloadingIndexMetadataIdx).Index.IV;
-        }
-        return IV;
-    }
-
     NBackup::TMetadata& CurrentMetadata() {
         auto& item = ImportInfo->Items.at(ItemIdx);
         return DownloadingIndexMetadataIdx
@@ -407,8 +402,7 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
     void ValidateFileAndContinue(
         const TString& key,
         const TString& content,
-        std::function<void()> nextStep)
-    {
+        std::function<void()> nextStep) {
         if (NeedValidateChecksums || ImportInfo->ShouldValidateFileChecksum(CurrentMetadata())) {
             StartValidatingChecksum(key, content, std::move(nextStep));
         } else {
@@ -416,19 +410,6 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
         }
     }
 
-    TString CurrentChangefeedDescriptionKey() const {
-        Y_ABORT_UNLESS(IndexDownloadedChangefeed < ChangefeedsPrefixes.size());
-        return ChangefeedDescriptionKeyFromSettings(*ImportInfo, ItemIdx,
-            ChangefeedsPrefixes[IndexDownloadedChangefeed]);
-    }
-
-    TString CurrentTopicDescriptionKey() const {
-        Y_ABORT_UNLESS(IndexDownloadedChangefeed < ChangefeedsPrefixes.size());
-        return TopicDescriptionKeyFromSettings(*ImportInfo, ItemIdx,
-            ChangefeedsPrefixes[IndexDownloadedChangefeed]);
-    }
-
->>>>>>> 946a930ba04 (KIKIMR-27634 Add table checksums for materialized indexes)
     static bool IsView(TStringBuf schemeKey) {
         return schemeKey.EndsWith(NYdb::NDump::NFiles::CreateView().FileName);
     }
@@ -589,34 +570,13 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
         if (canSkip && NoObjectFound(result.GetError().GetErrorType())) {
             Y_ABORT_UNLESS(ItemIdx < ImportInfo->Items.size());
             auto& item = ImportInfo->Items.at(ItemIdx);
-<<<<<<< HEAD
             item.MaterializedIndexes.clear();
             return StartDownloadingChangefeeds();
-=======
-            const TString name(TStringBuf(IndexImplTablePrefixes.at(IndexCheckedMaterializedIndexImplTable).ImplTablePrefix).Before('/'));
-            IndexesToRebuild.insert(name);
-            EraseIf(item.MaterializedIndexes, [&](const auto& entry) {
-                return TStringBuf(entry.Index.ImplTablePrefix).Before('/') == name;
-            });
-            DownloadMaterializedIndexes();
-        };
-
-        if (NoObjectFound(result.GetError().GetErrorType())) {
-            if (canSkip) {
-                return skipIndex();
-            }
-            return Reply(Ydb::StatusIds::BAD_REQUEST,
-                TStringBuilder() << CurrentMaterializedIndexSchemeKey()
-                    << ": materialized index data is missing from the backup. IMPORT mode requires exported index data. "
-                    << "Use BUILD or AUTO to rebuild indexes from table data, or export with include_index_data=true");
->>>>>>> 946a930ba04 (KIKIMR-27634 Add table checksums for materialized indexes)
         } else if (!CheckResult(result, "HeadObject")) {
             return;
         }
 
-        Y_ABORT_UNLESS(IndexCheckedMaterializedIndexImplTable < IndexImplTablePrefixes.size());
-        GetObject(MaterializedIndexSchemeKeyFromSettings(*ImportInfo, ItemIdx,
-            IndexImplTablePrefixes[IndexCheckedMaterializedIndexImplTable].ExportPrefix), result.GetResult().GetContentLength());
+        GetObject(CurrentMaterializedIndexSchemeKey(), result.GetResult().GetContentLength());
     }
 
     void HandleChangefeed(TEvExternalStorage::TEvHeadObjectResponse::TPtr& ev) {
@@ -662,9 +622,7 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
         }
 
         TString content;
-        if (!MaybeDecryptWithIV(
-                msg.Body, content, NBackup::EBackupFileType::Metadata, CurrentTableIV()))
-        {
+        if (!MaybeDecrypt(msg.Body, content, NBackup::EBackupFileType::Metadata)) {
             return;
         }
 
@@ -677,16 +635,8 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
         try {
             metadata = NBackup::TMetadata::Deserialize(content);
         } catch (const std::exception& e) {
-<<<<<<< HEAD
-<<<<<<< HEAD
-            return Reply(Ydb::StatusIds::BAD_REQUEST, TStringBuilder() << "Failed to parse metadata: " << e.what());
-=======
-            return Reply(Ydb::StatusIds::BAD_REQUEST,
-=======
             return ReplyInvalidBackup(
->>>>>>> 3e19a964fcc (KIKIMR-27634 Preserve read failures during index import)
                 TStringBuilder() << key << ": failed to parse metadata: " << e.what());
->>>>>>> 946a930ba04 (KIKIMR-27634 Add table checksums for materialized indexes)
         }
 
         const auto& checksumParseError = metadata.GetTableChecksumParseError();
@@ -781,8 +731,7 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
                 && item.Table
                 && item.Table->store_type() != Ydb::Table::STORE_TYPE_COLUMN
                 && ImportInfo->ShouldValidateTableChecksum()
-                && item.Metadata.IsTableChecksumEnabled())
-            {
+                && item.Metadata.IsTableChecksumEnabled()) {
                 StartDownloadingTableChecksum();
             } else {
                 ContinueAfterScheme();
@@ -813,8 +762,7 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
 
         const auto& result = ev->Get()->Result;
         if (IsNoSuchKeyError(result)
-            && (!DownloadingIndexMetadataIdx || !NWrappers::ShouldRetry(result.GetError())))
-        {
+            && (!DownloadingIndexMetadataIdx || !NWrappers::ShouldRetry(result.GetError()))) {
             return ReplyInvalidBackup(TableChecksumKey + ": missing table checksum file");
         }
         if (!CheckResult(result, "HeadObject")) {
@@ -837,9 +785,7 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
             return;
         }
         TString content;
-        if (!MaybeDecryptWithIV(
-                msg.Body, content, NBackup::EBackupFileType::TableChecksum, CurrentTableIV()))
-        {
+        if (!MaybeDecrypt(msg.Body, content, NBackup::EBackupFileType::TableChecksum)) {
             return;
         }
         auto& metadata = CurrentMetadata();
@@ -1052,17 +998,8 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
             return Reply(Ydb::StatusIds::BAD_REQUEST, "Cannot parse index");
         }
 
-<<<<<<< HEAD
-<<<<<<< HEAD
-        Y_ABORT_UNLESS(IndexCheckedMaterializedIndexImplTable < IndexImplTablePrefixes.size());
-        const auto& indexImplTablePrefix = IndexImplTablePrefixes[IndexCheckedMaterializedIndexImplTable];
-        item.MaterializedIndexes.emplace_back(indexImplTablePrefix, std::move(request));
-=======
-        item.MaterializedIndexes.push_back({ indexImplTablePrefix, std::move(request), {} });
->>>>>>> 946a930ba04 (KIKIMR-27634 Add table checksums for materialized indexes)
-=======
-        item.MaterializedIndexes.push_back({ indexImplTablePrefix, std::move(request), {}, {} });
->>>>>>> d750b478b86 (KIKIMR-27634 Address materialized index checksum review)
+        const auto& index = IndexImplTablePrefixes.at(IndexCheckedMaterializedIndexImplTable);
+        item.MaterializedIndexes.push_back({ index, std::move(request), {}, {} });
 
         auto nextStep = [this]() {
             ++IndexCheckedMaterializedIndexImplTable;
@@ -1070,16 +1007,7 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
             DownloadMaterializedIndexes();
         };
 
-<<<<<<< HEAD
-        if (NeedValidateChecksums) {
-            StartValidatingChecksum(MaterializedIndexSchemeKeyFromSettings(*ImportInfo, ItemIdx,
-                IndexImplTablePrefixes[IndexCheckedMaterializedIndexImplTable].ExportPrefix), content, nextStep);
-        } else {
-            nextStep();
-        }
-=======
         ValidateFileAndContinue(CurrentMaterializedIndexSchemeKey(), content, nextStep);
->>>>>>> 946a930ba04 (KIKIMR-27634 Add table checksums for materialized indexes)
     }
 
     void HandleChangefeed(TEvExternalStorage::TEvGetObjectResponse::TPtr& ev) {
@@ -1344,19 +1272,13 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
             ++IndexCheckedMaterializedIndexImplTable;
         }
         if (IndexCheckedMaterializedIndexImplTable < IndexImplTablePrefixes.size()) {
-<<<<<<< HEAD
-            HeadObject(MaterializedIndexSchemeKeyFromSettings(*ImportInfo, ItemIdx,
-                IndexImplTablePrefixes[IndexCheckedMaterializedIndexImplTable].ExportPrefix));
-=======
             HeadObject(CurrentMaterializedIndexSchemeKey());
         } else if (
             ImportInfo->ShouldValidateTableChecksum()
-            && !ImportInfo->Items.at(ItemIdx).MaterializedIndexes.empty())
-        {
+            && !ImportInfo->Items.at(ItemIdx).MaterializedIndexes.empty()) {
             // Let AUTO fall back to rebuilding when an index scheme is missing.
             DownloadingIndexMetadataIdx = 0;
             StartDownloadingMetadata();
->>>>>>> 946a930ba04 (KIKIMR-27634 Add table checksums for materialized indexes)
         } else {
             StartDownloadingChangefeeds();
         }

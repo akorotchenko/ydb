@@ -581,14 +581,11 @@ class TS3Uploader: public TActorBootstrapped<TS3Uploader<TSettings>> {
                     return UploadData();
 
                 case TS3Upload::EStatus::Complete: {
-<<<<<<< HEAD
-=======
                     DataDigest = std::move(upload->DataDigest);
                     if (ComputeDataDigest && DataDigest.empty()) {
                         return Finish(false, "Completed multipart upload has no table digest");
                     }
                     CurrentObjectKey = Settings.GetDataKey(DataFormat, CompressionCodec);
->>>>>>> 7430b9c3bd6 (Compute per-shard checksums during backup and restore (#60881))
                     Parts = std::move(upload->Parts);
 
                     TVector<Aws::S3::Model::CompletedPart> parts(Reserve(Parts.size()));
@@ -612,15 +609,8 @@ class TS3Uploader: public TActorBootstrapped<TS3Uploader<TSettings>> {
                         Error = "<empty>";
                     }
 
-<<<<<<< HEAD
-                    auto request = Aws::S3::Model::AbortMultipartUploadRequest()
-                        .WithKey(Settings.GetDataKey(DataFormat, CompressionCodec))
-                        .WithUploadId(*UploadId);
-                    this->Send(Client, new TEvExternalStorage::TEvAbortMultipartUploadRequest(request));
-                    break;
-=======
+                    CurrentObjectKey = Settings.GetDataKey(DataFormat, CompressionCodec);
                     return AbortMultipartUpload();
->>>>>>> 7430b9c3bd6 (Compute per-shard checksums during backup and restore (#60881))
                 }
             }
         }

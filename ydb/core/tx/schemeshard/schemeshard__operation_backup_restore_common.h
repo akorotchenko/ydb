@@ -749,14 +749,11 @@ public:
         context.OnComplete.ActivateTx(OperationId);
     }
 
-<<<<<<< HEAD
-    THolder<TProposeResponse> Propose(const TString&, TOperationContext& context) override {
-=======
     bool CheckChecksumBackupProposal(
         const TPath& path,
         bool internal,
         TProposeResponse& result,
-        TProposeContext& context)
+        TOperationContext& context)
     {
         const auto& backup = Transaction.GetBackup();
         if (!backup.GetComputeTableChecksum()) {
@@ -783,8 +780,7 @@ public:
         return false;
     }
 
-    THolder<TProposeResponse> Propose(const TString&, TProposeContext& context) override {
->>>>>>> e514829c42d (KIKIMR-27634 Integrate table checksums into SchemeShard export and import (#62140))
+    THolder<TProposeResponse> Propose(const TString&, TOperationContext& context) override {
         const TTabletId ssId = context.SS->SelfTabletId();
 
         const TString& parentPath = Transaction.GetWorkingDir();
@@ -847,25 +843,11 @@ public:
             }
         }
 
-<<<<<<< HEAD
-=======
-        if (TxType == TTxState::TxBackup && !CheckChecksumBackupProposal(path, internal, *result, context)) {
+        if (TxType == TTxState::TxBackup
+            && !CheckChecksumBackupProposal(path, internal, *result, context)) {
             return result;
         }
 
-        if (TxType == TTxState::TxBackup && context.SS->Tables.contains(path.Base()->PathId)) {
-            TTableInfo::TPtr table = context.SS->Tables.at(path.Base()->PathId);
-            for (const auto& [_, column] : table->Columns) {
-                if (column.DefaultKind == ETableColumnDefaultKind::FromExpression && !column.IsDropped()) {
-                    result->SetError(NKikimrScheme::StatusPreconditionFailed, TStringBuilder()
-                        << "Cannot backup table with " << (column.IsGenerated() ? "generated" : "DEFAULT expression")
-                        << " column '" << column.Name << "'");
-                    return result;
-                }
-            }
-        }
-
->>>>>>> e514829c42d (KIKIMR-27634 Integrate table checksums into SchemeShard export and import (#62140))
         TString errStr;
         if (!context.SS->CheckApplyIf(Transaction, errStr)) {
             result->SetError(NKikimrScheme::StatusPreconditionFailed, errStr);

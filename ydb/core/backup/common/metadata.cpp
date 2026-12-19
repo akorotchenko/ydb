@@ -11,106 +11,76 @@
 
 namespace NKikimr::NBackup {
 
-<<<<<<< HEAD
-=======
 namespace {
 
-NJson::TJsonArray SerializeAsyncReplicationFeeds(const std::vector<TAsyncReplicationFeedMetadata>& feeds) {
-    NJson::TJsonArray out;
-    for (const auto& feed : feeds) {
-        NJson::TJsonMap feedMap;
-        feedMap["name"] = feed.Name;
-        NJson::TJsonArray createdAt;
-        createdAt.AppendValue(feed.CreateStep);
-        createdAt.AppendValue(feed.CreateTxId);
-        feedMap["created_at"] = std::move(createdAt);
-        out.AppendValue(std::move(feedMap));
+NJson::TJsonValue SerializeTableChecksum(const TTableChecksum& checksum) {
+    NJson::TJsonMap result;
+    result["version"] = TTableChecksum::Version;
+    if (checksum.Error) {
+        result["error"]["code"] = checksum.Error->Code;
+        result["error"]["message"] = checksum.Error->Message;
+    } else {
+        Y_ENSURE(!checksum.Algorithm.empty(), "table checksum algorithm is empty");
+        result["algorithm"] = checksum.Algorithm;
+        result["count"] = ToString(checksum.Count);
+        result["hash"] = checksum.Hash;
     }
-    return out;
+    return result;
 }
 
-// Safe accessors: a malformed value must throw rather than read as known-and-empty.
-std::vector<TAsyncReplicationFeedMetadata> DeserializeAsyncReplicationFeeds(const NJson::TJsonValue& json) {
-    std::vector<TAsyncReplicationFeedMetadata> out;
-    for (const auto& feed : json.GetArraySafe()) {
-        const auto& createdAt = feed["created_at"].GetArraySafe();
-        Y_ENSURE(createdAt.size() == 2, "async_replication_feeds: created_at must be [step, tx_id]");
-        out.push_back({
-            .Name = feed["name"].GetStringSafe(),
-            .CreateStep = createdAt[0].GetUIntegerSafe(),
-            .CreateTxId = createdAt[1].GetUIntegerSafe(),
-        });
-    }
-    return out;
+ui64 ReadTableChecksumVersion(const NJson::TJsonValue& value) {
+    Y_ENSURE(value.IsMap(), "table_checksum must be an object");
+    const auto& version = value["version"];
+    Y_ENSURE(version.IsUInteger(), "table_checksum.version must be an unsigned integer");
+    return version.GetUIntegerSafe();
 }
 
-    NJson::TJsonValue SerializeTableChecksum(const TTableChecksum& checksum) {
-        NJson::TJsonMap result;
-        result["version"] = TTableChecksum::Version;
-        if (checksum.Error) {
-            result["error"]["code"] = checksum.Error->Code;
-            result["error"]["message"] = checksum.Error->Message;
-        } else {
-            Y_ENSURE(!checksum.Algorithm.empty(), "table checksum algorithm is empty");
-            result["algorithm"] = checksum.Algorithm;
-            result["count"] = ToString(checksum.Count);
-            result["hash"] = checksum.Hash;
-        }
-        return result;
-    }
-
-    ui64 ReadTableChecksumVersion(const NJson::TJsonValue& value) {
-        Y_ENSURE(value.IsMap(), "table_checksum must be an object");
-        const auto& version = value["version"];
-        Y_ENSURE(version.IsUInteger(), "table_checksum.version must be an unsigned integer");
-        return version.GetUIntegerSafe();
-    }
-
-    TTableChecksum ParseTableChecksumPayload(const NJson::TJsonValue& value) {
-        if (value.Has("error")) {
-            Y_ENSURE(
-                !value.Has("count") && !value.Has("hash"),
-                "table_checksum cannot contain both a value and an error");
-            const auto& error = value["error"];
-            Y_ENSURE(
-                error.IsMap() && error["code"].IsString() && error["message"].IsString(),
-                "table_checksum.error must contain code and message strings");
-            Y_ENSURE(
-                !error["code"].GetStringSafe().empty() && !error["message"].GetStringSafe().empty(),
-                "table_checksum.error code and message must not be empty");
-            return TTableChecksum{
-                .Error = TTableChecksum::TError{
+TTableChecksum ParseTableChecksumPayload(const NJson::TJsonValue& value) {
+    if (value.Has("error")) {
+        Y_ENSURE(
+            !value.Has("count") && !value.Has("hash"),
+            "table_checksum cannot contain both a value and an error");
+        const auto& error = value["error"];
+        Y_ENSURE(
+            error.IsMap() && error["code"].IsString() && error["message"].IsString(),
+            "table_checksum.error must contain code and message strings");
+        Y_ENSURE(
+            !error["code"].GetStringSafe().empty() && !error["message"].GetStringSafe().empty(),
+            "table_checksum.error code and message must not be empty");
+        return TTableChecksum{
+            .Error =
+                TTableChecksum::TError{
                     .Code = error["code"].GetStringSafe(),
                     .Message = error["message"].GetStringSafe(),
                 },
-            };
-        }
-        const auto& algorithm = value["algorithm"];
-        Y_ENSURE(
-            algorithm.IsString() && !algorithm.GetStringSafe().empty(),
-            "table_checksum.algorithm must be a nonempty string");
-        const auto& countText = value["count"];
-        Y_ENSURE(countText.IsString(), "table_checksum.count must be a decimal string");
-        const auto& text = countText.GetStringSafe();
-        Y_ENSURE(!text.empty(), "empty table_checksum.count");
-        for (const char c : text) {
-            Y_ENSURE(c >= '0' && c <= '9', "invalid table_checksum.count");
-        }
-        ui64 count;
-        Y_ENSURE(TryFromString(text, count), "table_checksum.count is out of range");
-        const auto& hash = value["hash"];
-        Y_ENSURE(hash.IsString(), "table_checksum.hash must be a hexadecimal string");
-        const auto& hashText = hash.GetStringSafe();
-        Y_ENSURE(!hashText.empty() && hashText.size() % 2 == 0, "invalid table checksum hash length");
-        for (const char c : hashText) {
-            Y_ENSURE(IsAsciiHex(c), "invalid table checksum hash text");
-        }
-        return TTableChecksum{
-            .Count = count,
-            .Hash = to_upper(hashText),
-            .Algorithm = algorithm.GetStringSafe(),
         };
     }
+    const auto& algorithm = value["algorithm"];
+    Y_ENSURE(
+        algorithm.IsString() && !algorithm.GetStringSafe().empty(),
+        "table_checksum.algorithm must be a nonempty string");
+    const auto& countText = value["count"];
+    Y_ENSURE(countText.IsString(), "table_checksum.count must be a decimal string");
+    const auto& text = countText.GetStringSafe();
+    Y_ENSURE(!text.empty(), "empty table_checksum.count");
+    for (const char c : text) {
+        Y_ENSURE(c >= '0' && c <= '9', "invalid table_checksum.count");
+    }
+    ui64 count;
+    Y_ENSURE(TryFromString(text, count), "table_checksum.count is out of range");
+    const auto& hash = value["hash"];
+    Y_ENSURE(hash.IsString(), "table_checksum.hash must be a hexadecimal string");
+    const auto& hashText = hash.GetStringSafe();
+    Y_ENSURE(!hashText.empty() && hashText.size() % 2 == 0, "invalid table checksum hash length");
+    for (const char c : hashText) {
+        Y_ENSURE(IsAsciiHex(c), "invalid table checksum hash text");
+    }
+    return TTableChecksum{
+        .Count = count,
+        .Hash = to_upper(hashText),
+        .Algorithm = algorithm.GetStringSafe(),
+    };
+}
 
 } // namespace
 
@@ -134,9 +104,12 @@ TString TTableChecksum::ToString() const {
         return TStringBuilder() << Error->Code << ": " << Error->Message;
     }
     return TStringBuilder()
-        << "algorithm=" << Algorithm
-        << ", count=" << Count
-        << ", hash=" << Hash;
+        << "algorithm="
+        << Algorithm
+        << ", count="
+        << Count
+        << ", hash="
+        << Hash;
 }
 
 void TMetadata::SetTableChecksum(const TTableChecksum& checksum) {
@@ -166,7 +139,6 @@ TString TMetadata::WithTableChecksum(const TString& metadata, const TTableChecks
     return NJson::WriteJson(&json, false);
 }
 
->>>>>>> 7430b9c3bd6 (Compute per-shard checksums during backup and restore (#60881))
 void TMetadata::AddFullBackup(TFullBackupMetadata::TPtr fb) {
     FullBackups.emplace(fb->SnapshotVts, fb);
 }
@@ -336,11 +308,13 @@ TMetadata TMetadata::Deserialize(const TString& metadata) {
             } else {
                 // Embedded metadata preserves an error for versions it cannot interpret
                 result.TableChecksum = TTableChecksum{
-                    .Error = TTableChecksum::TError{
-                        .Code = "UNSUPPORTED_CHECKSUM_VERSION",
-                        .Message = TStringBuilder()
-                            << "unsupported table checksum version " << version,
-                    },
+                    .Error =
+                        TTableChecksum::TError{
+                            .Code = "UNSUPPORTED_CHECKSUM_VERSION",
+                            .Message = TStringBuilder()
+                                << "unsupported table checksum version "
+                                << version,
+                        },
                 };
             }
         } catch (const yexception& e) {

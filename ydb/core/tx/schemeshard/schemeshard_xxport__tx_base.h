@@ -5,13 +5,8 @@
 #include <util/generic/ptr.h>
 #include <util/generic/vector.h>
 
-<<<<<<< HEAD
-=======
 #include <type_traits>
 
-#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::FLAT_TX_SCHEMESHARD
-
->>>>>>> e514829c42d (KIKIMR-27634 Integrate table checksums into SchemeShard export and import (#62140))
 namespace NKikimr {
 namespace NSchemeShard {
 

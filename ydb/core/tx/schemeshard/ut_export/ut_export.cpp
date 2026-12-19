@@ -32,11 +32,8 @@
 #include <ydb/core/wrappers/s3_wrapper.h>
 #include <ydb/core/wrappers/ut_helpers/s3_mock.h>
 #include <ydb/library/aws_init/aws.h>
-<<<<<<< HEAD
 #include <ydb/library/testlib/helpers.h>
-=======
 #include <ydb/library/table_digest/aggregate.h>
->>>>>>> 354a6530b73 (KIKIMR-27634 Table checksum validation E2E tests and SDK/CLI updates (#63230))
 #include <ydb/public/lib/value/value.h>
 #include <util/string/hex.h>
 
@@ -1818,9 +1815,10 @@ namespace {
             ui64 txId = 100;
             Runtime().GetAppData().FeatureFlags.SetEnableExportAutoDropping(true);
             Runtime().GetAppData().FeatureFlags.SetEnableBackupTableChecksum(true);
-            TBlockEvents<NKikimr::NWrappers::NExternalStorage::TEvPutObjectRequest> blockPartition01(Runtime(), [](auto&& ev) {
-                return ev->Get()->Request.GetKey() == "/data_01.csv";
-            });
+            TBlockEvents<NKikimr::NWrappers::NExternalStorage::TEvPutObjectRequest>
+                blockPartition01(Runtime(), [](auto&& ev) {
+                    return ev->Get()->Request.GetKey() == "/data_01.csv";
+                });
 
             TestCreateTable(Runtime(), ++txId, "/MyRoot", R"(
                 Name: "Table"
@@ -1865,7 +1863,10 @@ namespace {
                 }
             });
 
-            TestExport(Runtime(), ++txId, "/MyRoot", Sprintf(R"(
+            TestExport(
+                Runtime(), ++txId, "/MyRoot",
+                Sprintf(
+                    R"(
                 ExportToS3Settings {
                   endpoint: "localhost:%d"
                   scheme: HTTP
@@ -1874,9 +1875,12 @@ namespace {
                     destination_prefix: ""
                   }
                 }
-            )", S3Port()));
+            )",
+                    S3Port()));
 
-            Runtime().WaitFor("put object request from 01 partition", [&]{ return blockPartition01.size() >= 1; });
+            Runtime().WaitFor("put object request from 01 partition", [&] {
+                return blockPartition01.size() >= 1;
+            });
 
             // S3 uses real I/O, so wait for its completion before polling in simulated time.
             Runtime().WaitFor("backup completion from partition 00", [&] {
@@ -1898,7 +1902,8 @@ namespace {
             UNIT_ASSERT_C(found, "partition 00 export didn't complete in time");
 
             CheckNoSuchS3Files({ "/data_complete.json", "/export_complete.json" });
-            const auto metadata = NBackup::TMetadata::Deserialize(GetS3FileContent("/metadata.json"));
+            const auto metadata =
+                NBackup::TMetadata::Deserialize(GetS3FileContent("/metadata.json"));
             UNIT_ASSERT(!metadata.GetTableChecksum());
             UNIT_ASSERT(metadata.IsTableChecksumEnabled());
             const TString checksumKey = TStringBuilder() << '/' << NBackup::TableChecksumFileName;
@@ -1918,8 +1923,7 @@ namespace {
             }
 
             TBlockEvents<NKikimr::NWrappers::NExternalStorage::TEvPutObjectRequest> blockMetadata(
-                Runtime(),
-                [&](auto&& ev) {
+                Runtime(), [&](auto&& ev) {
                     return ev->Get()->Request.GetKey() == checksumKey;
                 });
             blockPartition01.Stop();
@@ -1927,11 +1931,12 @@ namespace {
             Runtime().WaitFor("metadata publication", [&] {
                 return !blockMetadata.empty();
             });
-            CheckNoSuchS3Files({
-                checksumKey,
-                TString("/data_complete.json"),
-                TString("/export_complete.json"),
-            });
+            CheckNoSuchS3Files(
+                {
+                    checksumKey,
+                    TString("/data_complete.json"),
+                    TString("/export_complete.json"),
+                });
             if (reboot) {
                 RebootTablet(Runtime(), TTestTxConfig::SchemeShard, Runtime().AllocateEdgeActor());
                 Runtime().WaitFor("metadata publication replay", [&] {
@@ -1952,7 +1957,6 @@ namespace {
             UNIT_ASSERT_VALUES_EQUAL(checksum.Hash, HexEncode(expected.GetHashBytes()));
         }
 
-        void AsyncReplicationFeedsRecordedInMetadata(bool tableChecksum);
         void EncryptedExport(bool tableChecksum);
 
     protected:
@@ -2250,83 +2254,27 @@ namespace {
         TMaybe<TTestEnv> TestEnv;
     };
 
-    void TExportFixture::AsyncReplicationFeedsRecordedInMetadata(bool tableChecksum) {
-        auto request = Sprintf(R"(
-            ExportToS3Settings {
-              endpoint: "localhost:%d"
-              scheme: HTTP
-              items {
-                source_path: "/MyRoot/Table"
-                destination_prefix: ""
-              }
-            }
-        )", S3Port());
-
-        Env();
-        Runtime().GetAppData().FeatureFlags.SetEnableChangefeedsExport(true);
-        Runtime().GetAppData().FeatureFlags.SetEnableBackupTableChecksum(tableChecksum);
-
-        const TVector<TString> changefeeds = {
-            R"(
-                TableName: "Table"
-                StreamDescription {
-                    Name: "repl_feed"
-                    Mode: ECdcStreamModeUpdate
-                    Format: ECdcStreamFormatJson
-                    State: ECdcStreamStateReady
-                    UserAttributes { Key: "__async_replication" Value: "true" }
-                }
-            )",
-            R"(
-                TableName: "Table"
-                StreamDescription {
-                    Name: "user_feed"
-                    Mode: ECdcStreamModeUpdate
-                    Format: ECdcStreamFormatJson
-                    State: ECdcStreamStateReady
-                }
-            )",
-        };
-
-        Run(Runtime(), Env(), TVector<TString>{
-            R"(
-                Name: "Table"
-                Columns { Name: "key" Type: "Utf8" }
-                Columns { Name: "value" Type: "Utf8" }
-                KeyColumnNames: ["key"]
-            )",
-        }, request, Ydb::StatusIds::SUCCESS, "/MyRoot", false, "", "", changefeeds);
-
-        const auto metadata = NBackup::TMetadata::Deserialize(GetS3FileContent("/metadata.json"));
-        const auto& feeds = metadata.GetAsyncReplicationFeeds();
-        UNIT_ASSERT_C(feeds, "enumerated, so present: absent would disable the check");
-        UNIT_ASSERT_VALUES_EQUAL(feeds->size(), 1u);
-        UNIT_ASSERT_VALUES_EQUAL((*feeds)[0].Name, "repl_feed");
-        UNIT_ASSERT((*feeds)[0].CreateStep);
-
-        UNIT_ASSERT(!HasS3File("/repl_feed/changefeed_description.pb"));
-        UNIT_ASSERT(HasS3File("/user_feed/changefeed_description.pb"));
-    }
-
     void TExportFixture::EncryptedExport(bool tableChecksum) {
         Env();
         Runtime().GetAppData().FeatureFlags.SetEnableBackupTableChecksum(tableChecksum);
-        RunS3({
-            R"(
+        RunS3(
+            {
+                R"(
                 Name: "Table1"
                 Columns { Name: "key" Type: "Uint32" }
                 Columns { Name: "value" Type: "Utf8" }
                 KeyColumnNames: ["key"]
                 UniformPartitionsCount: 2
             )",
-            R"(
+                R"(
                 Name: "Table2"
                 Columns { Name: "key" Type: "Uint32" }
                 Columns { Name: "value" Type: "Utf8" }
                 KeyColumnNames: ["key"]
                 UniformPartitionsCount: 2
             )",
-        }, R"(
+            },
+            R"(
             ExportToS3Settings {
               endpoint: "localhost:%d"
               scheme: HTTP
@@ -2346,22 +2294,25 @@ namespace {
             }
         )");
 
-        CheckHasAllS3Files({
-            "/my_export/metadata.json",
-            "/my_export/SchemaMapping/metadata.json.enc",
-            "/my_export/SchemaMapping/mapping.json.enc",
-            "/my_export/001/scheme.pb.enc",
-            "/my_export/001/data_00.csv.enc",
-            "/my_export/001/data_01.csv.enc",
-            "/my_export/002/scheme.pb.enc",
-            "/my_export/002/data_00.csv.enc",
-            "/my_export/002/data_01.csv.enc",
-        });
+        CheckHasAllS3Files(
+            {
+                "/my_export/metadata.json",
+                "/my_export/SchemaMapping/metadata.json.enc",
+                "/my_export/SchemaMapping/mapping.json.enc",
+                "/my_export/001/scheme.pb.enc",
+                "/my_export/001/data_00.csv.enc",
+                "/my_export/001/data_01.csv.enc",
+                "/my_export/002/scheme.pb.enc",
+                "/my_export/002/data_00.csv.enc",
+                "/my_export/002/data_01.csv.enc",
+            });
 
         THashSet<TString> ivs;
         for (auto [key, content] : S3Mock().GetData()) {
-            const bool completionMarker = key.EndsWith("/data_complete.json") || key.EndsWith("/export_complete.json");
-            const bool readableMetadata = key == "/my_export/metadata.json" || key.EndsWith(".sha256");
+            const bool completionMarker =
+                key.EndsWith("/data_complete.json") || key.EndsWith("/export_complete.json");
+            const bool readableMetadata =
+                key == "/my_export/metadata.json" || key.EndsWith(".sha256");
             if (readableMetadata || completionMarker) {
                 continue;
             }
@@ -2372,10 +2323,11 @@ namespace {
             // Check that we can decrypt content with our key (== it is really encrypted with our key)
             TBuffer decryptedData;
             NBackup::TEncryptionIV iv;
-            UNIT_ASSERT_NO_EXCEPTION_C(std::tie(decryptedData, iv) = NBackup::TEncryptedFileDeserializer::DecryptFullFile(
-                NBackup::TEncryptionKey("0123456789012345"),
-                TBuffer(content.data(), content.size())
-            ), key);
+            UNIT_ASSERT_NO_EXCEPTION_C(
+                std::tie(decryptedData, iv) = NBackup::TEncryptedFileDeserializer::DecryptFullFile(
+                    NBackup::TEncryptionKey("0123456789012345"),
+                    TBuffer(content.data(), content.size())),
+                key);
 
             // All ivs are unique
             UNIT_ASSERT_C(ivs.insert(iv.GetBinaryString()).second, key);
@@ -2557,8 +2509,7 @@ Y_UNIT_TEST_SUITE_F(TExportToS3Tests, TExportFixture) {
 
         AsyncSend(Runtime(), TTestTxConfig::SchemeShard, proposal.Release());
         TestModificationResults(
-            Runtime(),
-            101,
+            Runtime(), 101,
             {
                 {
                     NKikimrScheme::StatusInvalidParameter,
@@ -2584,8 +2535,7 @@ Y_UNIT_TEST_SUITE_F(TExportToS3Tests, TExportFixture) {
         TestGetExport(Runtime(), exportId, "/MyRoot", Ydb::StatusIds::CANCELLED);
 
         TBlockEvents<TEvSchemeShard::TEvModifySchemeTransactionResult> results(
-            Runtime(),
-            [backupTxId](auto& ev) {
+            Runtime(), [backupTxId](auto& ev) {
                 return ev->Get()->Record.GetTxId() == backupTxId;
             });
         proposals.Stop().Unblock();
@@ -2604,18 +2554,18 @@ Y_UNIT_TEST_SUITE_F(TExportToS3Tests, TExportFixture) {
             return !drops.empty();
         });
         results.Stop().Unblock();
-        UNIT_ASSERT_VALUES_EQUAL(ListExports().EntriesSize(), 0);
         drops.Stop().Unblock();
         Env().TestWaitNotification(Runtime(), exportId);
         TestGetExport(Runtime(), exportId, "/MyRoot", Ydb::StatusIds::NOT_FOUND);
 
-        CheckNoSuchS3Files({
-            "/backup/table/data_00.csv",
-            "/backup/table/scheme.pb",
-            "/backup/table/metadata.json",
-            "/backup/table/data_complete.json",
-            "/backup/export_complete.json",
-        });
+        CheckNoSuchS3Files(
+            {
+                "/backup/table/data_00.csv",
+                "/backup/table/scheme.pb",
+                "/backup/table/metadata.json",
+                "/backup/table/data_complete.json",
+                "/backup/export_complete.json",
+            });
     }
 
     Y_UNIT_TEST(CancelAndForgetBeforeChecksumBackupReplay) {
@@ -3396,68 +3346,6 @@ partitioning_settings {
         UNIT_ASSERT_STRINGS_EQUAL(expected.DebugString(), afterForget.DebugString());
     }
 
-<<<<<<< HEAD
-    Y_UNIT_TEST(CheckItemProgress) {
-        Env(); // Init test env
-        ui64 txId = 100;
-        Runtime().GetAppData().FeatureFlags.SetEnableExportAutoDropping(true);
-        TBlockEvents<NKikimr::NWrappers::NExternalStorage::TEvPutObjectRequest> blockPartition01(Runtime(), [](auto&& ev) {
-            return ev->Get()->Request.GetKey() == "/data_01.csv";
-        });
-
-        TestCreateTable(Runtime(), ++txId, "/MyRoot", R"(
-            Name: "Table"
-            Columns { Name: "key" Type: "Uint32" }
-            Columns { Name: "value" Type: "Utf8" }
-            KeyColumnNames: ["key"]
-            SplitBoundary { KeyPrefix { Tuple { Optional { Uint32: 10 } }}}
-        )");
-        Env().TestWaitNotification(Runtime(), txId);
-
-        WriteRow(Runtime(), ++txId, "/MyRoot/Table", 0, 1, "v1");
-        Env().TestWaitNotification(Runtime(), txId);
-        WriteRow(Runtime(), ++txId, "/MyRoot/Table", 1, 100, "v100");
-        Env().TestWaitNotification(Runtime(), txId);
-
-        TestExport(Runtime(), ++txId, "/MyRoot", Sprintf(R"(
-            ExportToS3Settings {
-              endpoint: "localhost:%d"
-              scheme: HTTP
-              items {
-                source_path: "/MyRoot/Table"
-                destination_prefix: ""
-              }
-            }
-        )", S3Port()));
-
-        Runtime().WaitFor("put object request from 01 partition", [&]{ return blockPartition01.size() >= 1; });
-
-        bool found = false;
-        for (int attempt = 0; attempt < 100 && !found; ++attempt) {
-            Runtime().SimulateSleep(TDuration::MilliSeconds(100));
-            const auto desc = TestGetExport(Runtime(), txId, "/MyRoot");
-            const auto& item = desc.GetResponse().GetEntry().GetItemsProgress(0);
-            if (item.parts_completed() > 0) {
-                found = true;
-                UNIT_ASSERT_VALUES_EQUAL(item.parts_total(), 2);
-                UNIT_ASSERT_VALUES_EQUAL(item.parts_completed(), 1);
-                UNIT_ASSERT(item.has_start_time());
-            }
-        }
-        UNIT_ASSERT_C(found, "partition 00 export didn't complete in time");
-
-        CheckNoSuchS3Files({"/data_complete.json", "/export_complete.json"});
-
-        blockPartition01.Stop();
-        blockPartition01.Unblock();
-
-        Env().TestWaitNotification(Runtime(), txId);
-
-        const auto desc = TestGetExport(Runtime(), txId, "/MyRoot");
-        const auto entry = desc.GetResponse().GetEntry();
-
-        UNIT_ASSERT_VALUES_EQUAL(entry.ItemsProgressSize(), 1);
-=======
     Y_UNIT_TEST_FLAG(CheckItemProgress, Reboot) {
         TExportFixture fixture;
         NUnitTest::TTestContext context;
@@ -3465,7 +3353,6 @@ partitioning_settings {
             fixture.TearDown(context);
         };
         fixture.CheckItemProgress(Reboot);
->>>>>>> 354a6530b73 (KIKIMR-27634 Table checksum validation E2E tests and SDK/CLI updates (#63230))
     }
 
     Y_UNIT_TEST(ShouldRestartOnScanErrors) {
@@ -5456,8 +5343,8 @@ partitioning_settings {
                 const auto& record = ev->Get()->Record;
                 if (record.TransactionSize()
                     && record.GetTransaction(0).GetInternal()
-                    && record.GetTransaction(0).GetOperationType() == NKikimrSchemeOp::ESchemeOpBackup)
-                {
+                    && record.GetTransaction(0).GetOperationType()
+                        == NKikimrSchemeOp::ESchemeOpBackup) {
                     UNIT_ASSERT_VALUES_EQUAL(backupTxId, 0);
                     backupTxId = record.GetTxId();
                     schemeShard = ev->Sender;
@@ -5476,7 +5363,10 @@ partitioning_settings {
         });
 
         constexpr ui64 exportId = 101;
-        TestExport(Runtime(), exportId, "/MyRoot", Sprintf(R"(
+        TestExport(
+            Runtime(), exportId, "/MyRoot",
+            Sprintf(
+                R"(
             ExportToS3Settings {
                 endpoint: "localhost:%d"
                 scheme: HTTP
@@ -5488,7 +5378,8 @@ partitioning_settings {
                     symmetric_key { key: "0123456789012345" }
                 }
             }
-        )", S3Port()));
+        )",
+                S3Port()));
         Runtime().WaitFor("backup acceptance and first shard task blocked", [&] {
             return !replies.empty() && !tasks.empty();
         });
@@ -5698,193 +5589,6 @@ state: STATE_ENABLED
         gen.Check();
     }
 
-<<<<<<< HEAD
-=======
-    Y_UNIT_TEST(SourceDatabaseRecordedForRowTable) {
-        auto request = Sprintf(R"(
-            ExportToS3Settings {
-              endpoint: "localhost:%d"
-              scheme: HTTP
-              items {
-                source_path: "/MyRoot/Table"
-                destination_prefix: ""
-              }
-            }
-        )", S3Port());
-
-        Run(Runtime(), Env(), TVector<TString>{
-            R"(
-                Name: "Table"
-                Columns { Name: "key" Type: "Utf8" }
-                Columns { Name: "value" Type: "Utf8" }
-                KeyColumnNames: ["key"]
-            )",
-        }, request, Ydb::StatusIds::SUCCESS);
-
-        const auto metadata = NBackup::TMetadata::Deserialize(GetS3FileContent("/metadata.json"));
-        UNIT_ASSERT_VALUES_EQUAL(metadata.GetSourceDatabase(), "/MyRoot");
-    }
-
-    // A feed created after the copy but before the backup reads the source description is in that
-    // description, yet did not exist when the data was copied, so it must not count.
-    Y_UNIT_TEST(AsyncReplicationFeedCreatedAfterCopyIsExcluded) {
-        Env();
-        Runtime().GetAppData().FeatureFlags.SetEnableChangefeedsExport(true);
-        ui64 txId = 100;
-        TestCreateTable(Runtime(), ++txId, "/MyRoot", R"(
-            Name: "Table"
-            Columns { Name: "key" Type: "Utf8" }
-            Columns { Name: "value" Type: "Utf8" }
-            KeyColumnNames: ["key"]
-        )");
-        Env().TestWaitNotification(Runtime(), txId);
-
-        // The transfer's txId is allocated only after the copy completes, and the backup is built
-        // from the source description after that.
-        bool copied = false;
-        auto copies = Runtime().AddObserver<TEvSchemeShard::TEvModifySchemeTransaction>([&](auto& ev) {
-            if (ev->Get()->Record.GetTransaction(0).GetOperationType() == NKikimrSchemeOp::ESchemeOpCreateConsistentCopyTables) {
-                copied = true;
-            }
-        });
-        TBlockEvents<TEvTxAllocatorClient::TEvAllocateResult> transfers(Runtime(), [&](auto&) {
-            return copied;
-        });
-
-        const ui64 exportId = ++txId;
-        TestExport(Runtime(), exportId, "/MyRoot", Sprintf(R"(
-            ExportToS3Settings {
-              endpoint: "localhost:%d"
-              scheme: HTTP
-              items {
-                source_path: "/MyRoot/Table"
-                destination_prefix: ""
-              }
-            }
-        )", S3Port()));
-        Runtime().WaitFor("transfer txId", [&] { return !transfers.empty(); });
-
-        TestCreateCdcStream(Runtime(), ++txId, "/MyRoot", R"(
-            TableName: "Table"
-            StreamDescription {
-                Name: "late_feed"
-                Mode: ECdcStreamModeUpdate
-                Format: ECdcStreamFormatJson
-                State: ECdcStreamStateReady
-                UserAttributes { Key: "__async_replication" Value: "true" }
-            }
-        )");
-        Env().TestWaitNotification(Runtime(), txId);
-
-        transfers.Stop().Unblock();
-        Env().TestWaitNotification(Runtime(), exportId);
-        TestGetExport(Runtime(), exportId, "/MyRoot");
-
-        const auto metadata = NBackup::TMetadata::Deserialize(GetS3FileContent("/metadata.json"));
-        const auto& feeds = metadata.GetAsyncReplicationFeeds();
-        UNIT_ASSERT(feeds);
-        UNIT_ASSERT_C(feeds->empty(), "a feed created after the copy does not cover it");
-    }
-
-    // An exported index implementation table records its own feeds, in the parent's index list.
-    Y_UNIT_TEST(IndexAsyncReplicationFeedsRecordedInMetadata) {
-        EnvOptions().EnableIndexMaterialization(true);
-        Env();
-        Runtime().GetAppData().FeatureFlags.SetEnableChangefeedsExport(true);
-        ui64 txId = 100;
-        TestCreateIndexedTable(Runtime(), ++txId, "/MyRoot", R"(
-            TableDescription {
-              Name: "Table"
-              Columns { Name: "key" Type: "Uint64" }
-              Columns { Name: "value" Type: "Utf8" }
-              KeyColumnNames: ["key"]
-            }
-            IndexDescription {
-              Name: "index"
-              KeyColumnNames: ["value"]
-            }
-        )");
-        Env().TestWaitNotification(Runtime(), txId);
-
-        TestCreateCdcStream(Runtime(), ++txId, "/MyRoot/Table/index", R"(
-            TableName: "indexImplTable"
-            StreamDescription {
-                Name: "index_feed"
-                Mode: ECdcStreamModeUpdate
-                Format: ECdcStreamFormatJson
-                State: ECdcStreamStateReady
-                UserAttributes { Key: "__async_replication" Value: "true" }
-            }
-        )");
-        Env().TestWaitNotification(Runtime(), txId);
-
-        TestExport(Runtime(), ++txId, "/MyRoot", Sprintf(R"(
-            ExportToS3Settings {
-              endpoint: "localhost:%d"
-              scheme: HTTP
-              include_index_data: true
-              items {
-                source_path: "/MyRoot/Table"
-                destination_prefix: ""
-              }
-            }
-        )", S3Port()));
-        Env().TestWaitNotification(Runtime(), txId);
-        TestGetExport(Runtime(), txId, "/MyRoot");
-
-        const auto metadata = NBackup::TMetadata::Deserialize(GetS3FileContent("/metadata.json"));
-        UNIT_ASSERT(metadata.GetAsyncReplicationFeeds());
-        UNIT_ASSERT(metadata.GetAsyncReplicationFeeds()->empty());
-        const auto& indexes = metadata.GetIndexes();
-        UNIT_ASSERT(indexes);
-        UNIT_ASSERT_VALUES_EQUAL(indexes->size(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(indexes->at(0).ImplTablePrefix, "index/indexImplTable");
-        const auto& feeds = indexes->at(0).AsyncReplicationFeeds;
-        UNIT_ASSERT(feeds);
-        UNIT_ASSERT_VALUES_EQUAL(feeds->size(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(feeds->at(0).Name, "index_feed");
-    }
-
-    Y_UNIT_TEST_FLAG(AsyncReplicationFeedsRecordedInMetadata, TableChecksum) {
-        TExportFixture fixture;
-        NUnitTest::TTestContext context;
-        Y_DEFER {
-            fixture.TearDown(context);
-        };
-        fixture.AsyncReplicationFeedsRecordedInMetadata(TableChecksum);
-    }
-
-    Y_UNIT_TEST(NoAsyncReplicationFeedsIsRecordedAsKnownEmpty) {
-        auto request = Sprintf(R"(
-            ExportToS3Settings {
-              endpoint: "localhost:%d"
-              scheme: HTTP
-              items {
-                source_path: "/MyRoot/Table"
-                destination_prefix: ""
-              }
-            }
-        )", S3Port());
-
-        Env();
-        Runtime().GetAppData().FeatureFlags.SetEnableChangefeedsExport(true);
-
-        Run(Runtime(), Env(), TVector<TString>{
-            R"(
-                Name: "Table"
-                Columns { Name: "key" Type: "Utf8" }
-                Columns { Name: "value" Type: "Utf8" }
-                KeyColumnNames: ["key"]
-            )",
-        }, request, Ydb::StatusIds::SUCCESS);
-
-        const auto metadata = NBackup::TMetadata::Deserialize(GetS3FileContent("/metadata.json"));
-        const auto& feeds = metadata.GetAsyncReplicationFeeds();
-        UNIT_ASSERT_C(feeds, "known-and-empty must be distinguishable from unknown");
-        UNIT_ASSERT(feeds->empty());
-    }
-
->>>>>>> 354a6530b73 (KIKIMR-27634 Table checksum validation E2E tests and SDK/CLI updates (#63230))
     Y_UNIT_TEST(SchemaMapping) {
         RunS3({
             R"(

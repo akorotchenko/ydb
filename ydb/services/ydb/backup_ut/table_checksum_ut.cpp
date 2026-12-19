@@ -27,7 +27,6 @@ public:
         flags.SetEnableChecksumTable(true);
         flags.SetEnableChecksumsExport(true);
         flags.SetEnableSnapshotsLocking(true);
-        flags.SetEnableDataShardSnapshotLocking(true);
         Query(
             R"(
             CREATE TABLE `/Root/Source` (
@@ -41,12 +40,11 @@ public:
 
     void Query(const TString& sql, bool transactional = true) {
         const auto result = this->YdbQueryClient()
-            .ExecuteQuery(
-                sql,
-                transactional
-                    ? NQuery::TTxControl::BeginTx().CommitTx()
-                    : NQuery::TTxControl::NoTx())
-            .GetValueSync();
+                                .ExecuteQuery(
+                                    sql,
+                                    transactional ? NQuery::TTxControl::BeginTx().CommitTx()
+                                                  : NQuery::TTxControl::NoTx())
+                                .GetValueSync();
         UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
     }
 
@@ -86,8 +84,7 @@ public:
         EStatus expected = EStatus::SUCCESS,
         bool encrypted = false,
         const TString& issue = "",
-        bool skipChecksumValidation = false)
-    {
+        bool skipChecksumValidation = false) {
         auto check = [&](const auto& result) {
             UNIT_ASSERT_VALUES_EQUAL(
                 result.Metadata().Settings.SkipChecksumValidation_.value_or(false),
@@ -129,10 +126,12 @@ public:
         const TString prefix = encrypted && !IsFs ? TString("backup/") + Prefix : Prefix;
         if constexpr (IsFs) {
             return TFileInput(
-                TStringBuilder()
-                    << this->GetTempDir().Path()
-                    << "/" << prefix
-                    << "/" << name)
+                       TStringBuilder()
+                       << this->GetTempDir().Path()
+                       << "/"
+                       << prefix
+                       << "/"
+                       << name)
                 .ReadAll();
         } else {
             // The S3 SDK normalizes slashes in object paths
@@ -189,12 +188,12 @@ public:
         UNIT_ASSERT_VALUES_EQUAL(ReadTableChecksum(encrypted).Count, 3);
         Import(EStatus::SUCCESS, encrypted);
         const auto result = this->YdbQueryClient()
-            .ExecuteQuery(
-                R"(
+                                .ExecuteQuery(
+                                    R"(
             SELECT count(*) FROM `/Root/Restored`;
         )",
-                NQuery::TTxControl::BeginTx().CommitTx())
-            .GetValueSync();
+                                    NQuery::TTxControl::BeginTx().CommitTx())
+                                .GetValueSync();
         UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
         TResultSetParser parser(result.GetResultSet(0));
         UNIT_ASSERT(parser.TryNextRow());
@@ -309,8 +308,8 @@ public:
         Query("UPSERT INTO `/Root/Source` (key, value) VALUES (10ul, 'new row');");
         Enable(false);
         Export();
-        UNIT_ASSERT(
-            !NKikimr::NBackup::TMetadata::Deserialize(Read("metadata.json")).IsTableChecksumEnabled());
+        UNIT_ASSERT(!NKikimr::NBackup::TMetadata::Deserialize(Read("metadata.json"))
+                         .IsTableChecksumEnabled());
         UNIT_ASSERT(ReadTableChecksum() == oldChecksum);
         Enable(true);
         Import();
@@ -319,10 +318,10 @@ public:
 
     NKikimr::NBackup::TTableChecksum Calculate(const TString& path) {
         const auto result = this->YdbQueryClient()
-            .ExecuteQuery(
-                TStringBuilder() << "CHECKSUM TABLE `" << path << "`;",
-                NQuery::TTxControl::BeginTx().CommitTx())
-            .GetValueSync();
+                                .ExecuteQuery(
+                                    TStringBuilder() << "CHECKSUM TABLE `" << path << "`;",
+                                    NQuery::TTxControl::BeginTx().CommitTx())
+                                .GetValueSync();
         UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
         TResultSetParser parser(result.GetResultSet(0));
         UNIT_ASSERT(parser.TryNextRow());
@@ -397,8 +396,10 @@ Y_UNIT_TEST_SUITE_F(TableChecksumsS3, TTableChecksumFixture<TS3BackupTestFixture
     Y_UNIT_TEST(MissingTableChecksumFile) {
         Export();
         const TString key = TStringBuilder()
-            << "/test_bucket/" << Prefix
-            << '/' << NKikimr::NBackup::TableChecksumFileName;
+            << "/test_bucket/"
+            << Prefix
+            << '/'
+            << NKikimr::NBackup::TableChecksumFileName;
         UNIT_ASSERT_VALUES_EQUAL(S3Mock().GetData().erase(key), 1);
         Import(EStatus::CANCELLED, false, "missing table checksum file");
     }

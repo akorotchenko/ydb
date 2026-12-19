@@ -17,7 +17,6 @@ class TableChecksumStress(StressFixture):
                 "enable_fs_backups": True,
                 "enable_export_auto_dropping": True,
                 "enable_snapshots_locking": True,
-                "enable_data_shard_snapshot_locking": True,
             },
         )
 

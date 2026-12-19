@@ -6,7 +6,7 @@
 #include <ydb/core/backup/common/metadata.h>
 #include <ydb/core/protos/fs_settings.pb.h>
 #include <ydb/core/testlib/actors/block_events.h>
-#include <ydb/core/testlib/tablet_helpers/runtime.h>
+#include <ydb/core/testlib/tablet_helpers.h>
 #include <ydb/core/tx/datashard/datashard.h>
 #include <ydb/core/wrappers/s3_wrapper.h>
 #include <ydb/library/table_digest/aggregate.h>

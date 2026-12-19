@@ -2,123 +2,16 @@
 #include "schemeshard_billing_helpers.h"
 #include "schemeshard_export_flow_proposals.h"
 
-<<<<<<< HEAD
-namespace NKikimr {
-namespace NSchemeShard {
-
-=======
-#include <ydb/core/backup/common/omit_backup.h>
 #include <ydb/library/table_digest/aggregate.h>
-
-#include <util/generic/algorithm.h>
-
-#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::FLAT_TX_SCHEMESHARD
 
 namespace NKikimr {
 namespace NSchemeShard {
 
 namespace {
 
-// A feed covers the exported data only if it existed when that data was read. The boundary is the
-// copy's creation, which holds only for the copy an export makes: a direct backup scans a live
-// table long after it was created, and judging against that would refuse feeds the backup is in
-// fact covered by. Derived on every proposal, as BackupSettings persists none of these fields.
-void AddCoveringFeed(google::protobuf::RepeatedPtrField<NKikimrSchemeOp::TAsyncReplicationFeed>& out,
-        const NKikimrSchemeOp::TCdcStreamDescription& stream, const TVirtualTimestamp& snapshot,
-        TOperationContext& context)
-{
-    // A disabled stream generates no change records, so it covers nothing.
-    if (stream.GetState() == NKikimrSchemeOp::ECdcStreamStateDisabled) {
-        return;
-    }
-    const bool isReplicationFeed = AnyOf(stream.GetUserAttributes(), [](const auto& attr) {
-        return attr.GetKey() == NBackup::ASYNC_REPLICATION_ATTRIBUTE;
-    });
-    if (!isReplicationFeed) {
-        return;
-    }
-    const auto* path = context.SS->PathsById.FindPtr(TPathId::FromProto(stream.GetPathId()));
-    if (!path) {
-        return;
-    }
-    const auto created = TVirtualTimestamp((*path)->StepCreated, (*path)->CreateTxId);
-    // Not yet committed, so it cannot predate the copy.
-    if (created.Empty() || snapshot < created) {
-        return;
-    }
-    auto& feed = *out.Add();
-    feed.SetName(stream.GetName());
-    feed.SetCreateStep(created.Step);
-    feed.SetCreateTxId(created.TxId);
-}
-
-// Exported index implementation tables share the parent's consistent copy, so the same boundary
-// applies. Async indexes are not exported, so they get no entry.
-void FillIndexAsyncReplicationFeeds(NKikimrSchemeOp::TBackupTask& backup, const TVirtualTimestamp& snapshot,
-        TOperationContext& context)
-{
-    const auto& self = backup.GetTable().GetSelf();
-    const auto* source = context.SS->PathsById.FindPtr(TPathId(self.GetSchemeshardId(), self.GetPathId()));
-    if (!source) {
-        return;
-    }
-
-    for (const auto& [indexName, indexPathId] : (*source)->GetChildren()) {
-        const auto* index = context.SS->PathsById.FindPtr(indexPathId);
-        if (!index || (*index)->Dropped() || !(*index)->IsTableIndex()) {
-            continue;
-        }
-        const auto* indexInfo = context.SS->Indexes.FindPtr(indexPathId);
-        if (!indexInfo || (*indexInfo)->Type == NKikimrSchemeOp::EIndexTypeGlobalAsync) {
-            continue;
-        }
-
-        for (const auto& [implName, implPathId] : (*index)->GetChildren()) {
-            const auto* impl = context.SS->PathsById.FindPtr(implPathId);
-            if (!impl || (*impl)->Dropped()) {
-                continue;
-            }
-            auto& entry = *backup.AddIndexAsyncReplicationFeeds();
-            entry.SetImplTablePrefix(TStringBuilder() << indexName << "/" << implName);
-
-            for (const auto& [streamName, streamPathId] : (*impl)->GetChildren()) {
-                const auto* streamPath = context.SS->PathsById.FindPtr(streamPathId);
-                const auto* streamInfo = context.SS->CdcStreams.FindPtr(streamPathId);
-                if (!streamPath || (*streamPath)->Dropped() || !(*streamPath)->IsCdcStream() || !streamInfo) {
-                    continue;
-                }
-                NKikimrSchemeOp::TCdcStreamDescription stream;
-                context.SS->DescribeCdcStream(streamPathId, streamName, *streamInfo, stream);
-                AddCoveringFeed(*entry.MutableFeeds(), stream, snapshot, context);
-            }
-        }
-    }
-}
-
-void FillAsyncReplicationFeeds(NKikimrSchemeOp::TBackupTask& backup, const TPath& targetPath,
-        const TTableInfo& table, TOperationContext& context)
-{
-    backup.ClearAsyncReplicationFeeds();
-    backup.ClearAsyncReplicationFeedsKnown();
-    backup.ClearIndexAsyncReplicationFeeds();
-
-    const auto snapshot = TVirtualTimestamp(
-        targetPath.Base()->StepCreated, targetPath.Base()->CreateTxId);
-    if (!table.IsBackup || !snapshot) {
-        return;
-    }
-
-    backup.SetAsyncReplicationFeedsKnown(true);
-    for (const auto& stream : backup.GetTable().GetTable().GetCdcStreams()) {
-        AddCoveringFeed(*backup.MutableAsyncReplicationFeeds(), stream, snapshot, context);
-    }
-    FillIndexAsyncReplicationFeeds(backup, snapshot, context);
-}
-
 TMaybe<std::pair<TExportInfo::TPtr, ui32>> FindExportBackupItem(
     TSchemeShard* ss,
-    TTxId backupTxId)
-{
+    TTxId backupTxId) {
     const auto route = ss->TxIdToExport.find(backupTxId);
     if (route == ss->TxIdToExport.end()) {
         return Nothing();
@@ -127,8 +20,7 @@ TMaybe<std::pair<TExportInfo::TPtr, ui32>> FindExportBackupItem(
     auto info = ss->Exports.Value(exportId, nullptr);
     if (!info
         || (info->Kind != TExportInfo::EKind::S3 && info->Kind != TExportInfo::EKind::FS)
-        || itemIdx >= info->Items.size())
-    {
+        || itemIdx >= info->Items.size()) {
         return Nothing();
     }
     return std::pair(std::move(info), itemIdx);
@@ -142,8 +34,7 @@ bool MatchesExportBackupKind(const TExportInfo& info, const NKikimrSchemeOp::TBa
 bool PrepareExportBackup(
     TTxId backupTxId,
     NKikimrSchemeOp::TBackupTask& backup,
-    TOperationContext& context)
-{
+    TOperationContext& context) {
     const auto exportItem = FindExportBackupItem(context.SS, backupTxId);
     if (!exportItem) {
         return true;
@@ -159,9 +50,8 @@ bool PrepareExportBackup(
 
     const bool computeChecksum = info->ShouldComputeTableChecksum(itemIdx);
     if (const auto error = RestoreExportBackupEncoding(*info, itemIdx, backup); error) {
-        const TStringBuf message = computeChecksum
-            ? "Cannot prepare table checksum backup: "
-            : "Cannot prepare backup encoding: ";
+        const TStringBuf message = computeChecksum ? "Cannot prepare table checksum backup: "
+                                                   : "Cannot prepare backup encoding: ";
         item.Issue = TStringBuilder() << message << error;
         NIceDb::TNiceDb db(context.GetDB());
         context.SS->PersistExportItemState(db, *info, itemIdx);
@@ -174,19 +64,15 @@ bool PrepareExportBackup(
     return true;
 }
 
-TMaybe<std::pair<TExportInfo::TPtr, ui32>> FindActiveChecksumExportItem(
-    TSchemeShard* ss,
-    TTxId backupTxId,
-    const TTxState& txState)
-{
+TMaybe<std::pair<TExportInfo::TPtr, ui32>>
+FindActiveChecksumExportItem(TSchemeShard* ss, TTxId backupTxId, const TTxState& txState) {
     auto exportItem = FindExportBackupItem(ss, backupTxId);
     if (txState.Cancel
         || !exportItem
         || !exportItem->first->ShouldComputeTableChecksum(exportItem->second)
         || exportItem->first->Items.at(exportItem->second).WaitTxId != backupTxId
         || !exportItem->first->IsWorking()
-        || exportItem->first->Items.at(exportItem->second).Issue)
-    {
+        || exportItem->first->Items.at(exportItem->second).Issue) {
         return Nothing();
     }
     return exportItem;
@@ -194,7 +80,6 @@ TMaybe<std::pair<TExportInfo::TPtr, ui32>> FindActiveChecksumExportItem(
 
 } // namespace
 
->>>>>>> e514829c42d (KIKIMR-27634 Integrate table checksums into SchemeShard export and import (#62140))
 struct TBackup {
     static constexpr TStringBuf Name() {
         return "TBackup";
@@ -266,16 +151,12 @@ struct TBackup {
         NKikimrSchemeOp::TBackupTask backup = table->BackupSettings;
         backup.SetSnapshotStep(snapshotTime.Step);
         backup.SetSnapshotTxId(snapshotTime.TxId);
-<<<<<<< HEAD
-=======
-        FillAsyncReplicationFeeds(backup, targetPath, *table, context);
         backup.ClearComputeTableChecksum();
         if (!txState.Cancel && !PrepareExportBackup(opId.GetTxId(), backup, context)) {
             txState.Cancel = true;
             NIceDb::TNiceDb db(context.GetDB());
             context.SS->PersistCancelTx(db, opId, txState);
         }
->>>>>>> e514829c42d (KIKIMR-27634 Integrate table checksums into SchemeShard export and import (#62140))
 
         // Cancelled row backups still need shard proposals to finish without uploads
         const auto* task =
@@ -308,8 +189,7 @@ struct TBackup {
     static TMaybe<TStringBuf> GetExpectedDigestAlgorithm(
         const TOperationId& opId,
         const TTxState& txState,
-        TSchemeShard* ss)
-    {
+        TSchemeShard* ss) {
         if (FindActiveChecksumExportItem(ss, opId.GetTxId(), txState)) {
             return NYql::NDigest::GetAlgorithmName(NYql::NDigest::EAlgorithm::CityHash64);
         }
@@ -429,14 +309,12 @@ struct TBackup {
         const TPathId& pathId,
         const TTxTransaction& tx,
         TOperationContext& context,
-        NIceDb::TNiceDb& db)
-    {
+        NIceDb::TNiceDb& db) {
         const auto& backup = tx.GetBackup();
         if (!tx.GetInternal()
             || (!backup.GetComputeTableChecksum()
                 && !backup.HasCompression()
-                && !backup.HasEncryptionSettings()))
-        {
+                && !backup.HasEncryptionSettings())) {
             return;
         }
         // Save WaitTxId with the backup task in case SchemeShard reboots before OnModifyResult.
