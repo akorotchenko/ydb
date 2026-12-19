@@ -43,6 +43,7 @@ CLUSTER_CONFIG = dict(
         "enable_fs_backups",
         "enable_snapshots_locking",
         "enable_export_in_parquet",
+        "enable_import_in_parquet",
         "enable_column_store",
         "enable_index_materialization",
         "enable_access_to_index_impl_tables",
@@ -535,7 +536,6 @@ def test_table_checksum_types(
         assert backup.read_table_checksum() == expected_checksum
         if data_format == "parquet":
             assert backup.read("data_00.parquet").startswith(b"PAR1")
-            return
         restored = f"{ydb_root}/checksum_restored"
         backup.restore(restored)
         assert typed_rows(pool, restored, type_name) == expected_rows
