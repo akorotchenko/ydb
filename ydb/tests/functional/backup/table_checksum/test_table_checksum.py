@@ -42,7 +42,6 @@ CLUSTER_CONFIG = dict(
         "enable_checksums_export",
         "enable_fs_backups",
         "enable_snapshots_locking",
-        "enable_data_shard_snapshot_locking",
         "enable_export_in_parquet",
         "enable_import_in_parquet",
         "enable_column_store",

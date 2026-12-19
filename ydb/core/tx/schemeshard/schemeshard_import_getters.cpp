@@ -172,7 +172,11 @@ protected:
             this->Schedule(Delay, new TEvents::TEvWakeup());
         } else {
             const TString message = TStringBuilder()
-                << CurrentRequestKey << ": " << StoragePrefix << " error: " << error;
+                << CurrentRequestKey
+                << ": "
+                << StoragePrefix
+                << " error: "
+                << error;
             if (missingKey && !shouldRetry) {
                 ReplyInvalidBackup(message);
             } else {
@@ -277,9 +281,12 @@ protected:
         if (expectedChecksum != CurrentObjectChecksum) {
             return ReplyInvalidBackup(
                 TStringBuilder()
-                    << "Checksum mismatch for " << CurrentObjectKey
-                    << " expected# " << expectedChecksum
-                    << ", got# " << CurrentObjectChecksum);
+                << "Checksum mismatch for "
+                << CurrentObjectKey
+                << " expected# "
+                << expectedChecksum
+                << ", got# "
+                << CurrentObjectChecksum);
         }
 
         ChecksumValidatedCallback();
@@ -383,14 +390,6 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
         return SchemeKeyFromSettings(*ImportInfo, ItemIdx, fileName);
     }
 
-    const TMaybe<NBackup::TEncryptionIV>& CurrentTableIV() const {
-        if (DownloadingIndexMetadataIdx) {
-            const auto& indexes = ImportInfo->Items.at(ItemIdx).MaterializedIndexes;
-            return indexes.at(*DownloadingIndexMetadataIdx).Index.IV;
-        }
-        return IV;
-    }
-
     NBackup::TMetadata& CurrentMetadata() {
         auto& item = ImportInfo->Items.at(ItemIdx);
         return DownloadingIndexMetadataIdx
@@ -401,8 +400,7 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
     void ValidateFileAndContinue(
         const TString& key,
         const TString& content,
-        std::function<void()> nextStep)
-    {
+        std::function<void()> nextStep) {
         if (NeedValidateChecksums || ImportInfo->ShouldValidateFileChecksum(CurrentMetadata())) {
             StartValidatingChecksum(key, content, std::move(nextStep));
         } else {
@@ -586,30 +584,15 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
         );
 
         const bool canSkip = IndexPopulationMode != Ydb::Import::ImportFromS3Settings::INDEX_POPULATION_MODE_IMPORT;
-        if (canSkip && NoObjectFound(result.GetError().GetErrorType())) {
+        if (canSkip
+            && !result.IsSuccess()
+            && NoObjectFound(result.GetError().GetErrorType())
+            && !NWrappers::ShouldRetry(result.GetError()))
+        {
             Y_ABORT_UNLESS(ItemIdx < ImportInfo->Items.size());
             auto& item = ImportInfo->Items.at(ItemIdx);
-<<<<<<< HEAD
             item.MaterializedIndexes.clear();
             return StartDownloadingChangefeeds();
-=======
-            const TString name(TStringBuf(IndexImplTablePrefixes.at(IndexCheckedMaterializedIndexImplTable).ImplTablePrefix).Before('/'));
-            IndexesToRebuild.insert(name);
-            EraseIf(item.MaterializedIndexes, [&](const auto& entry) {
-                return TStringBuf(entry.Index.ImplTablePrefix).Before('/') == name;
-            });
-            DownloadMaterializedIndexes();
-        };
-
-        if (NoObjectFound(result.GetError().GetErrorType())) {
-            if (canSkip) {
-                return skipIndex();
-            }
-            return Reply(Ydb::StatusIds::BAD_REQUEST,
-                TStringBuilder() << CurrentMaterializedIndexSchemeKey()
-                    << ": materialized index data is missing from the backup. IMPORT mode requires exported index data. "
-                    << "Use BUILD or AUTO to rebuild indexes from table data, or export with include_index_data=true");
->>>>>>> 946a930ba04 (KIKIMR-27634 Add table checksums for materialized indexes)
         } else if (!CheckResult(result, "HeadObject")) {
             return;
         }
@@ -661,9 +644,7 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
         }
 
         TString content;
-        if (!MaybeDecryptWithIV(
-                msg.Body, content, NBackup::EBackupFileType::Metadata, CurrentTableIV()))
-        {
+        if (!MaybeDecrypt(msg.Body, content, NBackup::EBackupFileType::Metadata)) {
             return;
         }
 
@@ -777,8 +758,7 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
                 && item.Table
                 && item.Table->store_type() != Ydb::Table::STORE_TYPE_COLUMN
                 && ImportInfo->ShouldValidateTableChecksum()
-                && item.Metadata.IsTableChecksumEnabled())
-            {
+                && item.Metadata.IsTableChecksumEnabled()) {
                 StartDownloadingTableChecksum();
             } else {
                 ContinueAfterScheme();
@@ -809,8 +789,7 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
 
         const auto& result = ev->Get()->Result;
         if (IsNoSuchKeyError(result)
-            && (!DownloadingIndexMetadataIdx || !NWrappers::ShouldRetry(result.GetError())))
-        {
+            && (!DownloadingIndexMetadataIdx || !NWrappers::ShouldRetry(result.GetError()))) {
             return ReplyInvalidBackup(TableChecksumKey + ": missing table checksum file");
         }
         if (!CheckResult(result, "HeadObject")) {
@@ -833,9 +812,7 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
             return;
         }
         TString content;
-        if (!MaybeDecryptWithIV(
-                msg.Body, content, NBackup::EBackupFileType::TableChecksum, CurrentTableIV()))
-        {
+        if (!MaybeDecrypt(msg.Body, content, NBackup::EBackupFileType::TableChecksum)) {
             return;
         }
         auto& metadata = CurrentMetadata();
@@ -1054,20 +1031,12 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
                 TStringBuilder() << CurrentMaterializedIndexSchemeKey() << ": cannot parse index");
         }
 
-<<<<<<< HEAD
-<<<<<<< HEAD
-        Y_ABORT_UNLESS(IndexCheckedMaterializedIndexImplTable < IndexImplTablePrefixes.size());
-        const auto& indexImplTablePrefix = IndexImplTablePrefixes[IndexCheckedMaterializedIndexImplTable];
-        item.MaterializedIndexes.emplace_back(indexImplTablePrefix, std::move(request));
-=======
-        item.MaterializedIndexes.push_back({ indexImplTablePrefix, std::move(request), {} });
->>>>>>> 946a930ba04 (KIKIMR-27634 Add table checksums for materialized indexes)
-=======
-        item.MaterializedIndexes.push_back({ indexImplTablePrefix, std::move(request), {}, {} });
->>>>>>> d750b478b86 (KIKIMR-27634 Address materialized index checksum review)
+        const auto& index = IndexImplTablePrefixes.at(IndexCheckedMaterializedIndexImplTable);
+        item.MaterializedIndexes.push_back({ index, std::move(request), {}, {} });
 
         auto nextStep = [this]() {
             ++IndexCheckedMaterializedIndexImplTable;
+            ResetRetries();
             Become(&TThis::StateCheckIndexes);
             DownloadMaterializedIndexes();
         };
@@ -1349,8 +1318,7 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
             HeadObject(CurrentMaterializedIndexSchemeKey());
         } else if (
             ImportInfo->ShouldValidateTableChecksum()
-            && !ImportInfo->Items.at(ItemIdx).MaterializedIndexes.empty())
-        {
+            && !ImportInfo->Items.at(ItemIdx).MaterializedIndexes.empty()) {
             // Let AUTO fall back to rebuilding when an index scheme is missing.
             DownloadingIndexMetadataIdx = 0;
             StartDownloadingMetadata();
@@ -1523,7 +1491,7 @@ public:
             hFunc(TEvExternalStorage::TEvHeadObjectResponse, HandleIndex);
             hFunc(TEvExternalStorage::TEvGetObjectResponse, HandleIndex);
 
-            sFunc(TEvents::TEvWakeup, CheckMaterializedIndexes);
+            sFunc(TEvents::TEvWakeup, DownloadMaterializedIndexes);
             sFunc(TEvents::TEvPoisonPill, PassAway);
         }
     }

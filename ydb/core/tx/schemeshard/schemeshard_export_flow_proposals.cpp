@@ -147,11 +147,7 @@ static TString ComputeIndexItemSuffix(
 }
 
 template <typename TSettings>
-<<<<<<< HEAD
-TString ComputeIndexItemPath(
-=======
-TConclusion<TString> ExportItemDestinationPrefix(
->>>>>>> 946a930ba04 (KIKIMR-27634 Add table checksums for materialized indexes)
+TString ExportItemDestinationPrefix(
     TSchemeShard* ss,
     const TExportInfo& exportInfo,
     ui32 itemIdx,
@@ -173,34 +169,22 @@ TConclusion<TString> ExportItemDestinationPrefix(
     return itemPath;
 }
 
-<<<<<<< HEAD
-TString ExportItemDestinationPrefix(TSchemeShard* ss, const TExportInfo& exportInfo, ui32 itemIdx) {
-    Ydb::Export::ExportToS3Settings settings;
-    Y_ABORT_UNLESS(settings.ParseFromString(exportInfo.Settings));
-    return ComputeIndexItemPath(ss, exportInfo.Items.at(itemIdx), itemIdx, exportInfo, settings);
-}
-=======
-template TConclusion<TString> ExportItemDestinationPrefix<Ydb::Export::ExportToS3Settings>(
+template TString ExportItemDestinationPrefix<Ydb::Export::ExportToS3Settings>(
     TSchemeShard* ss,
     const TExportInfo& exportInfo,
     ui32 itemIdx,
     const Ydb::Export::ExportToS3Settings& exportSettings);
 
-template TConclusion<TString> ExportItemDestinationPrefix<Ydb::Export::ExportToFsSettings>(
+template TString ExportItemDestinationPrefix<Ydb::Export::ExportToFsSettings>(
     TSchemeShard* ss,
     const TExportInfo& exportInfo,
     ui32 itemIdx,
     const Ydb::Export::ExportToFsSettings& exportSettings);
->>>>>>> 946a930ba04 (KIKIMR-27634 Add table checksums for materialized indexes)
 
-TTableInfo* FindExportBackupPublication(
-    TSchemeShard* ss,
-    const TExportInfo& exportInfo,
-    ui32 itemIdx)
-{
+TTableInfo*
+FindExportBackupPublication(TSchemeShard* ss, const TExportInfo& exportInfo, ui32 itemIdx) {
     if (!exportInfo.ShouldComputeTableChecksum(itemIdx)
-        || exportInfo.Items.at(itemIdx).WaitTxId == InvalidTxId)
-    {
+        || exportInfo.Items.at(itemIdx).WaitTxId == InvalidTxId) {
         return nullptr;
     }
     const auto path = TPath::Resolve(ExportItemPathName(ss, exportInfo, itemIdx), ss);
@@ -210,100 +194,37 @@ TTableInfo* FindExportBackupPublication(
     return ss->Tables.Value(path.Base()->PathId, nullptr).Get();
 }
 
-<<<<<<< HEAD
-=======
-NBackup::TEncryptionIV MakeExportIndexItemIV(const NBackup::TEncryptionIV& exportIV, ui32 itemIdx) {
-    // Index impl-table items are appended after the user items, so their item
-    // numbers continue the numbering of SchemaMapping items
-    return NBackup::TEncryptionIV::Combine(exportIV, NBackup::EBackupFileType::Metadata, itemIdx + 1, 0);
-}
-
 TString GetExportItemIV(const TExportInfo& exportInfo, ui32 itemIdx) {
-    const auto& item = exportInfo.Items.at(itemIdx);
-    const ui32 mappingIdx = item.ParentIdx == Max<ui32>() ? itemIdx : item.ParentIdx;
-    if (mappingIdx >= ui32(exportInfo.ExportMetadata.SchemaMappingSize())) {
+    if (itemIdx >= ui32(exportInfo.ExportMetadata.SchemaMappingSize())) {
         return {};
     }
-    const auto& mapping = exportInfo.ExportMetadata.GetSchemaMapping(mappingIdx);
-    if (item.ParentIdx == Max<ui32>()) {
-        return mapping.GetIV();
-    }
-
-    // Index impl tables have no separate SchemaMapping entry. Their IVs are
-    // stored on the parent table, both for the initial proposal and on restart.
-    const auto& indexIVs = mapping.GetIndexIVs().GetIVs();
-    if (const auto it = indexIVs.find(item.SourcePathName); it != indexIVs.end()) {
-        return it->second;
-    }
-
-    // Exports created by older versions have no index IVs in the metadata.
-    // Reconstruct the same IV on every retry, including after an upgrade.
-    if (exportInfo.ExportMetadata.GetIV().size() != NBackup::TEncryptionIV::SIZE) {
-        return {};
-    }
-    return MakeExportIndexItemIV(
-        NBackup::TEncryptionIV::FromBinaryString(exportInfo.ExportMetadata.GetIV()), itemIdx).GetBinaryString();
+    return exportInfo.ExportMetadata.GetSchemaMapping(itemIdx).GetIV();
 }
 
-template <typename TSettings>
-TString FillEncryptionSettings(
-    NKikimrSchemeOp::TBackupTask& task,
-    const TSettings& settings,
-    const TExportInfo& exportInfo,
-    ui32 itemIdx)
-{
-    if (!settings.has_encryption_settings()) {
-        return {};
-    }
-    if (!settings.encryption_settings().has_symmetric_key()) {
-        return "missing symmetric encryption key in saved export settings";
-    }
-    const auto iv = GetExportItemIV(exportInfo, itemIdx);
-    if (iv.empty()) {
-        return "missing per-item encryption mapping in saved export metadata";
-    }
-    auto& encryption = *task.MutableEncryptionSettings();
-    encryption.SetEncryptionAlgorithm(exportInfo.ExportMetadata.GetEncryptionAlgorithm());
-    encryption.SetIV(iv);
-    *encryption.MutableSymmetricKey() = settings.encryption_settings().symmetric_key();
-
-    if (exportInfo.Items.at(itemIdx).ParentIdx == Max<ui32>()) {
-        const auto& mapping = exportInfo.ExportMetadata.GetSchemaMapping(itemIdx);
-        if (mapping.HasIndexExportPrefixes()) {
-            *task.MutableIndexExportPrefixes() = mapping.GetIndexExportPrefixes();
-        }
-    }
-    return {};
-}
-
->>>>>>> 946a930ba04 (KIKIMR-27634 Add table checksums for materialized indexes)
 template <typename TSettings>
 TString RestoreExportBackupEncoding(
     const TExportInfo& exportInfo,
     ui32 itemIdx,
-    NKikimrSchemeOp::TBackupTask& task)
-{
+    NKikimrSchemeOp::TBackupTask& task) {
     TSettings settings;
     if (!settings.ParseFromString(exportInfo.Settings)) {
         return "malformed saved export settings";
     }
     if (const auto& compression = settings.compression();
-        compression && !FillCompression(*task.MutableCompression(), compression))
-    {
+        compression && !FillCompression(*task.MutableCompression(), compression)) {
         return "unsupported compression in saved export settings";
     }
     if (settings.has_encryption_settings()) {
         if (!settings.encryption_settings().has_symmetric_key()) {
             return "missing symmetric encryption key in saved export settings";
         }
-        if (itemIdx >= ui32(exportInfo.ExportMetadata.SchemaMappingSize())
-            || exportInfo.ExportMetadata.GetSchemaMapping(itemIdx).GetIV().empty())
-        {
+        const auto iv = GetExportItemIV(exportInfo, itemIdx);
+        if (iv.empty()) {
             return "missing per-item encryption mapping in saved export metadata";
         }
         auto& encryption = *task.MutableEncryptionSettings();
         encryption.SetEncryptionAlgorithm(exportInfo.ExportMetadata.GetEncryptionAlgorithm());
-        encryption.SetIV(exportInfo.ExportMetadata.GetSchemaMapping(itemIdx).GetIV());
+        encryption.SetIV(iv);
         *encryption.MutableSymmetricKey() = settings.encryption_settings().symmetric_key();
     }
     return {};
@@ -312,8 +233,7 @@ TString RestoreExportBackupEncoding(
 TString RestoreExportBackupEncoding(
     const TExportInfo& exportInfo,
     ui32 itemIdx,
-    NKikimrSchemeOp::TBackupTask& task)
-{
+    NKikimrSchemeOp::TBackupTask& task) {
     return task.HasS3Settings()
         ? RestoreExportBackupEncoding<Ydb::Export::ExportToS3Settings>(exportInfo, itemIdx, task)
         : RestoreExportBackupEncoding<Ydb::Export::ExportToFsSettings>(exportInfo, itemIdx, task);
@@ -346,8 +266,7 @@ void FillSetValForSequences(TSchemeShard* ss, NKikimrSchemeOp::TTableDescription
 void FillPartitioning(
     TSchemeShard* ss,
     NKikimrSchemeOp::TTableDescription& desc,
-    const TPathId& exportItemPathId)
-{
+    const TPathId& exportItemPathId) {
     auto copiedPath = GetDescription(ss, exportItemPathId);
     const auto& copiedTable = copiedPath.GetTable();
 
@@ -359,8 +278,7 @@ void FillTableDescription(
     TSchemeShard* ss,
     NKikimrSchemeOp::TBackupTask& task,
     const TPath& sourcePath,
-    const TPath& exportItemPath)
-{
+    const TPath& exportItemPath) {
     if (!sourcePath.IsResolved() || (!sourcePath->IsColumnTable() && !exportItemPath.IsResolved())) {
         return;
     }
@@ -384,28 +302,12 @@ void FillTableDescription(
     task.MutableTable()->CopyFrom(sourceDescription);
 }
 
-template <typename TSettings>
-void FillEncryptionSettings(
-    NKikimrSchemeOp::TBackupTask& task,
-    const TSettings& exportSettings,
-    const TExportInfo& exportInfo,
-    ui32 itemIdx)
-{
-    if (exportSettings.has_encryption_settings()) {
-        auto& encryptionSettings = *task.MutableEncryptionSettings();
-        encryptionSettings.SetEncryptionAlgorithm(exportInfo.ExportMetadata.GetEncryptionAlgorithm());
-        Y_ABORT_UNLESS(itemIdx < exportInfo.ExportMetadata.SchemaMappingSize());
-        encryptionSettings.SetIV(exportInfo.ExportMetadata.GetSchemaMapping(itemIdx).GetIV());
-        *encryptionSettings.MutableSymmetricKey() = exportSettings.encryption_settings().symmetric_key();
-    }
-}
-
 THolder<TEvSchemeShard::TEvModifySchemeTransaction> BackupPropose(
     TSchemeShard* ss,
     TTxId txId,
     const TExportInfo& exportInfo,
-    ui32 itemIdx
-) {
+    ui32 itemIdx,
+    TString& error) {
     Y_ABORT_UNLESS(itemIdx < exportInfo.Items.size());
     const auto& item = exportInfo.Items[itemIdx];
 
@@ -483,16 +385,8 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> BackupPropose(
             backupSettings.SetStorageClass(exportSettings.storage_class());
             backupSettings.SetUseVirtualAddressing(!exportSettings.disable_virtual_addressing());
 
-<<<<<<< HEAD
-            backupSettings.SetObjectKeyPattern(ComputeIndexItemPath(ss, item, itemIdx, exportInfo, exportSettings));
-=======
-            auto prefix = ExportItemDestinationPrefix(ss, exportInfo, itemIdx, exportSettings);
-            if (!prefix) {
-                error = prefix.GetErrorMessage();
-                return nullptr;
-            }
-            backupSettings.SetObjectKeyPattern(prefix.GetResult());
->>>>>>> 946a930ba04 (KIKIMR-27634 Add table checksums for materialized indexes)
+            backupSettings.SetObjectKeyPattern(
+                ExportItemDestinationPrefix(ss, exportInfo, itemIdx, exportSettings));
 
             switch (exportSettings.scheme()) {
             case Ydb::Export::ExportToS3Settings::HTTP:
@@ -532,7 +426,10 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> BackupPropose(
             task.SetEnableChecksums(exportInfo.EnableChecksums);
             task.SetEnablePermissions(exportInfo.EnablePermissions);
 
-            FillEncryptionSettings(task, exportSettings, exportInfo, itemIdx);
+            if (const auto encodingError = RestoreExportBackupEncoding(exportInfo, itemIdx, task)) {
+                error = encodingError;
+                return nullptr;
+            }
         }
         break;
     case TExportInfo::EKind::FS:
@@ -543,17 +440,9 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> BackupPropose(
             task.SetNumberOfRetries(exportSettings.number_of_retries());
             auto& backupSettings = *task.MutableFSSettings();
             backupSettings.SetBasePath(exportSettings.base_path());
-<<<<<<< HEAD
-            backupSettings.SetPath(ComputeIndexItemPath(ss, item, itemIdx, exportInfo, exportSettings));
-=======
-            auto prefix = ExportItemDestinationPrefix(ss, exportInfo, itemIdx, exportSettings);
-            if (!prefix) {
-                error = prefix.GetErrorMessage();
-                return nullptr;
-            }
-            backupSettings.SetPath(prefix.GetResult());
->>>>>>> 946a930ba04 (KIKIMR-27634 Add table checksums for materialized indexes)
-            
+            backupSettings.SetPath(
+                ExportItemDestinationPrefix(ss, exportInfo, itemIdx, exportSettings));
+
             // TODO: Parquet format support for FS will be added after public API approval
 
             if (const auto compression = exportSettings.compression()) {
@@ -563,7 +452,10 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> BackupPropose(
             task.SetEnableChecksums(exportInfo.EnableChecksums);
             task.SetEnablePermissions(exportInfo.EnablePermissions);
 
-            FillEncryptionSettings(task, exportSettings, exportInfo, itemIdx);
+            if (const auto encodingError = RestoreExportBackupEncoding(exportInfo, itemIdx, task)) {
+                error = encodingError;
+                return nullptr;
+            }
         }
         break;
     }

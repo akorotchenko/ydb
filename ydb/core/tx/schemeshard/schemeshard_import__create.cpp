@@ -57,6 +57,35 @@ concept HasIndexPopulationMode = requires(const T& t) {
     { t.index_population_mode() } -> std::same_as<Ydb::Import::ImportFromS3Settings::IndexPopulationMode>;
 };
 
+bool HasIncompatibleSecondaryIndexKeys(const TItem& item) {
+    NTableIndex::TTableColumns table;
+    table.Keys.assign(item.Table->primary_key().begin(), item.Table->primary_key().end());
+    for (const auto& entry : item.MaterializedIndexes) {
+        const auto name = TStringBuf(entry.Index.ImplTablePrefix).Before('/');
+        for (const auto& index : item.Table->indexes()) {
+            if (index.name() != name) {
+                continue;
+            }
+            const auto type = NTableIndex::TryConvertIndexType(
+                index.type_case(), AppData()->FeatureFlags.GetEnableCompactFulltextIndex());
+            if (type != NKikimrSchemeOp::EIndexTypeGlobal
+                && type != NKikimrSchemeOp::EIndexTypeGlobalUnique)
+            {
+                continue;
+            }
+
+            NTableIndex::TIndexColumns columns;
+            columns.KeyColumns.assign(index.index_columns().begin(), index.index_columns().end());
+            const auto expected = NTableIndex::CalcTableImplDescription(*type, table, columns);
+            const auto& keys = entry.Scheme.primary_key();
+            if (!std::equal(keys.begin(), keys.end(), expected.Keys.begin(), expected.Keys.end())) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 bool PrepareNextBuildableIndex(const TImportInfo& importInfo, ui32 itemIdx, TItem& item) {
     if (!item.Table) {
         return false;
@@ -683,13 +712,12 @@ private:
 
     void ContinueAfterData(TImportInfo& info, ui32 idx) {
         auto& item = info.Items.at(idx);
-        if (PrepareNextBuildableIndex(Self, item)) {
+        if (PrepareNextBuildableIndex(info, idx, item)) {
             item.State = EState::BuildIndexes;
             AllocateTxId(info, idx);
         } else if (
             item.NextChangefeedIdx < item.Changefeeds.changefeeds_size()
-            && AppData()->FeatureFlags.GetEnableChangefeedsImport())
-        {
+            && AppData()->FeatureFlags.GetEnableChangefeedsImport()) {
             item.State = EState::CreateChangefeed;
             AllocateTxId(info, idx);
         } else {
@@ -1627,8 +1655,7 @@ private:
         TImportInfo::TPtr importInfo,
         ui32 itemIdx,
         TStringBuf issue,
-        TStringBuf marker)
-    {
+        TStringBuf marker) {
         if (itemIdx != ui32(-1)) {
             Y_ABORT_UNLESS(itemIdx < importInfo->Items.size());
             auto& item = importInfo->Items[itemIdx];
@@ -1636,8 +1663,7 @@ private:
             item.Issue = issue;
             if (item.WaitTxId == InvalidTxId
                 && item.SubState == ESubState::Proposed
-                && (item.State == EState::Transferring || item.State == EState::BuildIndexes))
-            {
+                && (item.State == EState::Transferring || item.State == EState::BuildIndexes)) {
                 item.State = EState::Cancelled;
             }
             PersistImportItemState(db, *importInfo, itemIdx);
@@ -1663,10 +1689,8 @@ private:
         SendNotificationsIfFinished(importInfo);
     }
 
-    const TTableInfo::TBackupRestoreResult* FindRestoreResult(
-        const TItem& item,
-        TTxId restoreTxId) const
-    {
+    const TTableInfo::TBackupRestoreResult* FindRestoreResult(const TItem& item, TTxId restoreTxId)
+        const {
         if (!item.Table || restoreTxId == InvalidTxId) {
             return nullptr;
         }
@@ -1685,11 +1709,8 @@ private:
         return nullptr;
     }
 
-    TString GetChecksumIssue(
-        const TImportInfo& importInfo,
-        const TItem& item,
-        TTxId restoreTxId) const
-    {
+    TString GetChecksumIssue(const TImportInfo& importInfo, const TItem& item, TTxId restoreTxId)
+        const {
         const auto& expected = item.Metadata.GetTableChecksum();
         if (!importInfo.ShouldValidateTableChecksum() || !expected) {
             return {};
@@ -1708,9 +1729,12 @@ private:
                     ToTableChecksum(result->GetMergedTableDigest(expected->Algorithm, true));
                 if (actual != *expected) {
                     issue = TStringBuilder()
-                        << "table checksum mismatch (version " << NBackup::TTableChecksum::Version
-                        << "): expected " << expected->ToString()
-                        << "; actual " << actual.ToString();
+                        << "table checksum mismatch (version "
+                        << NBackup::TTableChecksum::Version
+                        << "): expected "
+                        << expected->ToString()
+                        << "; actual "
+                        << actual.ToString();
                 }
             } catch (const std::exception& e) {
                 issue = TStringBuilder() << "table checksum validation failed: " << e.what();
@@ -1729,15 +1753,16 @@ private:
             || !path.IsResolved()
             || path.IsDeleted()
             || path.IsUnderDeleting()
-            || path.Base()->PathId != item.DstPathId)
-        {
+            || path.Base()->PathId != item.DstPathId) {
             return TStringBuilder()
-                << item.DstPathName << ": destination table is no longer available";
+                << item.DstPathName
+                << ": destination table is no longer available";
         }
         const auto* result = FindRestoreResult(item, restoreTxId);
         if (!result) {
             return TStringBuilder()
-                << "Restore result is no longer available for transaction " << restoreTxId;
+                << "Restore result is no longer available for transaction "
+                << restoreTxId;
         }
 
         if (result->TotalShardCount == result->SuccessShardCount) {
@@ -2088,38 +2113,18 @@ private:
                 Self->PersistImportItemDstPathId(db, *importInfo, msg.ItemIdx);
             }
 
+            if (importInfo->GetIndexPopulationMode()
+                    == Ydb::Import::ImportFromS3Settings::INDEX_POPULATION_MODE_AUTO
+                && HasIncompatibleSecondaryIndexKeys(item))
+            {
+                item.MaterializedIndexes.clear();
+            }
+
             TString error;
             if (!CreateTablePropose(Self, TTxId(), *importInfo, msg.ItemIdx, error)) {
                 return CancelAndPersist(db, importInfo, msg.ItemIdx, error, "invalid table scheme");
             }
-<<<<<<< HEAD
-=======
 
-            if (!indexesToBuild.empty()) {
-                THashSet<TString> warned;
-                THashSet<TString> toBuild(indexesToBuild.begin(), indexesToBuild.end());
-                for (auto it = item.MaterializedIndexes.begin(); it != item.MaterializedIndexes.end(); ) {
-                    const auto& prefix = it->Index.ImplTablePrefix;
-                    const auto pos = prefix.find('/');
-                    const TString indexName = pos == TString::npos ? prefix : prefix.substr(0, pos);
-                    if (toBuild.contains(indexName)) {
-                        if (!warned.contains(indexName)) {
-                            if (item.Issue) {
-                                item.Issue += "\n";
-                            }
-                            item.Issue += TStringBuilder() << "index '" << indexName
-                                << "' scheme is incompatible with the backup, so it will be built from the table data";
-                            warned.insert(indexName);
-                        }
-                        it = item.MaterializedIndexes.erase(it);
-                    } else {
-                        it++;
-                    }
-                }
-            }
-<<<<<<< HEAD
->>>>>>> 946a930ba04 (KIKIMR-27634 Add table checksums for materialized indexes)
-=======
             for (const auto& index : item.MaterializedIndexes) {
                 if (index.ChecksumIssue) {
                     return CancelAndPersist(
@@ -2127,7 +2132,6 @@ private:
                         "cannot read index backup");
                 }
             }
->>>>>>> d750b478b86 (KIKIMR-27634 Address materialized index checksum review)
         }
 
         if (!IsCreatedByQuery(item)) {
@@ -2172,11 +2176,7 @@ private:
             childItem.State = EState::Waiting;
             childItem.ParentIdx = msg.ItemIdx;
             childItem.Table = std::move(scheme);
-<<<<<<< HEAD
-=======
-            childItem.ExportItemIV = indexMetadata.IV;
             childItem.Metadata = std::move(metadata);
->>>>>>> 946a930ba04 (KIKIMR-27634 Add table checksums for materialized indexes)
 
             Self->PersistNewImportItem(db, *importInfo, childIdx);
             Self->PersistImportItemScheme(db, *importInfo, childIdx);
@@ -2669,9 +2669,7 @@ private:
         item.WaitTxId = txId;
         Self->PersistImportItemState(db, *importInfo, itemIdx);
 
-        if (importInfo->State != EState::Waiting
-            && item.State == EState::Transferring)
-        {
+        if (importInfo->State != EState::Waiting && item.State == EState::Transferring) {
             CancelTransferring(*importInfo, itemIdx);
             return;
         }
@@ -2927,17 +2925,6 @@ private:
                 Cancel(db, *importInfo, itemIdx, "issues during restore " + *issue);
                 Self->EraseEncryptionKey(db, *importInfo);
             } else {
-<<<<<<< HEAD
-                if (PrepareNextBuildableIndex(*importInfo, itemIdx, item)) {
-                    item.State = EState::BuildIndexes;
-                    AllocateTxId(*importInfo, itemIdx);
-                } else if (item.NextChangefeedIdx < item.Changefeeds.changefeeds_size() &&
-                           AppData()->FeatureFlags.GetEnableChangefeedsImport()) {
-                    item.State = EState::CreateChangefeed;
-                    AllocateTxId(*importInfo, itemIdx);
-                } else {
-                    FinishImportItem(*importInfo, itemIdx);
-=======
                 item.WaitTxId = InvalidTxId;
                 if (const auto error = GetChecksumIssue(*importInfo, item, txId)) {
                     item.State = EState::Cancelled;
@@ -2946,7 +2933,6 @@ private:
                         AuditLogImportEnd(*importInfo.Get(), Self);
                     }
                     return;
->>>>>>> e514829c42d (KIKIMR-27634 Integrate table checksums into SchemeShard export and import (#62140))
                 }
                 ContinueAfterData(*importInfo, itemIdx);
             }
@@ -3007,8 +2993,7 @@ private:
         const TImportInfo::TPtr& importInfo,
         ui32 itemIdx,
         NIceDb::TNiceDb& db,
-        const TActorContext& ctx)
-    {
+        const TActorContext& ctx) {
         if (importInfo->Items.at(itemIdx).State == EState::Done) {
             // The base table is marked as imported only when all its impl tables are imported.
             KickParentFinalize(*importInfo, itemIdx, db);
