@@ -782,7 +782,10 @@ Y_UNIT_TEST_SUITE(TSharedCacheCollections) {
         TCollectionFixture fixture;
         const auto metadata = fixture.Metadata();
         TBlockEvents<TEvCollectionData> loaded(fixture.Runtime);
-        auto request = fixture.Load(metadata);
+        const NPageCollection::TPageCollectionId id(
+            metadata.Descriptor, TCollectionFixture::Group + 1);
+        auto request = MakeIntrusive<TCacheMetadataRequest>(id, ECollectionLoadKind::Regular);
+        fixture.Send(new TEvCollectionRequest(request));
         fixture.Reply(fixture.Read(metadata), metadata);
         fixture.Runtime.WaitFor(
             "parsed candidate",
@@ -790,12 +793,13 @@ Y_UNIT_TEST_SUITE(TSharedCacheCollections) {
                 return loaded.size() == 1;
             },
             TDuration::Seconds(5));
-        const ui64 losingBytes =
-            loaded.front()->Get()->PageCollection->GetMetadataBuffer().GetAllocationSize();
+        const auto& candidate = loaded.front()->Get()->PageCollection;
+        const auto* parsed = CheckedCast<const NPageCollection::TPageCollection*>(candidate.Get());
+        UNIT_ASSERT(parsed->GetId() == id);
+        const ui64 losingBytes = candidate->GetMetadataBuffer().GetAllocationSize();
         UNIT_ASSERT_VALUES_EQUAL(TCache::Get().StorageBytes(), losingBytes);
         auto writer = MakeIntrusiveConst<NPageCollection::TPageCollection>(
-            metadata.Descriptor, TSharedData(metadata.Raw));
-        writer->SetSkipBTreeIndexV1Shadow(true);
+            id, TSharedData(metadata.Raw));
         auto canonical = NTable::NTest::AdmitCollection(TCache::Get(), writer);
         const ui64 canonicalBytes = writer->GetMetadataMemoryUsage();
         UNIT_ASSERT_VALUES_EQUAL(TCache::Get().StorageBytes(), losingBytes + canonicalBytes);
@@ -806,7 +810,7 @@ Y_UNIT_TEST_SUITE(TSharedCacheCollections) {
         fixture.Drain();
         UNIT_ASSERT_VALUES_EQUAL(TCache::Get().StorageBytes(), canonicalBytes);
         UNIT_ASSERT_VALUES_EQUAL(fixture.Results, 1);
-        UNIT_ASSERT(result->Get()->Collection->PageCollection()->SkipBTreeIndexV1Shadow());
+        UNIT_ASSERT(result->Get()->Collection->PageCollection() == writer);
         UNIT_ASSERT_VALUES_EQUAL(fixture.ReadJobs.size(), 1);
         UNIT_ASSERT_VALUES_EQUAL(fixture.ParseJobs.size(), 1);
     }

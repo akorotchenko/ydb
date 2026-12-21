@@ -29,6 +29,7 @@ namespace NKikimr::NMemory {
 
 using namespace Tests;
 using namespace NSharedCache;
+using NSharedCache::NLegacy::TSharedPageCacheCounters;
 
 namespace {
 
@@ -1071,7 +1072,7 @@ Y_UNIT_TEST(ReclaimUsesRealSharedCachePassiveBytesOnNextTick) {
     const auto collection =
         MakeIntrusiveConst<NPageCollection::TPageCollection>(id, std::move(raw));
     const auto location = collection->GetLocation(0);
-    const ui64 pageBytes = sizeof(TPage) + location.Size;
+    const ui64 pageBytes = sizeof(NLegacy::TPage) + location.Size;
     const ui64 cacheUsed = pageBytes + collection->GetMetadataMemoryUsage();
 
     NKikimrConfig::TMemoryControllerConfig config;
@@ -1093,23 +1094,24 @@ Y_UNIT_TEST(ReclaimUsesRealSharedCachePassiveBytesOnNextTick) {
     cacheConfig.SetMaxLimitDecreaseStepBytes(0);
     NActors::TWaitForFirstEvent<TEvConsumerRegistered> registered(runtime);
     const auto cacheActor =
-        runtime.Register(CreateSharedPageCache(cacheConfig, fixture.CountersRoot));
+        runtime.Register(NLegacy::CreateSharedPageCache(cacheConfig, fixture.CountersRoot));
     registered.Wait(timeout);
     const TSharedPageCacheCounters counters(
         GetServiceCounters(fixture.CountersRoot, "tablets")->GetSubgroup("type", "S_CACHE"));
 
     const auto reader = runtime.AllocateEdgeActor();
-    auto saved = MakeHolder<TEvSaveCompactedPages>(collection);
-    auto page = MakeIntrusive<TPage>(
+    auto saved = MakeHolder<NLegacy::TEvSaveCompactedPages>(collection);
+    auto page = MakeIntrusive<NLegacy::TPage>(
         location.Offset, location.Size, location.Type, location.Crc32, nullptr);
     page->ProvideBody(TSharedData::Copy(body.data(), body.size()));
     saved->Pages.push_back(std::move(page));
     runtime.Send(new IEventHandle(cacheActor, reader, saved.Release()));
     runtime.Send(new IEventHandle(
         cacheActor, reader,
-        new TEvRequest(NTabletFlatExecutor::NBlockIO::EPriority::Fast, collection, { location })));
+        new NLegacy::TEvRequest(
+            NTabletFlatExecutor::NBlockIO::EPriority::Fast, collection, { location })));
     // Keep the reply alive across both ticks so eviction leaves the body in the passive tier.
-    const auto reply = runtime.GrabEdgeEvent<TEvResult>(reader, timeout);
+    const auto reply = runtime.GrabEdgeEvent<NLegacy::TEvResult>(reader, timeout);
     UNIT_ASSERT(reply);
     UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Status, NKikimrProto::OK);
     UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Pages.size(), 1);

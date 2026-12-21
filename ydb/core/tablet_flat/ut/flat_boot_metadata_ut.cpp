@@ -160,7 +160,8 @@ private:
         const TVector<TIntrusivePtr<TCacheMetadataRequest>>& requests)
     {
         Current = &state;
-        Logic.Reset(new TExecutorBootLogic(this, *PageCache, SelfId(), Attempt, Info.Get(), 1_MB));
+        Logic.Reset(new TExecutorBootLogic(
+            this, *PageCache, SelfId(), Attempt, LastPartLoadCookie, Info.Get(), 1_MB));
         TBootMetadataTestAccess::Prepare(*Logic);
         TBootMetadataTestAccess::Queue(*Logic, state, requests, Fail);
         if (!Queued) {
@@ -202,6 +203,7 @@ private:
     const bool Queued;
     const bool Fail;
     ui64 Attempt = 1;
+    ui64 LastPartLoadCookie = 0;
     TIntrusivePtr<TTabletStorageInfo> Info;
     THolder<IExecutorPageCache> PageCache = MakeLFExecutorPageCache();
     THolder<TExecutorBootLogic> Logic;
@@ -276,7 +278,7 @@ Y_UNIT_TEST_SUITE(TBootCollectionMetadata) {
                 TConstArrayRef<NTable::TPageCollectionComponents> components) override
             {
                 for (const auto& component : components) {
-                    Collections.insert(component.LargeGlobId.Lead);
+                    Collections.insert(component.Id.Label());
                 }
             }
 
@@ -291,16 +293,16 @@ Y_UNIT_TEST_SUITE(TBootCollectionMetadata) {
 
         auto owner = MakeIntrusive<TOwner>();
         auto workingSet = MakeIntrusive<TWorkingSet>();
-        const auto first = Request(1)->Descriptor;
-        const auto second = Request(2)->Descriptor;
-        NBoot::TSwitch::TBundle firstBundle{ .LargeGlobIds = { first } };
-        NBoot::TSwitch::TBundle secondBundle{ .LargeGlobIds = { second, first } };
+        const auto first = Request(1)->Id;
+        const auto second = Request(2)->Id;
+        NBoot::TSwitch::TBundle firstBundle{ .PageCollections = { first } };
+        NBoot::TSwitch::TBundle secondBundle{ .PageCollections = { second, first } };
         NBoot::TBundleLoadStep firstStep(owner.Get(), 1, firstBundle, workingSet);
         NBoot::TBundleLoadStep secondStep(owner.Get(), 1, secondBundle, workingSet);
 
         UNIT_ASSERT_VALUES_EQUAL(workingSet->Collections.size(), 2);
-        UNIT_ASSERT(workingSet->Collections.contains(first.Lead));
-        UNIT_ASSERT(workingSet->Collections.contains(second.Lead));
+        UNIT_ASSERT(workingSet->Collections.contains(first.Label()));
+        UNIT_ASSERT(workingSet->Collections.contains(second.Label()));
     }
 
     Y_UNIT_TEST(RoutesByRequestIdentityAndSlot) {

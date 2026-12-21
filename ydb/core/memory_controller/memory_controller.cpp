@@ -517,7 +517,8 @@ private:
             const TVector<TConsumerShare>* currentShares = nullptr;
             if (consumer.Kind == EMemoryConsumerKind::SharedCache) {
                 maxLimitBytes = consumer.MaxBytes ? consumer.MaxBytes : cacheCapacityCeiling;
-                Y_ENSURE(maxLimitBytes > 0, "Shared-cache maximum allocation must be positive");
+                Y_ABORT_UNLESS(
+                    maxLimitBytes > 0, "Shared-cache maximum allocation must be positive");
                 // Current limits use the shares before reductions on the same report.
                 if (limitReduction) {
                     currentPlan =

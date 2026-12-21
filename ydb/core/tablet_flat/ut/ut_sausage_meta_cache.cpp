@@ -1,6 +1,7 @@
 #include <flat_part_loader.h>
 #include <flat_sausage_packet.h>
 #include <flat_sausage_record.h>
+#include <flat_sausagecache.h>
 #include <flat_store_hotdog.h>
 #include <ydb/core/tablet_flat/protos/flat_executor.pb.h>
 #include <shared_sausagecache_state.h>
@@ -63,8 +64,7 @@ Y_UNIT_TEST_SUITE(TSharedPageCollectionMetadata) {
         auto& component = parts.PageCollectionComponents.emplace_back();
         component.Id = id;
         component.RawMeta = duplicate;
-        auto environment = MakeHolder<NTable::TLoader::TLoaderEnv>(
-            TVector<TIntrusivePtr<NTable::TLoader::TPageCollection>>{}, true);
+        auto environment = NTabletFlatExecutor::MakePrivateLoaderEnvironment({}, true);
         NTable::TLoader loader(std::move(environment), std::move(parts));
         auto fetch = loader.Run({});
         UNIT_ASSERT(fetch);
@@ -74,7 +74,8 @@ Y_UNIT_TEST_SUITE(TSharedPageCollectionMetadata) {
             CheckedCast<const TPageCollection*>(fetch.MetadataCollections.front().Get());
         UNIT_ASSERT(packet != canonical.Get());
         {
-            NSharedCache::TEvResult reply(fetch.MetadataCollections.front(), { canonical }, 0);
+            NSharedCache::NLegacy::TEvResult reply(
+                fetch.MetadataCollections.front(), { canonical }, 0);
             loader.Save(reply);
         }
         fetch.MetadataCollections.clear();
@@ -86,11 +87,11 @@ Y_UNIT_TEST_SUITE(TSharedPageCollectionMetadata) {
         const auto id = MetaId(raw);
         auto first = MakeIntrusiveConst<TPageCollection>(id, raw);
         auto second = MakeIntrusiveConst<TPageCollection>(id, raw);
-        THashMap<TLogoBlobID, NSharedCache::TCollection> collections;
+        THashMap<TLogoBlobID, NSharedCache::NLegacy::TCollection> collections;
         auto& collection = collections[id.Label()];
         collection.Id = id.Label();
         collection.PageCollection = first;
-        NSharedCache::TRequest request;
+        NSharedCache::NLegacy::TRequest request;
         request.PageCollection = first;
         collection.AddRequest(request);
         collection.PageCollection = second;

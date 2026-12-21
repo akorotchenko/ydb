@@ -11,10 +11,7 @@ namespace NKikimr::NSharedCache {
 
 template <class TTraits>
 void TCacheCollections<TTraits>::SetSkipBTreeIndexV1Shadow(TCollection& owner, bool skip) noexcept {
-    const bool previous = owner.PageCollection()->SkipBTreeIndexV1Shadow();
-    if (previous != skip) {
-        owner.PageCollection()->SetSkipBTreeIndexV1Shadow(skip);
-    }
+    owner.SkipBTreeIndexV1Shadow_.store(skip, std::memory_order_relaxed);
     PublishInMemoryEligibleBytes(owner);
 }
 

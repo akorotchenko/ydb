@@ -1159,18 +1159,9 @@ public:
         return {};
     }
 
-    bool SkipBTreeIndexV1Shadow() const noexcept override {
-        return SkipShadow_.load(std::memory_order_relaxed);
-    }
-
-    void SetSkipBTreeIndexV1Shadow(bool skip) const noexcept override {
-        SkipShadow_.store(skip, std::memory_order_relaxed);
-    }
-
 private:
     const TLogoBlobID Id_;
     const size_t BackingSize_;
-    mutable std::atomic<bool> SkipShadow_{ false };
     NActors::TSharedData DestructionProbe_;
     bool* PagesReleasedBeforeCollection_ = nullptr;
 };
@@ -9660,7 +9651,6 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
                 == ECacheResultStatus::Inserted);
             auto value = MakeCollection(id);
             auto* canonical = value.Get();
-            value->PageCollection()->SetSkipBTreeIndexV1Shadow(true);
             UNIT_ASSERT(
                 TCacheTestAccess::MakeReadyUnregistered(*fixture.Cache, item, std::move(value)));
             UNIT_ASSERT(fixture.Cache->Find(id, held) == ECacheResultStatus::Hit);
@@ -9678,7 +9668,6 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
             UNIT_ASSERT(
                 fixture.Cache->FindCollection(id, found) == ECacheCollectionLookupStatus::Hit);
             UNIT_ASSERT(found.Get() == canonical && found.CacheItem() == item);
-            UNIT_ASSERT(found->PageCollection()->SkipBTreeIndexV1Shadow());
             UNIT_ASSERT_VALUES_EQUAL(
                 TCacheTestAccess::CollectionReferences(*fixture.Cache, item), 1);
             UNIT_ASSERT_VALUES_EQUAL(AvailableFreeHandles(*fixture.Cache), freeBefore);

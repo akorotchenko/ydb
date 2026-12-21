@@ -4472,7 +4472,8 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Follower) {
     }
 
     Y_UNIT_TEST(FollowerPromoteToLeaderWhileLoadingPages) {
-        TMyEnvBase env;
+        namespace NLegacy = NSharedCache::NLegacy;
+        TMyEnvBase env(8_MB, std::nullopt, false);
         TRowsModel rows;
 
         env->SetLogPriority(NKikimrServices::TABLET_EXECUTOR, NActors::NLog::PRI_DEBUG);
@@ -4489,31 +4490,9 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Follower) {
         Cerr << "... inserting rows" << Endl;
         env.SendSync(rows.MakeRows(10, 0, 10));
 
-        TLogoBlobID collectionId;
-        auto savedObserver =
-            env->AddObserver<NSharedCache::TEvSaveCompactedPages>([&](const auto& ev) {
-                collectionId = ev->Get()->PageCollection->Label();
-            });
         Cerr << "...compacting table" << Endl;
         env.SendSync(new NFake::TEvCompact(TRowsModel::TableId));
         env.WaitFor<NFake::TEvCompacted>();
-
-        // Force metadata loads: direct core lookup can otherwise boot the follower without requests.
-        auto* core = &NSharedCache::TCache::Get();
-        {
-            TCacheCollectionRef collection;
-            UNIT_ASSERT(core->Find(collectionId, collection) == ECacheResultStatus::Hit);
-            UNIT_ASSERT(core->SetCollectionPagesCacheMode(
-                collection.CacheItem(), ECacheMode::TryKeepInMemory));
-            UNIT_ASSERT(
-                core->SetCollectionPagesCacheMode(collection.CacheItem(), ECacheMode::Regular));
-        }
-        SetSharedCacheSize(env, 0);
-        for (ui32 step = 0; step < 400 && core->PayloadUsage() != 0; ++step) {
-            WakeupSharedCache(env);
-        }
-        UNIT_ASSERT_VALUES_EQUAL(core->PayloadUsage(), 0);
-        SetSharedCacheSize(env, 8_MB);
 
         Cerr << "... starting follower" << Endl;
         TActorId followerSysActor;
@@ -4521,8 +4500,8 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Follower) {
             followerSysActor = ev->Sender;
             Cerr << "... observed TEvTablet::TEvFBoot" << Endl;
         });
-        TBlockEvents<NSharedCache::TEvResult> blockedFollowerReplies(env.Env, [](const auto& ev) {
-            return ev->Cookie == static_cast<ui64>(NSharedCache::ERequestTypeCookie::BootLogic)
+        TBlockEvents<NLegacy::TEvResult> blockedFollowerReplies(env.Env, [](const auto& ev) {
+            return ev->Cookie == static_cast<ui64>(NLegacy::ERequestTypeCookie::BootLogic)
                 && !ev->Get()->SharedCollections.empty();
         });
         env.FireFollower(env.Edge, env.Tablet, [&env](const TActorId &tablet, TTabletStorageInfo *info) {
@@ -4535,7 +4514,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Follower) {
         const auto registeredMetadata = blockedFollowerReplies.front()->Get()->PageCollection->Label();
         const auto abandonedAttempt = blockedFollowerReplies.front()->Get()->Cookie;
         bool retiredMetadata = false;
-        auto metadataCleanup = env->AddObserver<NSharedCache::TEvDetach>([&](const auto& ev) {
+        auto metadataCleanup = env->AddObserver<NLegacy::TEvDetach>([&](const auto& ev) {
             if (ev->Sender == followerExecutor && ev->Get()->PageCollectionId == registeredMetadata) {
                 retiredMetadata = true;
             }
@@ -4545,7 +4524,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Follower) {
         env.SendSync(new TEvents::TEvPoison, false, true);
         env.WaitForGone();
 
-        TBlockEvents<NSharedCache::TEvRequest> blockedLeaderRequests(env.Env, [&](const auto& ev) {
+        TBlockEvents<NLegacy::TEvRequest> blockedLeaderRequests(env.Env, [&](const auto& ev) {
             return ev->Sender == followerExecutor;
         });
 
@@ -4563,11 +4542,14 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Follower) {
         }
         env->WaitFor("promoted shared cache requests", [&]{ return blockedLeaderRequests.size() > 0; });
         UNIT_ASSERT(retiredMetadata);
-        UNIT_ASSERT_VALUES_EQUAL(GetSharedPageCounters(env)->PageCollectionOwners->Val(), 0);
+        const NLegacy::TSharedPageCacheCounters counters(
+            GetServiceCounters(env->GetDynamicCounters(), "tablets")
+                ->GetSubgroup("type", "S_CACHE"));
+        UNIT_ASSERT_VALUES_EQUAL(counters.PageCollectionOwners->Val(), 0);
 
         // Dispatch the abandoned reply while the replacement boot is still waiting for its own request
         Cerr << "... unblocking earlier replies" << Endl;
-        TWaitForFirstEvent<NSharedCache::TEvResult> staleReply(*env, [&](const auto& ev) {
+        TWaitForFirstEvent<NLegacy::TEvResult> staleReply(*env, [&](const auto& ev) {
             return ev->GetRecipientRewrite() == followerExecutor
                 && ev->Get()->Cookie == abandonedAttempt
                 && !ev->Get()->SharedCollections.empty();
@@ -4967,7 +4949,8 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Cold) {
     }
 
     Y_UNIT_TEST(ColdBorrowScan) {
-        TMyEnvBase env;
+        namespace NLegacy = NSharedCache::NLegacy;
+        TMyEnvBase env(8_MB, std::nullopt, false);
         TRowsModel rows;
 
         env->SetLogPriority(NKikimrServices::TABLET_EXECUTOR, NActors::NLog::PRI_DEBUG);
@@ -5032,13 +5015,15 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Cold) {
         Cerr << "...starting scan" << Endl;
         for (bool cancel : { true, false }) {
             WakeupSharedCache(env);
-            const auto counters = GetSharedPageCounters(env);
-            const auto ownersBefore = counters->Owners->Val();
+            const NLegacy::TSharedPageCacheCounters counters(
+                GetServiceCounters(env->GetDynamicCounters(), "tablets")
+                    ->GetSubgroup("type", "S_CACHE"));
+            const auto ownersBefore = counters.Owners->Val();
             THashMap<TActorId, THashSet<TLogoBlobID>> metadataRequests;
             THashSet<TLogoBlobID> ownershipRequests;
             THashSet<TActorId> unregistered;
             TActorId driver;
-            auto observeMetadata = env->AddObserver<NSharedCache::TEvRequest>([&](const auto& event) {
+            auto observeMetadata = env->AddObserver<NLegacy::TEvRequest>([&](const auto& event) {
                 for (const auto& collection : event->Get()->MetadataCollections) {
                     const auto& id = collection->Label();
                     if (event->Sender == driver) {
@@ -5048,7 +5033,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Cold) {
                     }
                 }
             });
-            auto observeUnregister = env->AddObserver<NSharedCache::TEvUnregister>([&](const auto& event) {
+            auto observeUnregister = env->AddObserver<NLegacy::TEvUnregister>([&](const auto& event) {
                 if (!cancel) {
                     if (const auto* collections = metadataRequests.FindPtr(event->Sender)) {
                         for (const auto& id : *collections) {
@@ -5064,15 +5049,15 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Cold) {
                        event->GetTypeRewrite() >= EventSpaceBegin(TKikimrEvents::ES_PRIVATE) &&
                        event->GetTypeRewrite() < EventSpaceEnd(TKikimrEvents::ES_PRIVATE);
             });
-            TBlockEvents<NSharedCache::TEvResult> metadataReplies(*env, [&](const auto& event) {
+            TBlockEvents<NLegacy::TEvResult> metadataReplies(*env, [&](const auto& event) {
                 return !event->Get()->SharedCollections.empty()
                     && metadataRequests.contains(event->GetRecipientRewrite());
             });
             const auto sendCacheUpdate = [&](const TActorId& loader) {
-                TWaitForFirstEvent<NSharedCache::TEvUpdated> updated(*env, [&](const auto& event) {
+                TWaitForFirstEvent<NLegacy::TEvUpdated> updated(*env, [&](const auto& event) {
                     return event->GetRecipientRewrite() == loader;
                 });
-                env->Send(loader, env.Edge, new NSharedCache::TEvUpdated(), 0, true);
+                env->Send(loader, env.Edge, new NLegacy::TEvUpdated(), 0, true);
                 updated.Wait(TDuration::Seconds(5));
             };
 
@@ -5112,7 +5097,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Cold) {
                 WakeupSharedCache(env);
                 UNIT_ASSERT(ownershipRequests.empty());
             }
-            UNIT_ASSERT_VALUES_EQUAL(counters->Owners->Val(), ownersBefore);
+            UNIT_ASSERT_VALUES_EQUAL(counters.Owners->Val(), ownersBefore);
         }
 
         for (ui32 attempt = 1; attempt <= 3; ++attempt) {

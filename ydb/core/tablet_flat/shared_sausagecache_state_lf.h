@@ -21,6 +21,8 @@ struct TInMemoryPreloadRequest {
 struct TCollectionActorState {
     TSet<TActorId> InMemoryOwners;
     TSet<TActorId> StickyOwners;
+    TSet<TActorId> V1IndexOwners;
+    TSet<TActorId> V2IndexOwners;
     TSet<TActorId> Owners;
     THashMap<ui64, TInMemoryPreloadRequest> InMemoryPreloadRequests;
     ui64 PendingRequests = 0;

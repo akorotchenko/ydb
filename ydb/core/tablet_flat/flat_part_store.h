@@ -105,14 +105,18 @@ public:
         return IsExternalPageRef(lob, ref) ? GetPseudoPageCollection() : GetPageCollection(OuterSlot());
     }
 
-    ui8 GetPageChannel(ELargeObj lob, ui64 ref) const override {
-        const auto* collection = GetPageCollection(lob, ref);
+    ui8 GetSlotChannel(ui32 slot) const override {
+        const auto& collection = *GetPageCollection(slot);
+        // All payload blobs in a slot share a channel. Its page table may live on a different one.
+        return collection.BackingSize() ? collection.Glob(0).Logo.Channel()
+                                        : collection.Label().Channel();
+    }
 
-        if (lob == ELargeObj::Extern) {
-            return GetExternalPageChannel(*collection, ref);
-        } else {
-            return collection->Label().Channel();
+    ui8 GetPageChannel(ELargeObj lob, ui64 ref) const override {
+        if (IsExternalPageRef(lob, ref)) {
+            return GetExternalPageChannel(*GetPseudoPageCollection(), ref);
         }
+        return GetSlotChannel(OuterSlot());
     }
 
     const NPageCollection::TPageCollection* Packet(ui32 room) const noexcept override {
@@ -211,22 +215,6 @@ public:
     {
         Y_ENSURE(slot < PageCollections.size());
         return PageCollections[slot]->GetPageType(pageId);
-    }
-
-    ui8 GetSlotChannel(ui32 slot) const override
-    {
-        const auto& collection = *GetPageCollection(slot);
-        // All payload blobs in a slot share a channel. Its page table may live on a different one.
-        return collection.BackingSize() ? collection.Glob(0).Logo.Channel() : collection.Label().Channel();
-    }
-
-    ui8 GetPageChannel(ELargeObj lob, ui64 ref) const override
-    {
-        if (IsExternalPageRef(lob, ref)) {
-            return GetExternalPageChannel(*Pseudo->PageCollection, ref);
-        } else {
-            return GetSlotChannel(OuterSlot());
-        }
     }
 
     TIntrusiveConstPtr<TPart> CloneWithEpoch(TEpoch epoch) const override

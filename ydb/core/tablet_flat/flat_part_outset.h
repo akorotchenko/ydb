@@ -27,8 +27,8 @@ namespace NTable {
         // raw serialized meta blob (parsed by StageParseMeta)
         TSharedData RawMeta;
         // Optional pre-populated pages (compaction path only)
-        TVector<NPageCollection::TLoadedPage> RegularPages;
-        TVector<NPageCollection::TLoadedPage> StickyPages;
+        TVector<NPageCollection::TPageData> RegularPages;
+        TVector<NPageCollection::TPageData> StickyPages;
         TIntrusiveConstPtr<NPageCollection::IPageCollection> SharedCollection;
     };
 

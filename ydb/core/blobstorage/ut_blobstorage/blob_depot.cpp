@@ -1032,8 +1032,9 @@ Y_UNIT_TEST_SUITE(BlobDepot) {
         auto& runtime = *env.Runtime;
         TLogoBlobID collection;
         runtime.FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& ev) {
-            if (ev->GetTypeRewrite() == NSharedCache::TEvAttach::EventType) {
-                const auto label = ev->Get<NSharedCache::TEvAttach>()->PageCollection->Label();
+            if (ev->GetTypeRewrite() == NSharedCache::NLegacy::TEvAttach::EventType) {
+                const auto label =
+                    ev->Get<NSharedCache::NLegacy::TEvAttach>()->PageCollection->Label();
                 if (label.TabletID() == tabletId) {
                     collection = label;
                 }
@@ -1053,8 +1054,8 @@ Y_UNIT_TEST_SUITE(BlobDepot) {
     }
 
     bool IsBlobDepotTablePage(IEventHandle& ev, TLogoBlobID collection) {
-        if (ev.GetTypeRewrite() == NSharedCache::TEvResult::EventType) {
-            const auto& page = *ev.Get<NSharedCache::TEvResult>();
+        if (ev.GetTypeRewrite() == NSharedCache::NLegacy::TEvResult::EventType) {
+            const auto& page = *ev.Get<NSharedCache::NLegacy::TEvResult>();
             return page.WaitPad && page.PageCollection->Label() == collection;
         }
         return false;
@@ -1577,8 +1578,9 @@ Y_UNIT_TEST_SUITE(BlobDepot) {
         bool hotData = false;
         bool hotDescriptor = false;
         runtime.FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& ev) {
-            if (ev->GetTypeRewrite() == NSharedCache::TEvAttach::EventType) {
-                const auto& collection = *ev->Get<NSharedCache::TEvAttach>()->PageCollection;
+            if (ev->GetTypeRewrite() == NSharedCache::NLegacy::TEvAttach::EventType) {
+                const auto& collection =
+                    *ev->Get<NSharedCache::NLegacy::TEvAttach>()->PageCollection;
                 if (collection.Label().TabletID() == tabletId) {
                     UNIT_ASSERT_VALUES_EQUAL(collection.Label().Channel(), 2u);
                     for (ui32 page = 0; page < collection.MetaPages(); ++page) {

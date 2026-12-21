@@ -1268,7 +1268,6 @@ ECacheResultStatus TCache::AdmitCollection(
             ready = cacheOp.BuildCollectionRef(publisher.Take());
         } else {
             Y_ENSURE(status == ECacheResultStatus::Hit);
-            Collections_.SetSkipBTreeIndexV1Shadow(*ready, collection->SkipBTreeIndexV1Shadow());
         }
         result = std::move(ready);
         return status;

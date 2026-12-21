@@ -64,11 +64,6 @@ public:
         return PageCollections[slot]->GetPageType(pageId);
     }
 
-    ui8 GetSlotChannel(ui32 slot) const override {
-        Y_ENSURE(slot < PageCollections.size());
-        return PageCollections[slot]->Id().Channel();
-    }
-
     TIntrusiveConstPtr<TPart> CloneWithEpoch(TEpoch epoch) const override {
         return new TCachePartStore(*this, epoch);
     }

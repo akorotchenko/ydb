@@ -522,7 +522,6 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
             return nullptr;
         }
         TCollection& collection = *admitted;
-        collection.SetSkipBTreeIndexV1Shadow(pageCollection->SkipBTreeIndexV1Shadow());
         if (!collection.GetActorState()) {
             LOG_DEBUG_S(
                 *TlsActivationContext, NKikimrServices::TABLET_SAUSAGECACHE,
@@ -1057,9 +1056,11 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
             collection.GetActorState()->StickyOwners.erase(ev->Sender);
         }
         if (msg->CacheMode == ECacheMode::TryKeepInMemory) {
+            UpdateIndexPreloadSelection(collection, ev->Sender, msg->BtreeSeeds);
             TryMoveToTryKeepInMemoryCache(collection, msg->PageCollection, ev->Sender);
         } else {
             TryMoveToRegularCache(collection, ev->Sender);
+            UpdateIndexPreloadSelection(collection, ev->Sender, msg->BtreeSeeds);
         }
         const auto& entry = Owners.at(ev->Sender);
         if (entry.Collections.find(collection.CacheItem)->ReportedStats) {
@@ -1111,8 +1112,7 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
         for (const auto& location : msg->Pages) {
             if (location.Type != NTable::NPage::EPage::Globs
                 && pageCollection.Total() != pageCollection.MetaPages()
-                && !NPageCollection::IsDeadPage(
-                    location.Type, pageCollection.SkipBTreeIndexV1Shadow()))
+                && collection.IsInMemoryEligiblePage(location.Type))
             {
                 PendingInMemoryPages[collection.Id()].emplace(location);
             }
@@ -1402,8 +1402,7 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
         for (const auto& location : locations) {
             if (location.Type != NTable::NPage::EPage::Globs
                 && pageCollection.Total() != pageCollection.MetaPages()
-                && !NPageCollection::IsDeadPage(
-                    location.Type, pageCollection.SkipBTreeIndexV1Shadow()))
+                && collection.IsInMemoryEligiblePage(location.Type))
             {
                 PendingInMemoryPages[collection.Id()].emplace(location);
             }
@@ -1758,7 +1757,6 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
             EraseIf(msg->Pages, [](const TPageLocation& page) {
                 return page.Type == NTable::NPage::EPage::Globs;
             });
-            collection->SetSkipBTreeIndexV1Shadow(msg->PageCollection->SkipBTreeIndexV1Shadow());
         } else {
             collection = TryAttachCollection(msg->PageCollection, ev->Sender);
         }
@@ -1833,7 +1831,8 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
         if (auto* collection = GetTrackedCollection(msg->CacheItem, msg->CollectionId); collection
             && (collection->GetCacheMode() == ECacheMode::TryKeepInMemory)
             && collection->GetActorState()->InMemoryOwners
-            && collection->InMemoryGeneration() == msg->Generation)
+            && collection->InMemoryGeneration() == msg->Generation
+            && collection->IsInMemoryEligiblePage(msg->Location.Type))
         {
             PendingInMemoryPages[msg->CollectionId].emplace(msg->Location);
         }
@@ -1868,6 +1867,7 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
             Counters.PageCollectionOwners->Dec();
 
             TryMoveToRegularCache(*collection, ev->Sender);
+            UpdateIndexPreloadSelection(*collection, ev->Sender, {});
             const bool resumedSticky = ApplyCollectionMode(*collection, ctx);
             Walks.UpdateSeeds(*collection, ev->Sender, {}, resumedSticky);
             if (auto* state = collection->GetActorState()) {
@@ -1906,6 +1906,7 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
         Counters.PageCollectionOwners->Dec();
 
         TryMoveToRegularCache(*collection, ev->Sender);
+        UpdateIndexPreloadSelection(*collection, ev->Sender, {});
         const bool resumedSticky = ApplyCollectionMode(*collection, ctx);
         Walks.UpdateSeeds(*collection, ev->Sender, {}, resumedSticky);
         if (auto* current = GetTrackedCollection(collectionItem, collectionId)) {
@@ -2559,6 +2560,47 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
         Walks.DropIndexOnlyWalks(collection.Id());
     }
 
+    void UpdateIndexPreloadSelection(
+        TCollection& collection,
+        const TActorId& owner,
+        TConstArrayRef<NPageCollection::TBtreeSeed> seeds) {
+        auto& state = *collection.GetActorState();
+        using EVersion = NPageCollection::TBtreeSeed::EVersion;
+        bool hasV1 = false;
+        bool hasV2 = false;
+        for (const auto& seed : seeds) {
+            if (seed.IndexCollectionId == collection.Id()) {
+                hasV1 |= seed.Version == EVersion::V1;
+                hasV2 |= seed.Version == EVersion::V2;
+            }
+        }
+        if (hasV1) {
+            state.V1IndexOwners.insert(owner);
+        } else {
+            state.V1IndexOwners.erase(owner);
+        }
+        if (hasV2) {
+            state.V2IndexOwners.insert(owner);
+        } else {
+            state.V2IndexOwners.erase(owner);
+        }
+
+        const bool skip = state.V2IndexOwners && !state.V1IndexOwners;
+        if (skip == collection.SkipBTreeIndexV1Shadow()) {
+            return;
+        }
+        collection.SetSkipBTreeIndexV1Shadow(skip);
+        if (!skip && state.InMemoryOwners) {
+            // The first Keep owner may have skipped these pages when it queued preloads.
+            const auto& descriptor = *collection.PageCollection();
+            for (const auto pageId : xrange(descriptor.MetaPages())) {
+                if (descriptor.Page(pageId).Type == ui32(EPage::BTreeIndex)) {
+                    PendingInMemoryPages[collection.Id()].emplace(descriptor.GetLocation(pageId));
+                }
+            }
+        }
+    }
+
     void TryMoveToTryKeepInMemoryCache(
         TCollection& collection,
         TIntrusiveConstPtr<NPageCollection::IPageCollection> pageCollection,
@@ -2572,11 +2614,10 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
         Walks.RestartForIndexCollection(collection.Id());
         TargetInMemoryBytes += collection.TotalSize();
         Counters.TargetInMemoryBytes->Set(TargetInMemoryBytes);
-        const bool skipShadow = pageCollection->SkipBTreeIndexV1Shadow();
         auto& pagesToLoad = PendingInMemoryPages[collection.Id()];
         for (const auto pageId : xrange(pageCollection->MetaPages())) {
             const auto type = static_cast<EPage>(pageCollection->Page(pageId).Type);
-            if (type != EPage::Globs && !NPageCollection::IsDeadPage(type, skipShadow)) {
+            if (type != EPage::Globs && collection.IsInMemoryEligiblePage(type)) {
                 pagesToLoad.emplace(pageCollection->GetLocation(pageId));
             }
         }
@@ -2675,6 +2716,10 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
                      ++visited)
                 {
                     const TPageLocation location = *locationIt;
+                    if (!collection->IsInMemoryEligiblePage(location.Type)) {
+                        locationIt = pagesToLoad.erase(locationIt);
+                        continue;
+                    }
                     ECacheResultStatus status;
                     {
                         TOperationItemRef<TProdTraits> page(cacheOp.SpaceOperation());

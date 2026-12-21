@@ -136,7 +136,7 @@ Y_UNIT_TEST_SUITE(DataShardWrite) {
         runtime.SimulateSleep(TDuration::Seconds(1));
 
         // Keep a read active on a page fault. It must not prevent write draining.
-        TBlockEvents<NSharedCache::TEvRequest> pages(runtime);
+        TBlockEvents<NSharedCache::NLegacy::TEvRequest> pages(runtime);
         auto read = GetBaseReadRequest(tableId, description, 1, NKikimrDataEvents::FORMAT_CELLVEC);
         AddKeyQuery(*read, {1});
         runtime.SendToPipe(shard, sender, read.release());

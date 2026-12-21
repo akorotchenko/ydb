@@ -8,6 +8,7 @@
 #include <ydb/core/tablet_flat/flat_part_writer.h>
 #include <ydb/core/tablet_flat/flat_store_hotdog.h>
 #include <ydb/core/tablet_flat/flat_writer_bundle.h>
+#include <ydb/core/tablet_flat/shared_cache_events.h>
 #include <ydb/core/tablet_flat/test/libs/rows/cook.h>
 #include <ydb/core/tablet_flat/test/libs/rows/layout.h>
 #include <ydb/core/tablet_flat/test/libs/table/model/large.h>
@@ -946,7 +947,7 @@ Y_UNIT_TEST_SUITE_F(TPartLayoutLoader, ::NKikimr::NTable::NTest::TTableCacheTest
 
     Y_UNIT_TEST_TWIN(PrepareRootBeforeOtherCollectionsArrive, LockFree) {
         for (EIndex index : { EIndex::V1, EIndex::V2, EIndex::V2WithV1Shadow }) {
-            const auto bundlePart = WriteBundlePart(SeparateLayouts.front(), index);
+            const auto bundlePart = WriteBundlePart(SeparateLayouts.front(), index, std::nullopt);
             const auto& written = bundlePart.Result.PageCollections;
             UNIT_ASSERT(written.size() > 1);
             THolder<IPartLoaderEnv> environment;
@@ -1188,7 +1189,7 @@ Y_UNIT_TEST_SUITE_F(TPartLayoutLoader, ::NKikimr::NTable::NTest::TTableCacheTest
 
     Y_UNIT_TEST(ClonePreservesCacheOwnersAndCommonDescriptors) {
         for (const auto& layout : { TPartLayout{}, SeparateLayouts.front() }) {
-            const auto bundlePart = WriteBundlePart(layout, EIndex::V2);
+            const auto bundlePart = WriteBundlePart(layout, EIndex::V2, std::nullopt);
             TLoadStats stats;
             auto source = LoadBundlePart(bundlePart, true, false, stats);
             const auto* cachePart = source.As<NTable::TCachePartStore>();

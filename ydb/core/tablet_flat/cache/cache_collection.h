@@ -87,6 +87,10 @@ public:
     }
 
     void SetSkipBTreeIndexV1Shadow(bool skip);
+
+    bool SkipBTreeIndexV1Shadow() const noexcept {
+        return SkipBTreeIndexV1Shadow_.load(std::memory_order_relaxed);
+    }
     void DrainStickyPages();
 
     TCachePageRef TryGetPage(
@@ -135,12 +139,13 @@ public:
     }
 
     bool IsInMemoryEligiblePage(NTable::NPage::EPage type) const noexcept {
-        return !NPageCollection::IsDeadPage(type, PageCollection()->SkipBTreeIndexV1Shadow());
+        return type != NTable::NPage::EPage::Skip
+            && (!SkipBTreeIndexV1Shadow() || type != NTable::NPage::EPage::BTreeIndex);
     }
 
     ui64 InMemoryEligibleResidentBytes() const noexcept {
         const ui64 bytes = InMemoryEligibleResidentBytes_.load(std::memory_order_relaxed);
-        const ui64 shadowBytes = PageCollection()->SkipBTreeIndexV1Shadow()
+        const ui64 shadowBytes = SkipBTreeIndexV1Shadow()
             ? BTreeIndexV1ResidentBytes_.load(std::memory_order_relaxed)
             : 0;
         return bytes - Min(bytes, shadowBytes);
@@ -148,7 +153,7 @@ public:
 
     ui64 InMemoryEligibleReadyBytes() const noexcept {
         const i64 bytes = InMemoryEligibleReadyBytes_.load(std::memory_order_relaxed)
-            - (PageCollection()->SkipBTreeIndexV1Shadow()
+            - (SkipBTreeIndexV1Shadow()
                    ? BTreeIndexV1ReadyBytes_.load(std::memory_order_relaxed)
                    : 0);
         return bytes > 0 ? static_cast<ui64>(bytes) : 0;
@@ -192,6 +197,7 @@ private:
     std::atomic<i64> InMemoryEligibleReadyBytes_{ 0 };
     // Keep accounting excludes Skip permanently. Track V1 bytes independently so
     // changing the reader's shadow selection cannot change publication/reclaim deltas.
+    std::atomic<bool> SkipBTreeIndexV1Shadow_{ false };
     std::atomic<ui64> BTreeIndexV1ResidentBytes_{ 0 };
     std::atomic<i64> BTreeIndexV1ReadyBytes_{ 0 };
 

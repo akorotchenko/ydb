@@ -88,7 +88,7 @@ Y_UNIT_TEST_SUITE(DataShardBorrowedCompaction) {
             NPageCollection::TGlobId Payload;
         };
         THashMap<TActorId, TVector<TBorrowedCollection>> attached;
-        auto observeAttach = runtime.AddObserver<NSharedCache::TEvAttach>([&](auto& ev) {
+        auto observeAttach = runtime.AddObserver<NSharedCache::NLegacy::TEvAttach>([&](auto& ev) {
             const auto& collection = ev->Get()->PageCollection;
             if (collection->Label().TabletID() == owner && collection->BackingSize()) {
                 attached[ev->Sender].push_back({collection->Label(), collection->Glob(0)});

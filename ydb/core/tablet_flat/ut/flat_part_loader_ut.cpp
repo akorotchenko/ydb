@@ -134,7 +134,7 @@ TPartComponents Components(const TBundle::TResult& written, bool rawMetadata = f
             dynamic_cast<const NPageCollection::TPageCollection*>(collection.PageCollection.Get());
         UNIT_ASSERT(packet);
         auto& component = components.PageCollectionComponents.emplace_back();
-        component.LargeGlobId = packet->LargeGlobId;
+        component.Id = packet->GetId();
         if (rawMetadata) {
             component.RawMeta = packet->Meta.Raw;
         }
@@ -368,12 +368,12 @@ struct TColdFixture {
         const TBundle::TResult& written,
         bool withOverlay = true)
     {
-        TVector<NPageCollection::TLargeGlobId> descriptors;
+        TVector<NPageCollection::TPageCollectionId> descriptors;
         for (const auto& collection : written.PageCollections) {
             const auto* packet = dynamic_cast<const NPageCollection::TPageCollection*>(
                 collection.PageCollection.Get());
             UNIT_ASSERT(packet);
-            descriptors.push_back(packet->LargeGlobId);
+            descriptors.push_back(packet->GetId());
         }
         return MakeIntrusiveConst<TColdPartStore>(
             std::move(descriptors), TString{}, withOverlay ? written.Overlay : TString{},
@@ -455,7 +455,7 @@ Y_UNIT_TEST_SUITE(TColdPartCollectionMetadata) {
                 TFunctionRef<bool(ui32)>) override
             {
                 UNIT_ASSERT_VALUES_EQUAL(components.size(), 1);
-                context.LoadRaw(0, components[0].LargeGlobId);
+                context.LoadRaw(0, components[0].Id.LargeGlobId);
                 return true;
             }
 
@@ -628,6 +628,16 @@ Y_UNIT_TEST_SUITE(TColdPartCollectionMetadata) {
                 }
             }
             UNIT_ASSERT(required != 0 && optional != 0);
+            // The scan owner releases the child after taking ownership of the loaded part
+            fixture.Runtime.Send(
+                new NActors::IEventHandle(loader, fixture.First, new NActors::TEvents::TEvPoison),
+                0, true);
+            fixture.Runtime.WaitFor(
+                "cold loader unregisters",
+                [&] {
+                    return unregister.size() == 1;
+                },
+                TDuration::Seconds(5));
             unregister.Stop().Unblock();
             fixture.Runtime.Send(
                 new NActors::IEventHandle(
@@ -1072,9 +1082,9 @@ Y_UNIT_TEST_SUITE_F(TPartLoaderMetadata, NTest::TTableCacheTest) {
         UNIT_ASSERT(!caches.PageCollections);
 
         auto components = Components(written, true);
-        TVector<NPageCollection::TLargeGlobId> ids;
+        TVector<NPageCollection::TPageCollectionId> ids;
         for (const auto& component : components.PageCollectionComponents) {
-            ids.push_back(component.LargeGlobId);
+            ids.push_back(component.Id);
         }
         auto environment = backend->MakeLoaderEnvironment(ids, caches.PageCollections.Get());
         UNIT_ASSERT_VALUES_EQUAL(environment->GetCollectionCount(), ids.size());
@@ -1130,29 +1140,14 @@ Y_UNIT_TEST_SUITE_F(TPartLoaderMetadata, NTest::TTableCacheTest) {
                   .LegacyGroupIndexPlacement = true,
               } });
 
-        struct TTrackingLoaderEnv : TLoader::TLoaderEnv {
-            explicit TTrackingLoaderEnv(TVector<ui32>& publishedSlots)
-                : TLoaderEnv(TVector<TCacheCollectionRef>{})
-                , PublishedSlots(publishedSlots)
-            {}
-
-            void SetSkipBTreeIndexV1Shadow(ui32 slot, bool skip) override {
-                PublishedSlots.push_back(slot);
-                TLoaderEnv::SetSkipBTreeIndexV1Shadow(slot, skip);
-            }
-
-            TVector<ui32>& PublishedSlots;
-        };
-
-        TVector<ui32> publishedSlots;
-        TLoader loader(MakeHolder<TTrackingLoaderEnv>(publishedSlots), Components(written));
+        TLoader loader(Components(written));
         TMetadataHost host{ .System = &CacheContext().ActorSystem() };
         UNIT_ASSERT(loader.BeginMetadata(host.Context()));
         UNIT_ASSERT_VALUES_EQUAL(host.Requests.size(), 3);
         UNIT_ASSERT(host.Requests.at(2)->Kind() == NSharedCache::ECollectionLoadKind::Unknown);
 
         auto wrong =
-            MakeIntrusive<NSharedCache::TCacheMetadataRequest>(host.Requests.at(2)->Descriptor);
+            MakeIntrusive<NSharedCache::TCacheMetadataRequest>(host.Requests.at(2)->Id);
         NSharedCache::TEvCollectionResult stale(
             wrong, NKikimrProto::OK, AdmitCollection(written, 2));
         NTabletFlatExecutor::TPageCacheMetadataResult metadata{ .Request = wrong.Get() };
@@ -1163,23 +1158,19 @@ Y_UNIT_TEST_SUITE_F(TPartLoaderMetadata, NTest::TTableCacheTest) {
 
         auto index = AdmitCollection(written, 1);
         UNIT_ASSERT(host.Reply(loader, 1, index.Acquire()) == EMetadataLoadResult::Pending);
-        UNIT_ASSERT(!index->PageCollection()->SkipBTreeIndexV1Shadow());
-        UNIT_ASSERT(publishedSlots.empty());
         UNIT_ASSERT(
             host.Reply(loader, 0, AdmitCollection(written, 0)) == EMetadataLoadResult::Pending);
-        UNIT_ASSERT(index->PageCollection()->SkipBTreeIndexV1Shadow());
-        UNIT_ASSERT(publishedSlots == TVector<ui32>({ 0, 1 }));
         UNIT_ASSERT(host.Requests.at(2)->Kind() == NSharedCache::ECollectionLoadKind::Regular);
         UNIT_ASSERT_VALUES_EQUAL(host.Updates.size(), 1);
         flags.SetEnableLocalDBBtreeIndexV2(false);
         auto last = AdmitCollection(written, 2);
         UNIT_ASSERT(host.Reply(loader, 2, last.Acquire()) == EMetadataLoadResult::Ready);
-        UNIT_ASSERT(last->PageCollection()->SkipBTreeIndexV1Shadow());
         UNIT_ASSERT(host.Reply(loader, 2, last.Acquire()) == EMetadataLoadResult::Ignored);
-        UNIT_ASSERT(publishedSlots == TVector<ui32>({ 0, 1, 2 }));
         const auto result = Finish(loader, written);
+        UNIT_ASSERT(result.Part->GetPageCollection(1) == index->PageCollection().Get());
+        UNIT_ASSERT(result.Part->GetPageCollection(2) == last->PageCollection().Get());
         for (const auto& tree : result.Part->IndexPages.BTreeGroups) {
-            UNIT_ASSERT(tree.HasRootV2() && !tree.HasRootV1());
+            UNIT_ASSERT(tree.HasRootV2() && !tree.HasRootV1() && tree.HasBothRootsOnDisk());
         }
     }
 
@@ -1533,13 +1524,6 @@ Y_UNIT_TEST_SUITE_F(TPartLoaderRoot, NTest::TTableCacheTest) {
                 : TLoaderEnv(TVector<TCacheCollectionRef>{})
             {}
 
-            void SetSkipBTreeIndexV1Shadow(ui32 slot, bool skip) override {
-                UNIT_ASSERT(!GetCollection(slot)->SkipBTreeIndexV1Shadow());
-                UNIT_ASSERT_VALUES_EQUAL(skip, slot == 0);
-                TLoaderEnv::SetSkipBTreeIndexV1Shadow(slot, skip);
-                ++ShadowUpdates;
-            }
-
             TPartStore* CreatePart(TPart::TParams params, TPart::TStat stat) override {
                 auto* part = TLoaderEnv::CreatePart(std::move(params), stat);
                 UNIT_ASSERT_VALUES_EQUAL(GetCollectionCount(), part->GetPageCollectionCount());
@@ -1557,7 +1541,6 @@ Y_UNIT_TEST_SUITE_F(TPartLoaderRoot, NTest::TTableCacheTest) {
                 return part;
             }
 
-            ui32 ShadowUpdates = 0;
             ui32 CreatedParts = 0;
         };
 
@@ -1574,7 +1557,6 @@ Y_UNIT_TEST_SUITE_F(TPartLoaderRoot, NTest::TTableCacheTest) {
             TLoader loader(std::move(env), Components(written, true));
             result = Finish(loader, written);
             UNIT_ASSERT_VALUES_EQUAL(environment->CreatedParts, 1);
-            UNIT_ASSERT_VALUES_EQUAL(environment->ShadowUpdates, written.PageCollections.size());
             const auto* descriptor = result.Part->GetPageCollection(0);
             const auto location = descriptor->GetLocation(descriptor->MetaPages() - 1);
             const auto* saved = environment->TryGetSlotPage(0, location);
@@ -1583,9 +1565,8 @@ Y_UNIT_TEST_SUITE_F(TPartLoaderRoot, NTest::TTableCacheTest) {
         }
         const auto* part = result.As<TPartStore>();
         UNIT_ASSERT_VALUES_EQUAL(part->GetPageCollectionCount(), written.PageCollections.size());
-        for (ui32 slot = 0; slot < part->GetPageCollectionCount(); ++slot) {
-            UNIT_ASSERT_VALUES_EQUAL(
-                result.Part->GetPageCollection(slot)->SkipBTreeIndexV1Shadow(), slot == 0);
+        for (const auto& index : part->IndexPages.BTreeGroups) {
+            UNIT_ASSERT(index.HasRootV2() && !index.HasRootV1() && index.HasBothRootsOnDisk());
         }
     }
 
@@ -1638,14 +1619,20 @@ Y_UNIT_TEST_SUITE_F(TPartLoaderRoot, NTest::TTableCacheTest) {
         auto root = AdmitCollection(written, 0);
         loader.SetPageCollection(0, root.Acquire());
         loader.PrepareRoot();
-        UNIT_ASSERT(root->PageCollection()->SkipBTreeIndexV1Shadow());
         flags.SetEnableLocalDBBtreeIndexV2(false);
         loader.PrepareRoot();
-        UNIT_ASSERT(root->PageCollection()->SkipBTreeIndexV1Shadow());
         auto result = Finish(loader, written);
         const auto& index = result.Part->IndexPages.BTreeGroups.at(0);
+        UNIT_ASSERT(index.HasRootV2() && !index.HasRootV1() && index.HasBothRootsOnDisk());
+        UNIT_ASSERT(result.Part->GetPageCollection(0) == root->PageCollection().Get());
+
+        TLoader v1Loader(Components(written));
+        v1Loader.SetPageCollection(0, root.Acquire());
+        const auto v1Result = Finish(v1Loader, written);
+        const auto& v1Index = v1Result.Part->IndexPages.BTreeGroups.at(0);
+        UNIT_ASSERT(v1Index.HasRootV1() && !v1Index.HasRootV2() && v1Index.HasBothRootsOnDisk());
+        UNIT_ASSERT(v1Result.Part->GetPageCollection(0) == result.Part->GetPageCollection(0));
         UNIT_ASSERT(index.HasRootV2() && !index.HasRootV1());
-        UNIT_ASSERT(root->PageCollection()->SkipBTreeIndexV1Shadow());
     }
 
     Y_UNIT_TEST(LateIndexCollectionsUseThePreparedRootSelection) {
@@ -1668,25 +1655,21 @@ Y_UNIT_TEST_SUITE_F(TPartLoaderRoot, NTest::TTableCacheTest) {
             auto root = AdmitCollection(written, 0);
             loader.SetPageCollection(0, root.Acquire());
             loader.PrepareRoot();
-            UNIT_ASSERT(!root->PageCollection()->SkipBTreeIndexV1Shadow());
             flags.SetEnableLocalDBBtreeIndexV2(false);
             // Both groups' indexes are in slot 1. Slot 2 contains only data pages.
             if (!rawTail) {
                 for (ui32 slot = 1; slot < written.PageCollections.size(); ++slot) {
-                    auto collection = AdmitCollection(written, slot);
-                    loader.SetPageCollection(slot, collection.Acquire());
-                    UNIT_ASSERT_VALUES_EQUAL(
-                        collection->PageCollection()->SkipBTreeIndexV1Shadow(), slot == 1);
+                    loader.SetPageCollection(slot, AdmitCollection(written, slot));
                 }
             }
             auto result = Finish(loader, written);
-            UNIT_ASSERT(!result.Part->GetPageCollection(0)->SkipBTreeIndexV1Shadow());
-            for (ui32 slot = 1; slot < written.PageCollections.size(); ++slot) {
-                UNIT_ASSERT_VALUES_EQUAL(
-                    result.Part->GetPageCollection(slot)->SkipBTreeIndexV1Shadow(), slot == 1);
-            }
-            for (const auto& index : result.Part->IndexPages.BTreeGroups) {
-                UNIT_ASSERT(index.HasRootV2() && !index.HasRootV1());
+            UNIT_ASSERT(result.Part->GetPageCollection(0) == root->PageCollection().Get());
+            const auto& indexes = result.Part->IndexPages.BTreeGroups;
+            UNIT_ASSERT_VALUES_EQUAL(indexes.size(), 2);
+            for (ui32 group : xrange(indexes.size())) {
+                const auto& index = indexes[group];
+                UNIT_ASSERT(index.HasRootV2() && !index.HasRootV1() && index.HasBothRootsOnDisk());
+                UNIT_ASSERT_VALUES_EQUAL(result.Part->IndexSlot(NPage::TGroupId(group)), 1);
             }
         }
     }

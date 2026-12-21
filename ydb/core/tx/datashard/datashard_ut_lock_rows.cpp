@@ -380,8 +380,8 @@ Y_UNIT_TEST_SUITE(DataShardLockRows) {
         size_t firstDataPages = 0;
         ui64 maxPageBytes = 0;
         ui64 maxDataBytes = 0;
-        auto observer = runtime.AddObserver<NSharedCache::TEvRequest>([&](auto& ev) {
-            if (ev->Cookie != static_cast<ui64>(NSharedCache::ERequestTypeCookie::Transaction)
+        auto observer = runtime.AddObserver<NSharedCache::NLegacy::TEvRequest>([&](auto& ev) {
+            if (ev->Cookie != static_cast<ui64>(NSharedCache::NLegacy::ERequestTypeCookie::Transaction)
                     || ev->Get()->PageCollection->Label().TabletID() != shard) {
                 return;
             }
