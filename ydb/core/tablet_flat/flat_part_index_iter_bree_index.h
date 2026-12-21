@@ -7,6 +7,8 @@
 
 #include <util/generic/cast.h>
 
+#include <array>
+
 namespace NKikimr::NTable {
 
 class TPartGroupBtreeIndexIter : public IPartGroupIndexIter {
@@ -19,6 +21,8 @@ class TPartGroupBtreeIndexIter : public IPartGroupIndexIter {
     using TCellsIterable = TBtreeIndexNode::TCellsIterable;
     using TCellsIter = TBtreeIndexNode::TCellsIter;
     using TBtreeIndexMeta = NPage::TBtreeIndexMeta;
+
+    static constexpr TRecIdx BucketPrefetchDistance = 4;
 
     struct TNodeState {
         TPageRef Ref;
@@ -204,22 +208,26 @@ public:
             if (const auto* batch = Env->GetOpBatch();
                 batch && State.size() == Meta.LevelCount())
             {
-                CurrentHash = NextHash;
-                NextHash = std::exchange(Next2Hash, std::nullopt);
-                if (NextHash) {
-                    batch->PrefetchHandle(*NextHash);
+                CurrentHash = PendingHashes.front();
+                for (size_t i = 1; i < PendingHashes.size(); ++i) {
+                    PendingHashes[i - 1] = PendingHashes[i];
                 }
+                PendingHashes.back().reset();
+                if (const auto& nextHash = PendingHashes.front(); nextHash) {
+                    batch->PrefetchHandle(*nextHash);
+                }
+
                 const auto& node = *State.back().Node;
-                if (node.GetChildrenCount() - next > 2) {
-                    const TRecIdx lookahead = next + 2;
+                if (node.GetChildrenCount() - next > BucketPrefetchDistance) {
+                    const TRecIdx lookahead = next + BucketPrefetchDistance;
                     const auto* partStore = CheckedCast<const TCachePartStore*>(Part);
                     const auto& collection = partStore->PageCollections.at(Part->DataSlot(GroupId));
                     if (Meta.HasRootV2()) {
                         const auto offset = node.GetChildV2Offset(lookahead);
-                        Next2Hash = batch->PrefetchBucket(
+                        PendingHashes.back() = batch->PrefetchBucket(
                             collection.CacheItem(), static_cast<ui64>(offset));
                     } else {
-                        Next2Hash = batch->PrefetchBucketById(
+                        PendingHashes.back() = batch->PrefetchBucketById(
                             collection, node.GetChildV1PageId(lookahead));
                     }
                 }
@@ -329,8 +337,7 @@ public:
 private:
     void ResetPrefetchedHashes() noexcept {
         CurrentHash.reset();
-        NextHash.reset();
-        Next2Hash.reset();
+        PendingHashes.fill(std::nullopt);
     }
 
     template<typename TSeek>
@@ -426,8 +433,7 @@ private:
     const TBtreeIndexMeta Meta;
     TVector<TNodeState> State;
     std::optional<ui32> CurrentHash;
-    std::optional<ui32> NextHash;
-    std::optional<ui32> Next2Hash;
+    std::array<std::optional<ui32>, BucketPrefetchDistance> PendingHashes;
 };
 
 }
