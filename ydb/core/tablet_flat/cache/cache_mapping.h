@@ -3,11 +3,7 @@
 #include <util/generic/noncopyable.h>
 #include <util/generic/ptr.h>
 
-#include <cstddef>
-
 namespace NKikimr::NSharedCache {
-
-void AdviseHugePages(void* pointer, std::size_t size) noexcept;
 
 class TSpaceMapping : TMoveOnly {
 public:

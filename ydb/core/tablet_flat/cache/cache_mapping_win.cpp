@@ -8,8 +8,6 @@
 
 namespace NKikimr::NSharedCache {
 
-void AdviseHugePages(void*, std::size_t) noexcept {}
-
 class TSpaceMapping::TImpl {
 public:
     ~TImpl() {

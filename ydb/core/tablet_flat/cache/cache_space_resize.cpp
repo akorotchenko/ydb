@@ -374,7 +374,6 @@ bool TCacheSpace::PrepareMappings(TTransition& transition, TPrepareHook hook) no
     if (!prepared || !prepare(ESpaceMap::Free, FreeMapping_, view.FreeSlotBytes, view.FreeSlots)) {
         return false;
     }
-    AdviseHugePages(view.Buckets, view.BucketsBytes);
     return true;
 }
 

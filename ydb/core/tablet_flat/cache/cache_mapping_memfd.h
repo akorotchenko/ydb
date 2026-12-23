@@ -7,14 +7,6 @@
 
 namespace NKikimr::NSharedCache::NMemfdMapping {
 
-#if defined(MADV_HUGEPAGE)
-inline void AdviseHugePages(void* pointer, std::size_t size) noexcept {
-    static_cast<void>(::madvise(pointer, size, MADV_HUGEPAGE));
-}
-#else
-inline void AdviseHugePages(void*, std::size_t) noexcept {}
-#endif
-
 struct TRegion {
     void* Pointer = nullptr;
     size_t Size = 0;
@@ -27,7 +19,13 @@ inline TRegion MapSharedMemoryFile(int fd, size_t size) noexcept {
     constexpr int flags = MAP_SHARED;
 #endif
     void* pointer = mmap(nullptr, size, PROT_READ | PROT_WRITE, flags, fd, 0);
-    return pointer == MAP_FAILED ? TRegion{} : TRegion{ pointer, size };
+    if (pointer == MAP_FAILED) {
+        return {};
+    }
+#if defined(MADV_HUGEPAGE)
+    static_cast<void>(::madvise(pointer, size, MADV_HUGEPAGE));
+#endif
+    return { pointer, size };
 }
 
 inline bool Unmap(TRegion region) noexcept {

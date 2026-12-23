@@ -310,7 +310,6 @@ bool TCacheSpace::Initialize(
     if (!BucketsMapping_) {
         return false;
     }
-    AdviseHugePages(view->Buckets, view->BucketsBytes);
     FreeMapping_ = TSpaceMapping::Create(view->FreeSlotBytes, reservedSlotsBytes, view->FreeSlots);
     if (!FreeMapping_) {
         return false;
