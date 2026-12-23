@@ -91,7 +91,7 @@ struct TPageRef;
 
         // Lexical scopes reuse the outer read operation and end before waiting for pages
         [[nodiscard]] TReadScope BeginOpBatch() noexcept {
-            return TReadScope(DoBeginOpBatch() ? this : nullptr);
+            return TReadScope(!OpBatch_ && DoBeginOpBatch() ? this : nullptr);
         }
 
         // Restart an active batch while its RAII scope keeps ownership of cleanup

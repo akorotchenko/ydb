@@ -2510,7 +2510,11 @@ void TExecutor::ExecuteTransaction(TSeat* seat, ITransactionPages& pages, TTrans
     LWTRACK(TransactionExecuteBegin, seat->Self->Orbit, seat->UniqID);
 
     txc.StartExecutionSpan();
-    const bool done = seat->Self->Execute(txc, OwnerCtx());
+    bool done;
+    {
+        auto readScope = pages.BeginOpBatch();
+        done = seat->Self->Execute(txc, OwnerCtx());
+    }
     txc.FinishExecutionSpan();
 
     LWTRACK(TransactionExecuteEnd, seat->Self->Orbit, seat->UniqID, done);
