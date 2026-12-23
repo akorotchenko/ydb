@@ -279,6 +279,7 @@ Y_UNIT_TEST_SUITE_F(TPageReadEnv, NTable::NTest::TTableCacheTest) {
                 for (ui32 index : { 2, 0, 1, 2, 0 }) {
                     UNIT_ASSERT(!pages.TryGetPage(f.Part.Get(), f.Locations[index], {}));
                 }
+                UNIT_ASSERT(!f.Backend->AdoptLoadedPages(*f.Seat, nullptr));
                 const ui64 bytes = f.Locations[0].Size + f.Locations[1].Size + f.Locations[2].Size;
                 UNIT_ASSERT_VALUES_EQUAL(pages.GetStats().ToLoadPages, 3);
                 UNIT_ASSERT_VALUES_EQUAL(pages.GetStats().ToLoadBytes, bytes);

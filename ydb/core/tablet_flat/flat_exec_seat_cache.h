@@ -10,27 +10,51 @@ namespace NKikimr::NTabletFlatExecutor {
 struct TCacheSeat final : public TSeat {
     using TSeat::TSeat;
 
-    using TPageKey = std::pair<NSharedCache::TCollectionCacheItem, NTable::NPage::TPageOffset>;
+    using TPinnedPageMap = THashMap<NTable::NPage::TPageOffset, TCachePageRef>;
 
-    struct TPageProbe {
-        NSharedCache::TCollectionCacheItem first;
-        NTable::NPage::TPageOffset second;
-        ui32 Hash;
+    TPinnedPageMap& GetPinnedCollection(NSharedCache::TCollectionCacheItem item) {
+        if (!LastPinnedCollection || LastPinnedCollection->first != item) {
+            LastPinnedCollection = &*Pinned.try_emplace(item).first;
+        }
+        return LastPinnedCollection->second;
+    }
+
+    const auto& GetPinnedPages() const noexcept {
+        return Pinned;
+    }
+
+    bool HasPins() const noexcept {
+        for (const auto& entry : Pinned) {
+            if (!entry.second.empty()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void ClearPins() {
+        LastPinnedCollection = nullptr;
+        auto* cache = TCache::TryGet();
+        Pinned.clear_with([cache](auto& collection) noexcept {
+            collection.second.clear_with([cache](auto& page) noexcept {
+                page.second.Drop(cache);
+            });
+        });
+    }
+
+private:
+    struct TCollectionHash {
+        size_t operator()(NSharedCache::TCollectionCacheItem item) const noexcept {
+            return ::THash<ui64>()(item.Raw());
+        }
     };
 
-    struct TPageKeyHash {
-        size_t operator()(const TPageKey& key) const noexcept {
-            return HashPageKey(key.first, static_cast<ui64>(key.second));
-        }
+    using TPinnedCollections =
+        THashMap<NSharedCache::TCollectionCacheItem, TPinnedPageMap, TCollectionHash>;
 
-        size_t operator()(const TPageProbe& probe) const noexcept {
-            return probe.Hash;
-        }
-    };
-
-    using TPinMap = THashMap<TPageKey, TCachePageRef, TPageKeyHash>;
-
-    TPinMap Pinned;
+    TPinnedCollections Pinned;
+    // THashMap keeps node addresses stable across rehashes
+    TPinnedCollections::value_type* LastPinnedCollection = nullptr;
 };
 
 } // namespace NKikimr::NTabletFlatExecutor

@@ -612,6 +612,7 @@ Y_UNIT_TEST_SUITE_F(TPageReadScope, ::NKikimr::NTable::NTest::TTableCacheTest) {
             1, TAutoPtr<NTabletFlatExecutor::ITransaction>(new TReadTransaction));
         NTabletFlatExecutor::TPageCollectionReadEnv cacheEnv(seat);
         IPages& env = cacheEnv;
+        const auto collectionItem = stored.PageCollections.front().CacheItem();
         const TSharedData* retained = nullptr;
         {
             auto scope = env.BeginOpBatch();
@@ -630,22 +631,19 @@ Y_UNIT_TEST_SUITE_F(TPageReadScope, ::NKikimr::NTable::NTest::TTableCacheTest) {
                 UNIT_ASSERT_VALUES_EQUAL(ActiveReadOperations(), 1);
             }
             UNIT_ASSERT_VALUES_EQUAL(ActiveReadOperations(), 1);
-            UNIT_ASSERT_VALUES_EQUAL(seat.Pinned.size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(seat.GetPinnedPages().at(collectionItem).size(), 1);
             UNIT_ASSERT_VALUES_EQUAL(cacheEnv.GetStats().NewlyPinnedPages, 1);
             UNIT_ASSERT_VALUES_EQUAL(cacheEnv.GetStats().NewlyPinnedBytes, original->size());
         }
         UNIT_ASSERT_VALUES_EQUAL(ActiveReadOperations(), 0);
         UNIT_ASSERT(retained->data() == original->data());
         UNIT_ASSERT(
-            seat.Pinned
-                .at(NTabletFlatExecutor::TCacheSeat::TPageKey{
-                    stored.PageCollections.front().CacheItem(), location.Offset })
-                .GetCollectionId()
+            seat.GetPinnedPages().at(collectionItem).at(location.Offset).GetCollectionId()
             == stored.PageCollections.front()->Id());
         retained = env.TryGetPage(&stored, location, {});
         UNIT_ASSERT(retained);
         UNIT_ASSERT_VALUES_EQUAL(ActiveReadOperations(), 0);
-        UNIT_ASSERT_VALUES_EQUAL(seat.Pinned.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(seat.GetPinnedPages().at(collectionItem).size(), 1);
         UNIT_ASSERT_VALUES_EQUAL(cacheEnv.GetStats().NewlyPinnedPages, 1);
 
         const auto missing = IndexTools::GetLastPageLocation(part, {});

@@ -74,32 +74,22 @@ namespace NTabletFlatExecutor {
             NTable::TPageOffset offset,
             TPageCollection* pageCollection,
             TEnv& env,
-            TResolveLocation&& resolveLocation)
-        {
-            return TryGetPage(
-                offset, pageCollection, env, std::forward<TResolveLocation>(resolveLocation),
-                HashPageKey(pageCollection->CacheItem, static_cast<ui64>(offset)));
-        }
-
-        template <class TEnv, class TResolveLocation>
-        const TSharedData* TryGetPage(
-            NTable::TPageOffset offset,
-            TPageCollection* pageCollection,
-            TEnv& env,
             TResolveLocation&& resolveLocation,
-            ui32 hash)
+            std::optional<ui32> hash = std::nullopt)
         {
-            const TCacheSeat::TPageProbe probe{ pageCollection->CacheItem, offset, hash };
-            TCacheSeat::TPinMap::insert_ctx insertCtx = nullptr;
-            if (const auto pinned = Seat.Pinned.find(probe, insertCtx);
-                pinned != Seat.Pinned.end())
+            const auto item = pageCollection->CacheItem;
+            auto& pinnedPages = Seat.GetPinnedCollection(item);
+            TCacheSeat::TPinnedPageMap::insert_ctx insertCtx = nullptr;
+            if (const auto pinned = pinnedPages.find(offset, insertCtx);
+                pinned != pinnedPages.end())
             {
                 return &pinned->second.GetData(Cache);
             }
 
             auto readScope = env.BeginOpBatch();
+            const ui32 pageHash = hash ? *hash : HashPageKey(item, static_cast<ui64>(offset));
             auto sharedBody = OpBatch_->ProcessPage([&](auto& cacheOp) {
-                return pageCollection->TryGetPage(cacheOp, offset, probe.Hash);
+                return pageCollection->TryGetPage(cacheOp, offset, pageHash);
             });
 
             if (!sharedBody) {
@@ -107,9 +97,8 @@ namespace NTabletFlatExecutor {
                 return nullptr;
             }
 
-            const auto pinned = Seat.Pinned.emplace_direct(
-                insertCtx, TCacheSeat::TPageKey{ probe.first, probe.second },
-                std::move(sharedBody));
+            const auto pinned =
+                pinnedPages.emplace_direct(insertCtx, offset, std::move(sharedBody));
             const auto& page = pinned->second;
             const auto& data = page.GetData(Cache);
 

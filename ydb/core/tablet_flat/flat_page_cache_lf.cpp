@@ -234,14 +234,11 @@ public:
         if (event) {
             auto& result = *CheckedCast<NSharedCache::TEvResult*>(event);
             for (auto& loaded : result.Pages) {
-                const TCacheSeat::TPageKey key{
-                    loaded.Page.GetCollectionItem(),
-                    loaded.Page.GetOffset(),
-                };
-                cacheSeat.Pinned.emplace(key, std::move(loaded.Page));
+                auto& pinned = cacheSeat.GetPinnedCollection(loaded.Page.GetCollectionItem());
+                pinned.emplace(loaded.Page.GetOffset(), std::move(loaded.Page));
             }
         }
-        return !cacheSeat.Pinned.empty();
+        return cacheSeat.HasPins();
     }
 
     TPageRequests PreparePageRequests(
@@ -250,10 +247,12 @@ public:
         NPageCollection::TPagesWaitPad& waitPad) const override
     {
         const auto& cacheSeat = *CheckedCast<const TCacheSeat*>(&seat);
-        for (const auto& [key, page] : cacheSeat.Pinned) {
-            waitPad.WorkingSetPages[page.GetCollectionId()].push_back(page.GetLocation());
-            if (!page.IsSticky()) {
-                waitPad.WorkingSetBytes += page.size() + TSharedData::OverheadSize;
+        for (const auto& [item, pinned] : cacheSeat.GetPinnedPages()) {
+            for (const auto& [offset, page] : pinned) {
+                waitPad.WorkingSetPages[page.GetCollectionId()].push_back(page.GetLocation());
+                if (!page.IsSticky()) {
+                    waitPad.WorkingSetBytes += page.size() + TSharedData::OverheadSize;
+                }
             }
         }
         waitPad.HasPinnedPages.store(!waitPad.WorkingSetPages.empty(), std::memory_order_release);
@@ -294,11 +293,7 @@ public:
     }
 
     void ReleasePins(TSeat& seat) override {
-        auto& pinned = CheckedCast<TCacheSeat*>(&seat)->Pinned;
-        auto* cache = TCache::TryGet();
-        pinned.clear_with([cache](auto& entry) noexcept {
-            entry.second.Drop(cache);
-        });
+        CheckedCast<TCacheSeat*>(&seat)->ClearPins();
     }
 
 private:
