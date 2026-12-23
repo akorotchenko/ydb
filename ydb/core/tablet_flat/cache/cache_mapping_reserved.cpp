@@ -9,6 +9,8 @@
 
 namespace NKikimr::NSharedCache {
 
+void AdviseHugePages(void*, std::size_t) noexcept {}
+
 class TSpaceMapping::TImpl {
 public:
     bool Allocate(size_t currentSize, size_t reservedSize, void*& pointer) noexcept {

@@ -1,10 +1,19 @@
 #pragma once
 
+#include <cstddef>
 #include <sys/mman.h>
 
 #include <util/system/madvise.h>
 
 namespace NKikimr::NSharedCache::NMemfdMapping {
+
+#if defined(MADV_HUGEPAGE)
+inline void AdviseHugePages(void* pointer, std::size_t size) noexcept {
+    static_cast<void>(::madvise(pointer, size, MADV_HUGEPAGE));
+}
+#else
+inline void AdviseHugePages(void*, std::size_t) noexcept {}
+#endif
 
 struct TRegion {
     void* Pointer = nullptr;

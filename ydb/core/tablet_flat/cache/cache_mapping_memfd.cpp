@@ -8,6 +8,10 @@
 
 namespace NKikimr::NSharedCache {
 
+void AdviseHugePages(void* pointer, std::size_t size) noexcept {
+    NMemfdMapping::AdviseHugePages(pointer, size);
+}
+
 class TSpaceMapping::TImpl {
 public:
     explicit TImpl(EAddressMode addressMode)
