@@ -1608,25 +1608,26 @@ public:
     template <class TAction>
     Y_FORCE_INLINE auto ProcessPage(TAction&& action);
 
-    Y_FORCE_INLINE ui32 PrefetchBucket(
-        TCollectionCacheItem collection, ui64 offset) const noexcept
+    Y_FORCE_INLINE void PrefetchHandleAndBucket(
+        std::optional<ui32> handleHash,
+        std::optional<ui32> bucketHash) const noexcept
     {
-        const auto hash = HashPageKey(collection, offset);
-        const auto bucket = hash & Operation_->EntrySpaceState().BucketMask();
-        Y_PREFETCH_READ(Operation_->Buckets() + bucket, 3);
-        return hash;
-    }
-
-    Y_FORCE_INLINE void PrefetchHandle(ui32 hash) const noexcept {
-        const auto bucket = hash & Operation_->EntrySpaceState().BucketMask();
+        const auto mask = Operation_->EntrySpaceState().BucketMask();
+        const auto* buckets = Operation_->Buckets();
+        if (bucketHash) {
+            Y_PREFETCH_READ(buckets + (*bucketHash & mask), 3);
+        }
+        if (!handleHash) {
+            return;
+        }
         const auto item =
-            TCacheItem::FromRaw(Operation_->Buckets()[bucket].load(std::memory_order_relaxed));
+            TCacheItem::FromRaw(buckets[*handleHash & mask].load(std::memory_order_relaxed));
         if (Operation_->Contains(item)) {
             Y_PREFETCH_READ(Operation_->Handles() + item.Index(), 3);
         }
     }
 
-    Y_FORCE_INLINE std::optional<ui32> PrefetchBucketById(
+    Y_FORCE_INLINE std::optional<ui32> PageHashById(
         const TCacheCollectionRefImpl<TTraits>& collection,
         NTable::NPage::TPageId pageId) const noexcept
     {
@@ -1637,7 +1638,7 @@ public:
             return std::nullopt;
         }
         const auto offset = descriptor.GetPageOffsetAndType(pageId).first;
-        return PrefetchBucket(collection.CacheItem(), static_cast<ui64>(offset));
+        return HashPageKey(collection.CacheItem(), static_cast<ui64>(offset));
     }
 
     Y_FORCE_INLINE void Restart() noexcept;
