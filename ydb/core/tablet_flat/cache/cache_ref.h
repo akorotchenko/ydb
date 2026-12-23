@@ -618,9 +618,11 @@ Y_FORCE_INLINE TCollection& TCacheCollectionRefImpl<TTraits>::GetCollection(
 {
     Y_DEBUG_ABORT_UNLESS(Ref_);
     const THandle& handle = cache.Space_->OwnedHandle(Ref_.CacheItem());
-    const THandleState state = THandleState::FromRaw(handle.State.load(std::memory_order_acquire));
-    Y_DEBUG_ABORT_UNLESS(
-        Ref_.CacheItem().Matches(state) && state.IsCollectionKind() && state.Refs() != 0);
+    Y_DEBUG_ABORT_UNLESS([&] {
+        const THandleState state =
+            THandleState::FromRaw(handle.State.load(std::memory_order_acquire));
+        return Ref_.CacheItem().Matches(state) && state.IsCollectionKind() && state.Refs() != 0;
+    }());
     return *handle.Payload.Collection.Value;
 }
 

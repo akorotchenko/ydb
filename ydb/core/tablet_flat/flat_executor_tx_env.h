@@ -32,10 +32,10 @@ namespace NTabletFlatExecutor {
             return CheckedCast<const NTable::TCachePartStore*>(partStore)->Locate(lob, ref);
         }
 
-        static TPageCollection* GetPageCollection(const NTable::TPartStore* partStore, ui32 slot) {
-            return CheckedCast<const NTable::TCachePartStore*>(partStore)
-                ->PageCollections.at(slot)
-                .Get();
+        TPageCollection* GetPageCollection(const NTable::TPartStore* partStore, ui32 slot) {
+            const auto& ref =
+                CheckedCast<const NTable::TCachePartStore*>(partStore)->PageCollections.at(slot);
+            return ref ? &ref.GetCollection(Cache) : nullptr;
         }
 
         static const TLogoBlobID& GetCollectionId(const TPageCollection* pageCollection) noexcept {
