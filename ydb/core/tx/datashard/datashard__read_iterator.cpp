@@ -234,16 +234,8 @@ private:
 
 class TCellBlockBuilder : public IBlockBuilder {
 public:
-    bool Start(
-        const std::vector<std::pair<TString, NScheme::TTypeInfo>>& columns,
-        ui64 maxRowsInBlock,
-        ui64 maxBytesInBlock,
-        TString& err) override
+    bool Start(const std::vector<std::pair<TString, NScheme::TTypeInfo>>&, ui64, ui64, TString&) override
     {
-        Columns = columns;
-        Y_UNUSED(maxRowsInBlock);
-        Y_UNUSED(maxBytesInBlock);
-        Y_UNUSED(err);
         return true;
     }
 
@@ -269,8 +261,6 @@ public:
 private:
     // Reserve 256 bytes for the private pool chunk header so the first allocation rounds to 8 KiB.
     static constexpr size_t InitialPoolSize = 8 * 1024 - 256;
-
-    std::vector<std::pair<TString, NScheme::TTypeInfo>> Columns;
 
     TOwnedCellVecBatch Batch{std::make_unique<TMemoryPool>(InitialPoolSize)};
     ui64 BytesCount = 0;
@@ -367,14 +357,22 @@ struct TShortTableInfo {
     TUserTable::TCPtr HnswTable;
 };
 
+using TNamedColumns = TVector<std::pair<TString, NScheme::TTypeInfo>>;
+
 std::unique_ptr<IBlockBuilder> CreateBlockBuilder(
-    const TVector<std::pair<TString, NScheme::TTypeInfo>>& columns,
+    size_t columnCount,
+    const TNamedColumns& columns,
     NKikimrDataEvents::EDataFormat format,
     ui64 maxBlockRows, ui64 maxBlockBytes,
     TString& error)
 {
-    if (columns.empty()) {
+    if (!columnCount) {
         return std::make_unique<TRowCountBlockBuilder>();
+    }
+
+    if (format != NKikimrDataEvents::FORMAT_CELLVEC && columns.size() != columnCount) {
+        error = "Wrong columns requested";
+        return nullptr;
     }
 
     std::unique_ptr<IBlockBuilder> blockBuilder;
@@ -403,13 +401,20 @@ std::unique_ptr<IBlockBuilder> CreateBlockBuilder(
     const TShortTableInfo& tableInfo,
     TString& error)
 {
-    auto columns = tableInfo.GetColumnNamesAndTypes(state.Columns);
-    if (columns.empty() && !state.Columns.empty()) {
-        error = "Wrong columns requested";
-        return nullptr;
+    TNamedColumns columns;
+    if (state.Format == NKikimrDataEvents::FORMAT_CELLVEC) {
+        for (auto tag : state.Columns) {
+            if (!tableInfo.Columns.contains(tag)) {
+                error = "Wrong columns requested";
+                return nullptr;
+            }
+        }
+    } else {
+        columns = tableInfo.GetColumnNamesAndTypes(state.Columns);
     }
 
-    return CreateBlockBuilder(columns, state.Format, state.Quota.Rows, state.Quota.Bytes, error);
+    return CreateBlockBuilder(
+        state.Columns.size(), columns, state.Format, state.Quota.Rows, state.Quota.Bytes, error);
 }
 
 std::vector<TRawTypeValue> ToRawTypeValue(
@@ -1871,7 +1876,10 @@ public:
         , TableInfo(std::move(tableInfo))
         , Columns(state.Columns)
         , ColumnTypes(TableInfo.GetColumnTypes(Columns))
-        , ColumnNamesTypes(TableInfo.GetColumnNamesAndTypes(Columns))
+        , ColumnNamesTypes(
+              state.Format == NKikimrDataEvents::FORMAT_CELLVEC
+                  ? TNamedColumns{}
+                  : TableInfo.GetColumnNamesAndTypes(Columns))
         , Format(state.Format)
         , ReadVersion(state.ReadVersion)
         , Ev(std::move(state.Ev))
@@ -1942,7 +1950,11 @@ private:
     EScan Feed(TArrayRef<const TCell> key, const TRow& row) final {
         if (!BlockBuilder) {
             TString error;
-            BlockBuilder = CreateBlockBuilder(ColumnNamesTypes, Format, Max<ui64>(), Max<ui64>(), error);
+            if (ColumnTypes.size() != Columns.size()) {
+                return SendError(Ydb::StatusIds::BAD_REQUEST, "Wrong columns requested");
+            }
+            BlockBuilder = CreateBlockBuilder(
+                Columns.size(), ColumnNamesTypes, Format, Max<ui64>(), Max<ui64>(), error);
             if (!BlockBuilder) {
                 return SendError(Ydb::StatusIds::BAD_REQUEST, error);
             }
@@ -2153,7 +2165,7 @@ private:
     const TShortTableInfo TableInfo;
     const std::vector<NTable::TTag> Columns;
     const TVector<NScheme::TTypeInfo> ColumnTypes;
-    const TVector<std::pair<TString, NScheme::TTypeInfo>> ColumnNamesTypes;
+    const TNamedColumns ColumnNamesTypes;
     const NKikimrDataEvents::EDataFormat Format;
     const TRowVersion ReadVersion;
     const TEvDataShard::TEvRead::TPtr Ev;
