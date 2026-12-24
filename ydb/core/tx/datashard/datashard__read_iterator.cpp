@@ -275,23 +275,43 @@ struct TShortColumnInfo {
     NScheme::TTypeInfo Type;
     TString Name;
 
-    TShortColumnInfo(NTable::TTag tag, NScheme::TTypeInfo type, const TString& name)
+    TShortColumnInfo(NTable::TTag tag, NScheme::TTypeInfo type, TString name)
         : Tag(tag)
         , Type(type)
-        , Name(name)
+        , Name(std::move(name))
     {}
 };
 
 struct TShortTableInfo {
     TShortTableInfo() = default;
 
-    TShortTableInfo(const TUserTable::TCPtr& tableInfo, bool vectorTopK = false) {
+    static TShortTableInfo ForValidatedRead(
+            const TUserTable::TCPtr& tableInfo,
+            const TReadIteratorState& state)
+    {
+        // CheckRequestAndInit validated the ordered projection against this schema version
+        const bool validated =
+            state.Format == NKikimrDataEvents::FORMAT_CELLVEC && state.SchemaVersion != 0;
+        return TShortTableInfo(
+            tableInfo, state.Format, state.Request->Record.HasVectorTopK(),
+            validated && state.Request->Keys.empty() && !state.VectorTopK);
+    }
+
+    TShortTableInfo(
+            const TUserTable::TCPtr& tableInfo,
+            NKikimrDataEvents::EDataFormat format,
+            bool vectorTopK = false,
+            bool skipColumns = false)
+    {
         LocalTid = tableInfo->LocalTid;
-        SchemaVersion = tableInfo->GetTableSchemaVersion();
         KeyColumnTypes = tableInfo->KeyColumnTypes;
         KeyColumnCount = tableInfo->KeyColumnIds.size();
         if (vectorTopK && AppData()->FeatureFlags.GetEnableHnswIndex() && !tableInfo->HnswIndexes.empty()) {
             HnswTable = tableInfo;
+        }
+
+        if (skipColumns) {
+            return;
         }
 
         for (const auto& it: tableInfo->Columns) {
@@ -301,7 +321,11 @@ struct TShortTableInfo {
                 BuildingColumns.emplace(it.first, column.Name);
                 continue;
             }
-            Columns.emplace(it.first, TShortColumnInfo(it.first, column.Type, column.Name));
+            Columns.emplace(
+                it.first,
+                TShortColumnInfo(
+                    it.first, column.Type,
+                    format == NKikimrDataEvents::FORMAT_CELLVEC ? TString{} : column.Name));
         }
     }
 
@@ -349,7 +373,6 @@ struct TShortTableInfo {
     }
 
     ui32 LocalTid = 0;
-    ui64 SchemaVersion = 0;
     size_t KeyColumnCount = 0;
     TVector<NScheme::TTypeInfo> KeyColumnTypes;
     TMap<NTable::TTag, TShortColumnInfo> Columns;
@@ -403,10 +426,12 @@ std::unique_ptr<IBlockBuilder> CreateBlockBuilder(
 {
     TNamedColumns columns;
     if (state.Format == NKikimrDataEvents::FORMAT_CELLVEC) {
-        for (auto tag : state.Columns) {
-            if (!tableInfo.Columns.contains(tag)) {
-                error = "Wrong columns requested";
-                return nullptr;
+        if (!state.SchemaVersion) {
+            for (auto tag : state.Columns) {
+                if (!tableInfo.Columns.contains(tag)) {
+                    error = "Wrong columns requested";
+                    return nullptr;
+                }
             }
         }
     } else {
@@ -2500,7 +2525,7 @@ public:
                 state.ScanId = Self->Executor()->QueueScan(
                     state.ScanLocalTid,
                     new TReadScan(Self->SelfId(), Self->TabletID(),
-                        TShortTableInfo(userTableInfo), state),
+                        TShortTableInfo(userTableInfo, state.Format), state),
                     /* cookie */ 0,
                     scanOptions);
                 state.Request = nullptr;
@@ -2769,7 +2794,7 @@ public:
             Y_ENSURE(it != Self->TableInfos.end());
 
             auto& userTableInfo = it->second;
-            TableInfo = TShortTableInfo(userTableInfo, record.HasVectorTopK());
+            TableInfo = TShortTableInfo(userTableInfo, state.Format, record.HasVectorTopK());
 
             Y_ENSURE(!userTableInfo->IsBackup ||
                 (record.GetHints() & NKikimrTxDataShard::TEvRead::HINT_READ_BACKUP_COPY));
@@ -3192,8 +3217,7 @@ private:
                 return true;
             }
             auto userTableInfo = it->second;
-            TableInfo = TShortTableInfo(userTableInfo, state.Request->Record.HasVectorTopK());
-            auto currentSchemaVersion = TableInfo.SchemaVersion;
+            const auto currentSchemaVersion = userTableInfo->GetTableSchemaVersion();
             if (state.SchemaVersion != currentSchemaVersion) {
                 SetStatusError(
                     Result->Record,
@@ -3204,6 +3228,7 @@ private:
                 return true;
             }
 
+            TableInfo = TShortTableInfo::ForValidatedRead(userTableInfo, state);
             userTableInfo->Stats.AccessTime = TAppData::TimeProvider->Now();
         } else {
             auto schema = txc.DB.GetRowScheme(state.PathId.LocalPathId);
@@ -4042,8 +4067,7 @@ public:
                 return true;
             }
             auto userTableInfo = it->second;
-            TableInfo = TShortTableInfo(userTableInfo, state.Request->Record.HasVectorTopK());
-            auto currentSchemaVersion = TableInfo.SchemaVersion;
+            const auto currentSchemaVersion = userTableInfo->GetTableSchemaVersion();
             if (state.SchemaVersion != currentSchemaVersion) {
                 SetStatusError(
                     Result->Record,
@@ -4055,6 +4079,7 @@ public:
                 return true;
             }
 
+            TableInfo = TShortTableInfo::ForValidatedRead(userTableInfo, state);
             userTableInfo->Stats.AccessTime = TAppData::TimeProvider->Now();
         } else {
             auto schema = txc.DB.GetRowScheme(state.PathId.LocalPathId);
