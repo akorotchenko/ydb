@@ -253,9 +253,8 @@ public:
     size_t Bytes() const override { return BytesCount; }
 
 public:
-    void FlushBatch(TOwnedCellVecBatch & result) {
-        result = std::move(Batch);
-        Batch = TOwnedCellVecBatch(std::make_unique<TMemoryPool>(InitialPoolSize));
+    TOwnedCellVecBatch TakeBatch() && {
+        return std::move(Batch);
     }
 
 private:
@@ -1069,9 +1068,7 @@ public:
             }
             case NKikimrDataEvents::FORMAT_CELLVEC: {
                 auto& cellBuilder = static_cast<TCellBlockBuilder&>(BlockBuilder);
-                TOwnedCellVecBatch batch;
-                cellBuilder.FlushBatch(batch);
-                result.SetBatch(std::move(batch));
+                result.SetBatch(std::move(cellBuilder).TakeBatch());
                 break;
             }
             default: {
@@ -2093,9 +2090,7 @@ private:
                     }
                     case NKikimrDataEvents::FORMAT_CELLVEC: {
                         auto& cellBuilder = static_cast<TCellBlockBuilder&>(*BlockBuilder);
-                        TOwnedCellVecBatch batch;
-                        cellBuilder.FlushBatch(batch);
-                        result->SetBatch(std::move(batch));
+                        result->SetBatch(std::move(cellBuilder).TakeBatch());
                         break;
                     }
                     default: {
