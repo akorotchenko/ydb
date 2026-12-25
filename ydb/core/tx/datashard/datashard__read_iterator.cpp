@@ -569,35 +569,25 @@ public:
         TTransactionContext& txc,
         const TSerializedTableRange& range)
     {
-        bool fromInclusive;
-        bool toInclusive;
-        TSerializedCellVec keyFromCells;
-        TSerializedCellVec keyToCells;
+        const bool reverse = State.Reverse;
+        auto keyFromCells = range.From.GetCells();
+        auto keyToCells = range.To.GetCells();
+        bool fromInclusive = range.FromInclusive;
+        bool toInclusive = range.ToInclusive;
+        TSerializedCellVec resumeKey;
         if (LastProcessedKey) {
-            if (!State.Reverse) {
-                keyFromCells = TSerializedCellVec(LastProcessedKey);
-                fromInclusive = LastProcessedKeyErased;
-
-                keyToCells = range.To;
-                toInclusive = range.ToInclusive;
-            } else {
-                // reverse
-                keyFromCells = range.From;
-                fromInclusive = range.FromInclusive;
-
-                keyToCells = TSerializedCellVec(LastProcessedKey);
+            resumeKey = TSerializedCellVec(LastProcessedKey);
+            if (reverse) {
+                keyToCells = resumeKey.GetCells();
                 toInclusive = LastProcessedKeyErased;
+            } else {
+                keyFromCells = resumeKey.GetCells();
+                fromInclusive = LastProcessedKeyErased;
             }
-        } else {
-            keyFromCells = range.From;
-            fromInclusive = range.FromInclusive;
-
-            keyToCells = range.To;
-            toInclusive = range.ToInclusive;
         }
 
-        const auto keyFrom = ToRawTypeValue(keyFromCells.GetCells(), TableInfo, fromInclusive);
-        const auto keyTo = ToRawTypeValue(keyToCells.GetCells(), TableInfo, !toInclusive);
+        const auto keyFrom = ToRawTypeValue(keyFromCells, TableInfo, fromInclusive);
+        const auto keyTo = ToRawTypeValue(keyToCells, TableInfo, !toInclusive);
 
         // TODO: split range into parts like in read_columns
 
@@ -606,12 +596,9 @@ public:
         iterRange.MaxKey = keyTo;
         iterRange.MinInclusive = fromInclusive;
         iterRange.MaxInclusive = toInclusive;
-        const TTableRange tableRange(
-            keyFromCells.GetCells(), fromInclusive,
-            keyToCells.GetCells(), toInclusive);
-        const bool reverse = State.Reverse;
+        const TTableRange tableRange(keyFromCells, fromInclusive, keyToCells, toInclusive);
 
-        if (TArrayRef<const TCell> cells = (reverse ? keyToCells.GetCells() : keyFromCells.GetCells())) {
+        if (TArrayRef<const TCell> cells = (reverse ? keyToCells : keyFromCells)) {
             if (!fromInclusive || cells.size() >= TableInfo.KeyColumnTypes.size()) {
                 Self->GetKeyAccessSampler()->AddSample(TableId, cells);
             } else {
