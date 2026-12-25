@@ -303,14 +303,15 @@ struct TShortTableInfo {
             bool skipColumns = false)
     {
         LocalTid = tableInfo->LocalTid;
-        KeyColumnTypes = tableInfo->KeyColumnTypes;
         KeyColumnCount = tableInfo->KeyColumnIds.size();
-        if (vectorTopK && AppData()->FeatureFlags.GetEnableHnswIndex() && !tableInfo->HnswIndexes.empty()) {
-            HnswTable = tableInfo;
-        }
-
         if (skipColumns) {
+            UserTable = tableInfo;
             return;
+        }
+        if (vectorTopK && AppData()->FeatureFlags.GetEnableHnswIndex() && !tableInfo->HnswIndexes.empty()) {
+            UserTable = tableInfo;
+        } else {
+            OwnedKeyColumnTypes = tableInfo->KeyColumnTypes;
         }
 
         for (const auto& it: tableInfo->Columns) {
@@ -331,9 +332,9 @@ struct TShortTableInfo {
     TShortTableInfo(ui32 localTid, const NTable::TRowScheme& schema) {
         LocalTid = localTid;
         KeyColumnCount = schema.Keys->Types.size();
-        KeyColumnTypes.reserve(KeyColumnCount);
+        OwnedKeyColumnTypes.reserve(KeyColumnCount);
         for (auto type: schema.Keys->Types) {
-            KeyColumnTypes.push_back(type.ToTypeInfo());
+            OwnedKeyColumnTypes.push_back(type.ToTypeInfo());
         }
 
         // note that we don't have column names here, but
@@ -341,6 +342,10 @@ struct TShortTableInfo {
         for (const auto& col: schema.Cols) {
             Columns.emplace(col.Tag, TShortColumnInfo(col.Tag, col.TypeInfo, ""));
         }
+    }
+
+    const TVector<NScheme::TTypeInfo>& GetKeyColumnTypes() const {
+        return UserTable ? UserTable->KeyColumnTypes : OwnedKeyColumnTypes;
     }
 
     TVector<NScheme::TTypeInfo> GetColumnTypes(const std::vector<NTable::TTag>& tags) const {
@@ -373,10 +378,10 @@ struct TShortTableInfo {
 
     ui32 LocalTid = 0;
     size_t KeyColumnCount = 0;
-    TVector<NScheme::TTypeInfo> KeyColumnTypes;
+    TVector<NScheme::TTypeInfo> OwnedKeyColumnTypes;
     TMap<NTable::TTag, TShortColumnInfo> Columns;
     TMap<NTable::TTag, TString> BuildingColumns;
-    TUserTable::TCPtr HnswTable;
+    TUserTable::TCPtr UserTable;
 };
 
 using TNamedColumns = TVector<std::pair<TString, NScheme::TTypeInfo>>;
@@ -448,15 +453,16 @@ std::vector<TRawTypeValue> ToRawTypeValue(
 {
     std::vector<TRawTypeValue> result;
     result.reserve(keyCells.size());
+    const auto& keyTypes = tableInfo.GetKeyColumnTypes();
 
     for (ui32 i = 0; i < keyCells.size(); ++i) {
-        result.push_back(TRawTypeValue(keyCells[i].AsRef(), tableInfo.KeyColumnTypes[i].GetTypeId()));
+        result.push_back(TRawTypeValue(keyCells[i].AsRef(), keyTypes[i].GetTypeId()));
     }
 
     // note that currently without nulls it is [prefix, +inf, +inf],
     // and with nulls it is  [prefix, null, null]
     if (addNulls)
-        result.resize(tableInfo.KeyColumnTypes.size());
+        result.resize(keyTypes.size());
 
     return result;
 }
@@ -600,11 +606,11 @@ public:
         const TTableRange tableRange(keyFromCells, fromInclusive, keyToCells, toInclusive);
 
         if (TArrayRef<const TCell> cells = (reverse ? keyToCells : keyFromCells)) {
-            if (!fromInclusive || cells.size() >= TableInfo.KeyColumnTypes.size()) {
+            if (!fromInclusive || cells.size() >= TableInfo.GetKeyColumnTypes().size()) {
                 Self->GetKeyAccessSampler()->AddSample(TableId, cells);
             } else {
                 TVector<TCell> extended(cells.begin(), cells.end());
-                extended.resize(TableInfo.KeyColumnTypes.size());
+                extended.resize(TableInfo.GetKeyColumnTypes().size());
                 Self->GetKeyAccessSampler()->AddSample(TableId, extended);
             }
         }
@@ -1185,7 +1191,7 @@ private:
             TSamplingPos& cursor,
             const TSamplingPos& rangeStart)
     {
-        if (CompareSamplingPos(cursor, rangeStart, TableInfo.KeyColumnTypes) == 0) {
+        if (CompareSamplingPos(cursor, rangeStart, TableInfo.GetKeyColumnTypes()) == 0) {
             PendingKey.emplace();
             LastProcessedKeyErased = false;
         } else {
@@ -1218,7 +1224,7 @@ private:
     EReadStatus ReadRangeSampled(TTransactionContext& txc, const TSerializedTableRange& range) {
         ++SampledWorkSinceCheck;
         EnsureSampling(txc);
-        const auto keyTypes = TConstArrayRef<NScheme::TTypeInfo>(TableInfo.KeyColumnTypes);
+        const auto keyTypes = TConstArrayRef<NScheme::TTypeInfo>(TableInfo.GetKeyColumnTypes());
         const TSamplingPos rangeStart = SamplingRangeStart(range);
         const TSamplingPos rangeEnd = SamplingRangeEnd(range);
 
@@ -1401,8 +1407,8 @@ private:
     TReadIteratorVectorTop::THnswCandidates SearchHnswRange(const TTableRange& range) const {
         const auto& topK = *State.VectorTopK;
         TReadIteratorVectorTop::THnswCandidates result{.Version = State.ReadVersion, .QueryIndex = FirstUnprocessedQuery};
-        const auto& keyColumnIds = TableInfo.HnswTable->KeyColumnIds;
-        const auto& keyTypes = TableInfo.KeyColumnTypes;
+        const auto& keyColumnIds = TableInfo.UserTable->KeyColumnIds;
+        const auto& keyTypes = TableInfo.GetKeyColumnTypes();
         TVector<size_t> positions;
         for (ui32 columnIndex : topK.DistinctColumns) {
             const auto tag = State.Columns[columnIndex];
@@ -2879,7 +2885,9 @@ public:
             if (sampling.HasContinuation() && sampling.GetContinuation().HasPendingSelectedUnit()) {
                 NTable::TBounds pending;
                 TString error;
-                if (!ParseSamplingBounds(sampling.GetContinuation().GetPendingSelectedUnit(), pending, error, TableInfo.KeyColumnTypes)) {
+                if (!ParseSamplingBounds(
+                        sampling.GetContinuation().GetPendingSelectedUnit(), pending, error,
+                        TableInfo.GetKeyColumnTypes())) {
                     reject(Ydb::StatusIds::BAD_REQUEST, error);
                     return;
                 }
@@ -2905,7 +2913,7 @@ public:
 
         if (state.PendingSelectedUnit && CompareSamplingPos(
                 SamplingStart(*state.PendingSelectedUnit),
-                SamplingRangeStart(request->Ranges.front()), TableInfo.KeyColumnTypes) > 0)
+                SamplingRangeStart(request->Ranges.front()), TableInfo.GetKeyColumnTypes()) > 0)
         {
             SetStatusError(Result->Record, Ydb::StatusIds::BAD_REQUEST,
                 "Sampling continuation starts after the resume position");
@@ -2995,7 +3003,7 @@ public:
             topState->Limit = topK.GetLimit();
             topState->Target = topK.GetTargetVector();
 
-            if (AppData()->FeatureFlags.GetEnableHnswIndex() && TableInfo.HnswTable) {
+            if (AppData()->FeatureFlags.GetEnableHnswIndex() && TableInfo.UserTable) {
                 const ui32 localTid = TableInfo.LocalTid;
                 const ui32 vectorColumnTag = record.GetColumns(topK.GetColumn());
                 auto requested = topK.GetSettings();
@@ -3004,7 +3012,7 @@ public:
                 }
                 TPathId selected;
                 Ydb::Table::VectorIndexSettings hnswSettings;
-                for (const auto& [id, metadata] : TableInfo.HnswTable->HnswIndexes) {
+                for (const auto& [id, metadata] : TableInfo.UserTable->HnswIndexes) {
                     if (topK.HasHnswIndexId() && id != TPathId::FromProto(topK.GetHnswIndexId())) {
                         continue;
                     }
@@ -3207,7 +3215,7 @@ private:
                         << " (shard# " << Self->TabletID() << " node# " << ctx.SelfID.NodeId() << " state# " << DatashardStateName(Self->State) << ")");
                 return true;
             }
-            auto userTableInfo = it->second;
+            const auto& userTableInfo = it->second;
             const auto currentSchemaVersion = userTableInfo->GetTableSchemaVersion();
             if (state.SchemaVersion != currentSchemaVersion) {
                 SetStatusError(
@@ -3294,7 +3302,7 @@ private:
     void PrepareValidationInfo(const TActorContext&, const TReadIteratorState& state) {
         TTableId tableId(state.PathId.OwnerId, state.PathId.LocalPathId, state.SchemaVersion);
 
-        TVector<NScheme::TTypeInfo> keyTypes;
+        const auto& keyTypes = TableInfo.GetKeyColumnTypes();
 
         TVector<TKeyDesc::TColumnOp> columnOps;
         columnOps.reserve(TableInfo.Columns.size());
@@ -3323,7 +3331,7 @@ private:
                         tableId,
                         range,
                         TKeyDesc::ERowOperation::Read,
-                        TableInfo.KeyColumnTypes,
+                        keyTypes,
                         columnOps,
                         state.Quota.Rows,
                         state.Quota.Bytes,
@@ -3333,7 +3341,7 @@ private:
                         tableId,
                         TTableRange(key.GetCells()),
                         TKeyDesc::ERowOperation::Read,
-                        TableInfo.KeyColumnTypes,
+                        keyTypes,
                         columnOps,
                         state.Quota.Rows,
                         state.Quota.Bytes,
@@ -3355,7 +3363,7 @@ private:
                     tableId,
                     range,
                     TKeyDesc::ERowOperation::Read,
-                    TableInfo.KeyColumnTypes,
+                    keyTypes,
                     columnOps,
                     state.Quota.Rows,
                     state.Quota.Bytes,
@@ -4057,7 +4065,7 @@ public:
                 SendResult(ctx);
                 return true;
             }
-            auto userTableInfo = it->second;
+            const auto& userTableInfo = it->second;
             const auto currentSchemaVersion = userTableInfo->GetTableSchemaVersion();
             if (state.SchemaVersion != currentSchemaVersion) {
                 SetStatusError(
