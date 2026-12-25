@@ -220,7 +220,7 @@ public:
     ui64 SeqNo = 0;
     ui64 LastAckSeqNo = 0;
     ui64 FirstUnprocessedQuery = 0; // must be unsigned
-    TString LastProcessedKey;
+    TSerializedCellVec LastProcessedKey;
     // Inclusive cursor: erased key for ordinary reads, possibly unread row for sampling.
     bool LastProcessedKeyErased = false;
 

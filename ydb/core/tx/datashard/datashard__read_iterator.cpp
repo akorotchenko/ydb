@@ -497,7 +497,8 @@ class TReader {
     std::vector<NScheme::TTypeInfo> ColumnTypes;
 
     ui64 FirstUnprocessedQuery; // must be unsigned
-    TString LastProcessedKey;
+    // Disengaged keeps the committed cursor; an empty vector stages a reset
+    std::optional<TSerializedCellVec> PendingKey;
     bool LastProcessedKeyErased = false;
 
     ui64 RowsRead = 0;
@@ -556,13 +557,16 @@ public:
         , Self(self)
         , TableId(state.PathId.OwnerId, state.PathId.LocalPathId, state.SchemaVersion)
         , FirstUnprocessedQuery(State.FirstUnprocessedQuery)
-        , LastProcessedKey(State.LastProcessedKey)
         , LastProcessedKeyErased(State.LastProcessedKeyErased)
         , UsePrechargeForExtBlobs(Self->GetUsePrechargeForExtBlobs())
         , SamplingPending(state.PendingSelectedUnit)
     {
         GetTimeFast(&StartTime);
         EndTime = StartTime;
+    }
+
+    const TSerializedCellVec& LastProcessedKey() const noexcept {
+        return PendingKey ? *PendingKey : State.LastProcessedKey;
     }
 
     EReadStatus ReadRange(
@@ -574,9 +578,7 @@ public:
         auto keyToCells = range.To.GetCells();
         bool fromInclusive = range.FromInclusive;
         bool toInclusive = range.ToInclusive;
-        TSerializedCellVec resumeKey;
-        if (LastProcessedKey) {
-            resumeKey = TSerializedCellVec(LastProcessedKey);
+        if (const auto& resumeKey = LastProcessedKey()) {
             if (reverse) {
                 keyToCells = resumeKey.GetCells();
                 toInclusive = LastProcessedKeyErased;
@@ -845,7 +847,7 @@ public:
         while (FirstUnprocessedQuery < State.Request->Ranges.size()) {
             if (ReachedTotalRowsLimit()) {
                 FirstUnprocessedQuery = -1;
-                LastProcessedKey.clear();
+                PendingKey.emplace();
                 return true;
             }
 
@@ -870,7 +872,7 @@ public:
                FirstUnprocessedQuery++;
             else
                FirstUnprocessedQuery--;
-            LastProcessedKey.clear();
+            PendingKey.emplace();
         }
 
         return true;
@@ -882,7 +884,7 @@ public:
         while (FirstUnprocessedQuery < State.Request->Keys.size()) {
             if (ReachedTotalRowsLimit()) {
                 FirstUnprocessedQuery = -1;
-                LastProcessedKey.clear();
+                PendingKey.emplace();
                 return true;
             }
 
@@ -905,7 +907,7 @@ public:
                FirstUnprocessedQuery++;
             else
                FirstUnprocessedQuery--;
-            LastProcessedKey.clear();
+            PendingKey.emplace();
         }
 
         return true;
@@ -995,8 +997,9 @@ public:
 
             // note that when LastProcessedKey set then
             // FirstUnprocessedQuery is definitely partially read range
-            if (LastProcessedKey)
-                continuationToken.SetLastProcessedKey(LastProcessedKey);
+            if (const auto& key = LastProcessedKey()) {
+                continuationToken.SetLastProcessedKey(key.GetBuffer());
+            }
 
             if (State.Sampling) {
                 auto* sampling = continuationToken.MutableSampling();
@@ -1095,7 +1098,7 @@ public:
 
     void UpdateState(TReadIteratorState& state, bool sentResult) {
         if (state.FirstUnprocessedQuery == FirstUnprocessedQuery &&
-            state.LastProcessedKey && !LastProcessedKey)
+            state.LastProcessedKey && !LastProcessedKey())
         {
             YDB_LOG_CRIT("DataShard detected unexpected reset of LastProcessedKey",
                 {"tabletId", Self->TabletID()},
@@ -1118,7 +1121,9 @@ public:
 
         state.TotalRows += RowsRead;
         state.FirstUnprocessedQuery = FirstUnprocessedQuery;
-        state.LastProcessedKey = LastProcessedKey;
+        if (PendingKey) {
+            state.LastProcessedKey = std::move(*PendingKey);
+        }
         state.LastProcessedKeyErased = LastProcessedKeyErased;
         if (State.Sampling) {
             state.PendingSelectedUnit = SamplingPending;
@@ -1178,18 +1183,22 @@ private:
         return SamplingCtx->Units->Seek(pos.Key.GetCells(), pos.Before);
     }
 
-    EReadStatus YieldSampled(EReadStatus status, const TSamplingPos& cursor, const TSamplingPos& rangeStart) {
+    EReadStatus YieldSampled(
+            EReadStatus status,
+            TSamplingPos& cursor,
+            const TSamplingPos& rangeStart)
+    {
         if (CompareSamplingPos(cursor, rangeStart, TableInfo.KeyColumnTypes) == 0) {
-            LastProcessedKey.clear();
+            PendingKey.emplace();
             LastProcessedKeyErased = false;
         } else {
-            LastProcessedKey = cursor.Key.GetBuffer();
+            PendingKey.emplace(std::move(cursor.Key));
             LastProcessedKeyErased = cursor.Before;
         }
         // Restart discards this Execute; preserve progress even across empty ranges.
         const bool commit = SamplingProgress || RowsRead > 0
             || FirstUnprocessedQuery != State.FirstUnprocessedQuery
-            || LastProcessedKey != State.LastProcessedKey
+            || LastProcessedKey().GetBuffer() != State.LastProcessedKey.GetBuffer()
             || LastProcessedKeyErased != State.LastProcessedKeyErased;
         if (status == EReadStatus::NeedData && commit) {
             return EReadStatus::NeedContinue;
@@ -1216,8 +1225,8 @@ private:
         const TSamplingPos rangeStart = SamplingRangeStart(range);
         const TSamplingPos rangeEnd = SamplingRangeEnd(range);
 
-        TSamplingPos cursor = LastProcessedKey
-            ? TSamplingPos{TSerializedCellVec(LastProcessedKey), LastProcessedKeyErased}
+        TSamplingPos cursor = LastProcessedKey()
+            ? TSamplingPos{LastProcessedKey(), LastProcessedKeyErased}
             : rangeStart;
         // Each range must Seek: Next would skip a unit that straddles two ranges.
         bool positioned = false;
@@ -1266,7 +1275,7 @@ private:
                     subStart = cursor;
                 }
                 if (CompareSamplingPos(subStart, unitEnd, keyTypes) < 0) {
-                    LastProcessedKey.clear();
+                    PendingKey.emplace();
                     TSerializedTableRange selectedRange;
                     selectedRange.From = subStart.Key;
                     selectedRange.FromInclusive = subStart.Before;
@@ -1274,10 +1283,10 @@ private:
                     // The ordinary read path represents +inf as an inclusive empty key.
                     selectedRange.ToInclusive = !unitEnd.Before;
                     const EReadStatus status = ReadRange(txc, selectedRange);
-                    if (LastProcessedKey) {
-                        const TSamplingPos next{TSerializedCellVec(LastProcessedKey), LastProcessedKeyErased};
+                    if (*PendingKey) {
+                        TSamplingPos next{std::move(*PendingKey), LastProcessedKeyErased};
                         if (CompareSamplingPos(cursor, next, keyTypes) < 0) {
-                            cursor = next;
+                            cursor = std::move(next);
                         }
                     }
                     if (status != EReadStatus::Done) {
@@ -1295,7 +1304,7 @@ private:
                 return YieldSampled(EReadStatus::NeedContinue, cursor, rangeStart);
             }
         }
-        LastProcessedKey.clear();
+        PendingKey.emplace();
         SamplingPending.reset();
         return EReadStatus::Done;
     }
@@ -1522,7 +1531,7 @@ private:
         TTransactionContext& txc)
     {
         // A range that has already started an exact scan continues from its cursor.
-        if (!LastProcessedKey && State.VectorTopK && State.VectorTopK->HnswIndex
+        if (!LastProcessedKey() && State.VectorTopK && State.VectorTopK->HnswIndex
                 && CanUseHnsw(*Self, State, State.VectorTopK->HnswIndexId)
                 && State.VectorTopK->HnswIndex->CanRead(State.ReadVersion)) {
             auto& topK = *State.VectorTopK;
@@ -1563,7 +1572,7 @@ private:
                 // this key to preserve earlier output; ordinary reads restart.
                 precharging = true;
                 if (State.Sampling) {
-                    LastProcessedKey = TSerializedCellVec::Serialize(rowKey.Cells());
+                    PendingKey.emplace(rowKey.Cells());
                     LastProcessedKeyErased = true;
                 }
             }
@@ -1601,12 +1610,12 @@ private:
             }
 
             if (ReachedTotalRowsLimit()) {
-                LastProcessedKey.clear();
+                PendingKey.emplace();
                 return EReadStatus::Done;
             }
 
             if (ShouldStop()) {
-                LastProcessedKey = TSerializedCellVec::Serialize(rowKey.Cells());
+                PendingKey.emplace(rowKey.Cells());
                 LastProcessedKeyErased = false;
                 return EReadStatus::NeedContinue;
             }
@@ -1643,11 +1652,11 @@ private:
         }
 
         if (lastKey && (advanced || iter->Stats.DeletedRowSkips >= 4) && iter->Last() == NTable::EReady::Page) {
-            LastProcessedKey = TSerializedCellVec::Serialize(lastKey);
+            PendingKey.emplace(lastKey);
             LastProcessedKeyErased = iter->GetKeyState() == NTable::ERowOp::Erase;
             advanced = true;
         } else {
-            LastProcessedKey.clear();
+            PendingKey.emplace();
         }
 
         // last iteration to Page or Gone might also have deleted or invisible rows
@@ -4875,7 +4884,7 @@ void TDataShard::CancelReadIterators(Ydb::StatusIds::StatusCode code, const TStr
             NKikimrTxDataShard::TReadContinuationToken token;
             token.SetFirstUnprocessedQuery(state.FirstUnprocessedQuery);
             if (state.LastProcessedKey) {
-                token.SetLastProcessedKey(state.LastProcessedKey);
+                token.SetLastProcessedKey(state.LastProcessedKey.GetBuffer());
             }
             auto* sampling = token.MutableSampling();
             sampling->SetLastProcessedKeyInclusive(state.LastProcessedKeyErased);
