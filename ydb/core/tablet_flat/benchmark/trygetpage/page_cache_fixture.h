@@ -10,6 +10,8 @@ namespace NKikimr::NTabletFlatExecutor::NPageCacheBench {
 constexpr ui32 PageBytes = 8192;
 
 struct TStats {
+    ui64 FirstPassMisses = 0;
+    ui64 TxRetries = 0;
     ui64 Requested = 0;
     ui64 Misses = 0;
     ui64 Loaded = 0;

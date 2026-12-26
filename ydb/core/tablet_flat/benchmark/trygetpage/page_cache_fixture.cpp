@@ -134,8 +134,25 @@ private:
 };
 
 class TTransaction final : public ITransaction {
-    bool Execute(TTransactionContext&, const TActorContext&) override {
-        return true;
+public:
+    const TPartStore* Part = nullptr;
+    ui32 First = 0;
+    ui32 Count = 0;
+    ui32 Misses = 0;
+
+    bool Execute(TTransactionContext& tx, const TActorContext&) override {
+        const auto& descriptor = Part->GetPageCollectionRef(0);
+        auto& env = *tx.DB.GetPagesEnv();
+        Misses = 0;
+        for (ui32 i = 0; i < Count; ++i) {
+            const auto* page = env.TryGetPage(Part, descriptor->GetLocation(First + i), {});
+            if (page) {
+                Y_ENSURE(page->size() == PageBytes);
+            } else {
+                ++Misses;
+            }
+        }
+        return !Misses;
     }
 
     void Complete(const TActorContext&) override {}
@@ -145,25 +162,41 @@ struct TClient {
     THolder<IExecutorPageCache> Backend;
     std::unique_ptr<TSeat> Seat;
     TActorId Sender;
-    TAutoPtr<IEventHandle> Result;
+    TIntrusivePtr<NPageCollection::TPagesWaitPad> WaitPad;
+    ui32 MissingPages = 0;
+    ui64 FirstPassMisses = 0;
+    ui64 TxRetries = 0;
+    bool Done = false;
+    bool RetainPins = false;
+    bool CheckNoPending = false;
     TVector<TIntrusivePtr<TPartStore>> Parts;
     std::unique_ptr<TSeat> Pins;
     TVector<ui64> Buckets;
+
+    TTransaction& Transaction() {
+        return static_cast<TTransaction&>(*Seat->Self);
+    }
 };
 
 class TReceiver final : public TActor<TReceiver> {
 public:
-    explicit TReceiver(TClient& client)
+    TReceiver(TClient& client, TActorId cacheActor, TDatabase& database)
         : TActor(&TReceiver::Receive)
-        , Client(client) {}
+        , Client(client)
+        , CacheActor(cacheActor)
+        , Database(database) {}
 
     void Receive(TAutoPtr<IEventHandle>& event) {
+        if (event->GetTypeRewrite() == TEvents::TEvWakeup::EventType) {
+            Execute();
+            return;
+        }
         switch (Client.Backend->Protocol().EventKind(event->GetTypeRewrite())) {
             case EPageCacheEvent::Updated:
                 Client.Backend->ProcessCacheUpdate(*event->GetBase());
                 break;
             case EPageCacheEvent::Result:
-                Client.Result = event;
+                HandleResult(*event);
                 break;
             default:
                 break;
@@ -171,7 +204,93 @@ public:
     }
 
 private:
+    void Execute() {
+        auto& backend = *Client.Backend;
+        auto& seat = *Client.Seat;
+        auto& tx = Client.Transaction();
+        const auto& ctx = TActivationContext::AsActorContext();
+        backend.WithTransactionPages(
+            Database, seat, [&](ITransactionPages& pages, TTransactionEnv& env) {
+                TTransactionContext txc(
+                    1, 1, 1, Database, env, seat.CurrentTxDataLimit, seat.TaskId,
+                    seat.Self->TxSpan);
+                Database.Begin(1, pages);
+                bool done;
+                {
+                    auto scope = pages.BeginOpBatch();
+                    done = seat.Self->Execute(txc, ctx);
+                }
+                Database.Commit(1, done);
+                if (done) {
+                    if (!Client.RetainPins) {
+                        backend.ReleasePins(seat);
+                    }
+                    seat.Self->Complete(ctx);
+                    Client.Done = true;
+                    return;
+                }
+
+                // All locations in a benchmark subrequest belong to one collection
+                Y_ENSURE(!Client.WaitPad && tx.Misses);
+                Y_ENSURE(tx.Misses == pages.GetStats().ToLoadPages);
+                Client.MissingPages = tx.Misses;
+                Client.FirstPassMisses += tx.Misses;
+                auto& pad = Client.WaitPad;
+                pad = MakeIntrusive<NPageCollection::TPagesWaitPad>();
+                auto requests = backend.PreparePageRequests(seat, pages, *pad);
+                Y_ENSURE(requests.size() == 1);
+                auto& [id, request] = *requests.begin();
+                Y_ENSURE(request.PageCount() == tx.Misses);
+                if (backend.Backend() == EPageCacheBackend::LF) {
+                    Y_ENSURE(
+                        request.Locations.empty(),
+                        "LF fallback locations: " << request.Locations.size());
+                    if (Client.CheckNoPending) {
+                        Y_ENSURE(
+                            request.Pending.empty(),
+                            "LF pending pages: " << request.Pending.size());
+                    }
+                }
+                backend.SendTransactionRequest(
+                    id, std::move(request), pad, {}, [&](THolder<IEventBase> event) {
+                        ++pad->PendingRequests;
+                        Send(CacheActor, event.Release(), 0, ui64(ERequestTypeCookie::Transaction));
+                    });
+                Y_ENSURE(pad->PendingRequests);
+            });
+    }
+
+    void HandleResult(IEventHandle& event) {
+        auto& backend = *Client.Backend;
+        auto& pad = Client.WaitPad;
+        auto& result = *event.GetBase();
+        const auto response = backend.Protocol().ReadResult(result);
+        Y_ENSURE(event.Cookie == ui64(ERequestTypeCookie::Transaction) && response.Cookie == 0);
+        Y_ENSURE(pad && response.WaitPad.Get() == pad.Get() && pad->PendingRequests);
+        Y_ENSURE(response.Kind == EPageCacheResultKind::Pages);
+        Y_ENSURE(
+            response.PageCollection->Label()
+            == Client.Transaction().Part->GetPageCollectionRef(0)->Label());
+        Y_ENSURE(response.PageCount <= Client.MissingPages);
+        Client.MissingPages -= response.PageCount;
+        backend.ProcessLoadedPages(result, {}, [&](EPageResultStatus status) {
+            Y_ENSURE(status == EPageResultStatus::Ready);
+            --pad->PendingRequests;
+            if (backend.AdoptLoadedPages(*Client.Seat, &result)) {
+                pad->HasPinnedPages.store(true, std::memory_order_release);
+            }
+        });
+        if (!pad->PendingRequests) {
+            Y_ENSURE(!Client.MissingPages);
+            ++Client.TxRetries;
+            Execute();
+            pad.Reset();
+        }
+    }
+
     TClient& Client;
+    const TActorId CacheActor;
+    TDatabase& Database;
 };
 
 TPart::TParams PartParams(const NTest::TPartStore& source) {
@@ -237,6 +356,7 @@ public:
         cook.AddN(0u);
         auto source = cook.Finish().Lone();
         InitClient(Loader);
+        Loader.CheckNoPending = Readers.empty();
         for (ui32 i = 0; i < collections; ++i) {
             AddPart(Loader, *source, i + 1, 4 * pages);
         }
@@ -248,10 +368,10 @@ public:
             auto& client = Readers[i];
             InitClient(client);
             AddPart(client, *source, collections + i + 1, HotPages);
+            client.RetainPins = true;
             Request(client, 0, 0, HotPages);
             client.Pins = std::move(client.Seat);
             client.Seat = client.Backend->MakeSeat(2, TAutoPtr<ITransaction>(new TTransaction));
-            client.Result.Reset();
         }
         Loaded = 0;
         FirstLoadBuffer = BufferIndex;
@@ -259,7 +379,6 @@ public:
 
     void Load(ui32 collection, ui32 first, ui32 count) override {
         Request(Loader, collection, first, count);
-        Loader.Result.Reset();
         if (!LockFree) {
             auto& previous = Loader.Buckets[collection];
             const auto buckets = BucketCount(*Loader.Parts[collection]);
@@ -272,6 +391,8 @@ public:
 
     TStats Stats() const override {
         TStats stats;
+        stats.FirstPassMisses = Loader.FirstPassMisses;
+        stats.TxRetries = Loader.TxRetries;
         stats.Loaded = Loaded;
         stats.Requested = RequestedPages->Val();
         stats.Misses = CacheMissPages->Val();
@@ -311,7 +432,8 @@ public:
                 while (!stop.load(std::memory_order_relaxed)) {
                     const auto location =
                         part->GetPageCollectionRef(0)->GetLocation(hits % HotPages);
-                    Y_ENSURE(env.TryGetPage(part.Get(), location, {}));
+                    const auto* page = env.TryGetPage(part.Get(), location, {});
+                    Y_ENSURE(page);
                     client.Backend->ReleasePins(*client.Seat);
                     ++hits;
                 }
@@ -330,7 +452,7 @@ private:
     void InitClient(TClient& client) {
         client.Backend = LockFree ? MakeLFExecutorPageCache() : MakePrivateExecutorPageCache();
         client.Seat = client.Backend->MakeSeat(1, TAutoPtr<ITransaction>(new TTransaction));
-        client.Sender = Runtime.Register(new TReceiver(client));
+        client.Sender = Runtime.Register(new TReceiver(client, CacheActor, LoaderDatabase));
         client.Backend->PrepareRegistration();
     }
 
@@ -399,44 +521,19 @@ private:
     }
 
     void Request(TClient& client, ui32 collection, ui32 first, ui32 count) {
-        const auto& descriptor = client.Parts.at(collection)->GetPageCollectionRef(0);
-        TVector<NPage::TPageLocation> locations;
-        locations.reserve(count);
-        for (ui32 i = 0; i < count; ++i) {
-            locations.push_back(descriptor->GetLocation(first + i));
-        }
-        auto& backend = *client.Backend;
-        Send(
-            client,
-            backend.Protocol()
-                .MakePageRequest(
-                    NBlockIO::EPriority::Fast, descriptor, std::move(locations), ++Cookie)
-                .Release());
+        auto& tx = client.Transaction();
+        tx.Part = client.Parts.at(collection).Get();
+        tx.First = first;
+        tx.Count = count;
+        client.Done = false;
+        Runtime.Send(
+            new IEventHandle(client.Sender, CacheActor, new TEvents::TEvWakeup()), 0, true);
         TDispatchOptions options;
         options.CustomFinalCondition = [&] {
-            return bool(client.Result);
+            return client.Done;
         };
         Runtime.DispatchEvents(options);
-        Y_ENSURE(client.Result);
-        auto* result = client.Result->GetBase();
-        const auto response = backend.Protocol().ReadResult(*result);
-        Y_ENSURE(response.Cookie == Cookie && response.PageCount == count);
-        backend.ProcessLoadedPages(*result, {}, [&](EPageResultStatus status) {
-            Y_ENSURE(status == EPageResultStatus::Ready);
-            Y_ENSURE(backend.AdoptLoadedPages(*client.Seat, result));
-        });
-        if (&client == &Loader) {
-            backend.WithTransactionPages(
-                LoaderDatabase, *client.Seat, [&](ITransactionPages& env, TTransactionEnv&) {
-                    const auto& part = client.Parts[collection];
-                    for (ui32 i = 0; i < count; ++i) {
-                        const auto* page =
-                            env.TryGetPage(part.Get(), descriptor->GetLocation(first + i), {});
-                        Y_ENSURE(page && page->size() == PageBytes);
-                    }
-                });
-            backend.ReleasePins(*client.Seat);
-        }
+        Y_ENSURE(client.Done && !client.WaitPad);
     }
 
     const bool LockFree;
@@ -454,7 +551,6 @@ private:
     NMonitoring::TDynamicCounters::TCounterPtr CacheMissPages;
     NMonitoring::TDynamicCounters::TCounterPtr Active;
     NMonitoring::TDynamicCounters::TCounterPtr Passive;
-    ui64 Cookie = 0;
     ui64 Loaded = 0;
     ui64 GrowingRequests = 0;
 };

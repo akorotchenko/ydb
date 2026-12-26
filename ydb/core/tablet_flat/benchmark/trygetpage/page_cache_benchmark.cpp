@@ -2,6 +2,7 @@
 
 #include <benchmark/benchmark.h>
 
+#include <util/string/builder.h>
 #include <util/system/rusage.h>
 
 #ifdef __linux__
@@ -150,18 +151,36 @@ void Measure(benchmark::State& state, bool fill, ui32 readers) {
     }
 
     const auto after = fixture->Stats();
+    const ui64 firstPassMisses = after.FirstPassMisses - before.FirstPassMisses;
+    const ui64 retries = after.TxRetries - before.TxRetries;
     const ui64 admitted = after.Loaded - before.Loaded;
     const ui64 evicted = after.Evicted - before.Evicted;
     const ui64 hits = std::accumulate(reads.begin(), reads.end(), ui64{ 0 });
-    if (after.Requested - before.Requested != requested
+    if (firstPassMisses > requested
+        || after.Requested - before.Requested != firstPassMisses
+        || admitted > firstPassMisses
+        || !retries
+        || retries > firstPassMisses
         || after.Misses - before.Misses != admitted
         || !admitted
         || (fill && (evicted || admitted != requested))
         || (!fill && !evicted)
         || std::find(reads.begin(), reads.end(), ui64{ 0 }) != reads.end())
     {
-        state.SkipWithError(
-            "Unexpected page admissions, eviction accounting or reader progress");
+        const auto progressing = std::count_if(reads.begin(), reads.end(), [](ui64 count) {
+            return count > 0;
+        });
+        const TString message = TStringBuilder()
+            << "Cache validation failed: requested=" << requested
+            << " sent=" << after.Requested - before.Requested
+            << " first_pass_misses=" << firstPassMisses
+            << " admitted=" << admitted
+            << " shared_misses=" << after.Misses - before.Misses
+            << " evicted=" << evicted
+            << " retries=" << retries
+            << " readers_progressed=" << progressing << "/" << readers
+            << " reads=" << hits;
+        state.SkipWithError(message.c_str());
         return;
     }
 
@@ -172,8 +191,11 @@ void Measure(benchmark::State& state, bool fill, ui32 readers) {
         counters["instructions_per_page"] = double(instructionCount) / admitted;
         counters["cycles_per_page"] = double(cycleCount) / admitted;
     }
+    counters["first_pass_misses"] = firstPassMisses;
+    counters["tx_retries"] = retries;
     counters["admitted"] = admitted;
-    counters["loader_hit_rate"] = double(requested - admitted) / requested;
+    counters["loader_hit_rate"] = double(requested - firstPassMisses) / requested;
+    counters["shared_hits"] = firstPassMisses - admitted;
     counters["evicted"] = evicted;
     counters["resident"] = after.Resident;
     counters["ns_per_requested_page"] = seconds * 1e9 / requested;
