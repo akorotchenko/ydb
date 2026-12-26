@@ -9,6 +9,7 @@
 #include <ydb/library/actors/util/shared_data.h>
 
 #include <util/generic/deque.h>
+#include <util/generic/function_ref.h>
 #include <util/generic/hash_set.h>
 #include <util/generic/set.h>
 
@@ -657,6 +658,23 @@ private:
     std::atomic<TPageFetchWaiter*> Next_{ nullptr };
 };
 
+class TPageRequestCompletion;
+
+// The slot lives in its completion's fixed array. Only an adopted fetch pins the owner
+struct TPageRequestSlot {
+    std::atomic<ui64> Ready;
+    TPageRequestCompletion* Owner;
+
+    void Ref() const noexcept;
+    void UnRef() const noexcept;
+    bool IsActive() const noexcept;
+    void Visit(TFunctionRef<void(const TPageFetchWaiter&)> visitor) const noexcept;
+    void Complete(TSpaceOperation* spaceOp, TPageCacheItem page, EPageFetchCompletion status)
+        const noexcept;
+};
+
+static_assert(sizeof(TPageRequestSlot) == 16);
+
 class TPageFetchState : public TThrRefBase {
 public:
     explicit TPageFetchState(TPageCacheItem page = {}) noexcept
@@ -739,6 +757,7 @@ private:
 private:
     TInMemoryReservation InMemoryReservation_;
     const TPageCacheItem Page_;
+    TIntrusivePtr<TPageRequestSlot> Primary_;
     std::atomic<TPageFetchWaiter*> Waiters_{ nullptr };
     std::atomic<EPageFetchCompletion> Completion_{ EPageFetchCompletion::Pending };
     // Cleared permanently when an ordinary requester acquires the pending page
@@ -780,6 +799,11 @@ public:
         requires std::is_pointer_v<T>
     {
         return load();
+    }
+
+    bool PublishIfEmpty(T& expected, T value) noexcept {
+        return std::atomic_ref<T>(Value_).compare_exchange_strong(
+            expected, value, std::memory_order_acq_rel, std::memory_order_acquire);
     }
 
     TCachePayloadWord& operator=(T value) noexcept {
@@ -906,6 +930,9 @@ static_assert(offsetof(THandle, NextInOwner) == 60);
 // Inline implementations
 
 inline TPageFetchState::~TPageFetchState() {
+    if (Primary_) {
+        Primary_->Complete(nullptr, Page_, EPageFetchCompletion::Failed);
+    }
     CloseWaiters([this](TIntrusivePtr<TPageFetchWaiter> waiter) {
         waiter->Complete(nullptr, Page_, EPageFetchCompletion::Failed);
     });
@@ -941,8 +968,9 @@ inline bool TPageFetchState::CloseWaiters(TConsumer&& consumer) noexcept {
 }
 
 inline void TPageFetchState::AbandonWaiters() noexcept {
-    CloseWaiters([](TIntrusivePtr<TPageFetchWaiter>) {
-    });
+    if (CloseWaiters([](TIntrusivePtr<TPageFetchWaiter>) {})) {
+        Primary_.Drop();
+    }
 }
 
 inline bool TPageFetchState::HasActiveWaiters() const noexcept {
@@ -950,6 +978,9 @@ inline bool TPageFetchState::HasActiveWaiters() const noexcept {
     // Subscribers only prepend nodes; existing links remain unchanged until that owner releases its ref.
     TPageFetchWaiter* waiter = Waiters_.load(std::memory_order_acquire);
     Y_DEBUG_ABORT_UNLESS(waiter != Sealed);
+    if (Primary_ && Primary_->IsActive()) {
+        return true;
+    }
     while (waiter) {
         if (waiter->IsActive()) {
             return true;
@@ -964,6 +995,9 @@ inline void TPageFetchState::ForEachActiveWaiter(TVisitor&& visitor) const noexc
     // The fetch owner keeps this list alive even when a visitor cancels a request.
     TPageFetchWaiter* waiter = Waiters_.load(std::memory_order_acquire);
     Y_DEBUG_ABORT_UNLESS(waiter != Sealed);
+    if (Primary_ && Primary_->IsActive()) {
+        Primary_->Visit(visitor);
+    }
     while (waiter) {
         if (waiter->IsActive()) {
             visitor(*waiter);

@@ -521,9 +521,10 @@ void TCache::MakeReadyState(
         const auto before = THandleState::FromRaw(raw);
         Y_DEBUG_ABORT_UNLESS(item.Matches(before) && (before.IsPending() || before.IsCompleting()));
         const bool sticky = before.IsStickyField();
+        const auto mode = pageOwner ? pageOwner->GetCacheMode() : ECacheMode::Regular;
         const bool wantsInMemory = page
             && pageOwner
-            && pageOwner->GetCacheMode() == ECacheMode::TryKeepInMemory
+            && mode == ECacheMode::TryKeepInMemory
             && pageOwner->IsInMemoryEligiblePage(handle.Metadata.Type);
         if (!sticky && wantsInMemory && !inMemory) {
             inMemory = Memory_.TryReserveInMemory(bytes, Eviction_.InMemoryLimit());
@@ -538,7 +539,7 @@ void TCache::MakeReadyState(
             hot = false;
         }
         const bool guaranteed =
-            sticky || !page || !pageOwner || pageOwner->GetCacheMode() == ECacheMode::Sticky;
+            sticky || !page || !pageOwner || mode == ECacheMode::Sticky;
         if (retained && retentionGuaranteed && !guaranteed) {
             // Withdrawing Sticky protection requires ordinary admission before publishing Hot
             Memory_.ReleaseRetainedBytes(bytes);
@@ -595,7 +596,11 @@ void TCache::MakeReadyState(
             inMemory.Reset();
         }
         if (after.IsHot()) {
-            cacheOp.Eviction().RouteHot(after.Tier(), EHotLevel::L1, item);
+            if (initial.IsCompleting()) {
+                cacheOp.Eviction().RoutePublishedHot(item, after.Tier(), EHotLevel::L1);
+            } else {
+                cacheOp.Eviction().RouteHot(after.Tier(), EHotLevel::L1, item);
+            }
         }
         return;
     }
@@ -820,10 +825,12 @@ bool TCache::PrepareCandidate(TSpaceOperation& spaceOp, TPageInsertCandidate& ca
     const EStickyState sticky = stickyCollection       ? EStickyState::Sticky
         : admissionMode == ECacheMode::TryKeepInMemory ? EStickyState::None
                                                        : candidate.Sticky;
+    const bool lazyFetch = candidate.ResolveLocation && admissionMode == ECacheMode::Regular
+        && !candidate.InMemoryReservation;
     cacheOp.InitializePage(
         cacheItem, collection, candidate.Key.Word(1), static_cast<ui16>(candidate.Hash >> 16),
         candidate.Size, candidate.Type, candidate.Crc32, sticky, reserved,
-        candidate.CollectionOwnerHeld);
+        candidate.CollectionOwnerHeld, lazyFetch);
     THandle& initialized = spaceOp.Handles()[cacheItem.Index()];
     const bool wantsInMemory =
         !THandleState::FromRaw(initialized.State.load(std::memory_order_relaxed)).IsStickyField()
@@ -840,8 +847,10 @@ bool TCache::PrepareCandidate(TSpaceOperation& spaceOp, TPageInsertCandidate& ca
             return false;
         }
     }
-    initialized.Payload.PendingPage.Fetch->InMemoryReservation_ =
-        std::move(candidate.InMemoryReservation);
+    if (candidate.InMemoryReservation) {
+        Fetches_.EnsureState(initialized, cacheItem)->InMemoryReservation_ =
+            std::move(candidate.InMemoryReservation);
+    }
     candidate.CacheItem = cacheItem;
     return true;
 }
@@ -933,10 +942,7 @@ ECacheResultStatus TCache::FindOrInsertPage(
             Y_DEBUG_ABORT_UNLESS(
                 cacheItem.Matches(state)
                 && state.IsPageKind()
-                && state.IsPending()
-                && handle.Payload.PendingPage.Fetch
-                && handle.Payload.PendingPage.Fetch->Page().CacheItem() == cacheItem);
-            TPageFetchState* pageFetch = handle.Payload.PendingPage.Fetch;
+                && state.IsPending());
             if (status == ECacheResultStatus::Pending) {
                 TCollection* collection = cacheOp.Collections().PageCollection(handle);
                 if (candidate.Sticky == EStickyState::Sticky
@@ -948,6 +954,16 @@ ECacheResultStatus TCache::FindOrInsertPage(
             if (pending && status == ECacheResultStatus::Pending) {
                 *pending = ref.Take();
                 return status;
+            }
+            auto* pageFetch = handle.Payload.PendingPage.Fetch.load(std::memory_order_acquire);
+            if (!pageFetch && status == ECacheResultStatus::Inserted && candidate.ResolveLocation) {
+                Y_DEBUG_ABORT_UNLESS(pending);
+                fetch = TPageFetchImpl<TTraits>(TPageCacheItem::FromValidated(cacheItem));
+                ref.Disarm();
+                return status;
+            }
+            if (!pageFetch) {
+                pageFetch = Fetches_.EnsureState(handle, cacheItem);
             }
             if (pending) {
                 pageFetch->RetryOnDrop_ = true;

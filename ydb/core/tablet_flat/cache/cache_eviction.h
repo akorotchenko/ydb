@@ -8,6 +8,7 @@
 
 #include <array>
 #include <atomic>
+#include <optional>
 
 namespace NKikimr::NSharedCache {
 
@@ -122,6 +123,15 @@ private:
         TSpaceOperation& spaceOp,
         TCacheItemRefImpl<TTraits>& owner,
         EHotLevel level) noexcept;
+    void RoutePublishedHot(
+        TSpaceOperation& spaceOp,
+        TCacheItem item,
+        std::optional<ECacheTier> tier,
+        EHotLevel level) noexcept;
+    void ReconcileAfterReady(
+        TSpaceOperation& spaceOp,
+        TCacheItemRefImpl<TTraits>& owner,
+        bool preload) noexcept;
     // The caller keeps its owner while Hot retention is removed
     bool TryEvictHot(
         THandle& handle,
@@ -260,6 +270,18 @@ public:
 
     Y_FORCE_INLINE void RouteHot(ECacheTier tier, EHotLevel level, TCacheItem item) noexcept {
         Cache_.Eviction_.RouteHot(SpaceOp_, tier, level, item);
+    }
+
+    Y_FORCE_INLINE void
+    RoutePublishedHot(TCacheItem item, ECacheTier tier, EHotLevel level) noexcept {
+        Cache_.Eviction_.RoutePublishedHot(SpaceOp_, item, tier, level);
+    }
+
+    Y_FORCE_INLINE void ReconcileAfterReady(
+        TCacheItemRefImpl<TTraits>& owner,
+        bool preload) noexcept
+    {
+        Cache_.Eviction_.ReconcileAfterReady(SpaceOp_, owner, preload);
     }
 
     Y_FORCE_INLINE void RouteOwnedHot(TCacheItemRefImpl<TTraits>& owner, EHotLevel level) noexcept {

@@ -2528,6 +2528,78 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
             hit, fetch, pending);
     }
 
+    Y_UNIT_TEST(PrimarySlotCompletesWithFollowerSubscribedBeforeAdoption) {
+        TSharedPageCacheMock sharedCache;
+        auto collection = NTable::NTest::AdmitCollection(TCache::Get(), sharedCache.Collection1);
+        auto completion = MakeIntrusive<TPageRequestCompletion>(TPageRequestCompletionParams{
+            .ActorSystem = sharedCache.Runtime.GetActorSystem(0),
+            .ReplyTo = sharedCache.Sender1,
+            .PageCollection = sharedCache.Collection1,
+            .Pages = { _P(1), _P(1) },
+            .Cookie = 1,
+        });
+        auto& cache = TCache::Get();
+        TPageFetch owner;
+        TCacheItemRef pending;
+        UNIT_ASSERT(
+            AdmitTransactionPage(collection, _P(1), owner, pending)
+            == ECacheResultStatus::Inserted);
+        TPageFetch follower;
+        UNIT_ASSERT(
+            AdmitTransactionPage(collection, _P(1), follower, pending)
+            == ECacheResultStatus::Pending);
+        cache.SubscribePending(std::move(pending), new TRequestPageWaiter(completion, 0));
+        owner.Adopt(completion->Slot(1));
+        UNIT_ASSERT(cache.TryReserveFetchBatch({ &owner, 1 }));
+        {
+            auto op = cache.BeginOperation();
+            UNIT_ASSERT(owner.Dispatch(op));
+        }
+        {
+            auto op = cache.BeginOperation();
+            UNIT_ASSERT(owner.MakeReady(op, TSharedData::Copy(TString(10, 'x'))));
+        }
+        sharedCache.CheckResults({ TFetch{ 1, sharedCache.Collection1, { _P(1), _P(1) } } });
+    }
+
+    Y_UNIT_TEST(CancelledPrimarySlotDrainsAfterPendingFollowerReleases) {
+        TSharedPageCacheMock sharedCache;
+        auto collection = NTable::NTest::AdmitCollection(TCache::Get(), sharedCache.Collection1);
+        auto completion = MakeIntrusive<TPageRequestCompletion>(TPageRequestCompletionParams{
+            .ActorSystem = sharedCache.Runtime.GetActorSystem(0),
+            .ReplyTo = sharedCache.Sender1,
+            .PageCollection = sharedCache.Collection1,
+            .Pages = { _P(0), _P(1) },
+            .Cookie = 1,
+        });
+        TPageFetch owner;
+        TPageFetch follower;
+        TCacheItemRef pending;
+        UNIT_ASSERT(
+            AdmitTransactionPage(collection, _P(1), owner, pending)
+            == ECacheResultStatus::Inserted);
+        UNIT_ASSERT(
+            AdmitTransactionPage(collection, _P(1), follower, pending)
+            == ECacheResultStatus::Pending);
+        owner.Adopt(completion->Slot(1));
+        UNIT_ASSERT(owner.HasActiveWaiters());
+        ui32 visits = 0;
+        owner.ForEachActiveWaiter([&](const TPageFetchWaiter& waiter) {
+            const auto* view = dynamic_cast<const TRequestPageWaiter*>(&waiter);
+            UNIT_ASSERT(view && &view->GetCompletion() == completion.Get());
+            ++visits;
+        });
+        UNIT_ASSERT_VALUES_EQUAL(visits, 1);
+        completion->Cancel();
+        UNIT_ASSERT(!owner.HasActiveWaiters());
+        completion->Complete(0, {}, EPageFetchCompletion::Failed);
+        completion.Drop();
+        owner = {};
+        sharedCache.CheckResults({});
+        pending.Drop();
+        sharedCache.CheckResults({ TFetch{ 1, sharedCache.Collection1, {} } }, NKikimrProto::RACE);
+    }
+
     void CheckTransactionFetchHandoff(bool abandon) {
         TSharedPageCacheMock sharedCache;
         const auto& descriptor = sharedCache.Collection1;

@@ -1262,7 +1262,7 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
         ui64 bytes = 0;
         auto bind = [&] {
             bytes += locations[index].Size;
-            return MakeIntrusive<TRequestPageWaiter>(request.Completion, index++);
+            return index++;
         };
         TVector<TPageFetch> readAhead;
         for (auto& fetch : msg.Fetches) {
@@ -1277,7 +1277,7 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
                     }
                 });
             }
-            fetch.Adopt(bind());
+            fetch.Adopt(request.Completion->Slot(bind()));
             if (promoted) {
                 readAhead.push_back(std::move(fetch));
             }
@@ -1290,7 +1290,8 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
         const bool promote = request.ReadAhead || !QueueForPriority(request.Priority);
         for (auto& pending : msg.Pending) {
             const auto offset = locations[index].Offset;
-            Cache->SubscribePending(std::move(pending), bind());
+            Cache->SubscribePending(
+                std::move(pending), new TRequestPageWaiter(request.Completion, bind()));
             if (promote) {
                 if (auto queued = TakeQueuedPage(request.CollectionId, offset)) {
                     msg.Fetches.push_back(std::move(queued));

@@ -64,6 +64,7 @@ enum class ECacheHookPoint {
     BeforeReadyStatePublication, // Payload is the accounted item before the common ready CAS.
     AfterStickyPageListDetached, // Payload is the owning collection while the detached list is private.
     AfterStickyPageListHeadPublished, // Payload is the owning collection after its retained list is published.
+    BeforeFetchStateAllocation, // Payload is the pending page
     AfterFetchWaiterSubscribed, // Payload is the pending page while the subscriber still owns its structural ref.
     AfterFetchCompletingClaim, // Payload is the page after the last pending releaser claims exclusive finalization.
     BeforePendingFetchRefRelease, // Pending identity, after State observation and before the completion check

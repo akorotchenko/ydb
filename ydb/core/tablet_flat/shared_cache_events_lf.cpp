@@ -67,7 +67,7 @@ TPageRequestCompletion::TPageRequestCompletion(TPageRequestCompletionParams&& pa
                             : std::move(params.PageCollection))
     , CollectionItem_(params.Collection ? params.Collection.CacheItem() : TCollectionCacheItem{})
     , Locations_(std::move(params.Pages))
-    , ReadyPages_(Locations_.empty() ? nullptr : new std::atomic<ui64>[Locations_.size()])
+    , Slots_(Locations_.empty() ? nullptr : new TPageRequestSlot[Locations_.size()])
     , WaitPad_(std::move(params.WaitPad))
     , Cookie_(params.Cookie)
     , Notify_(params.Notify)
@@ -79,7 +79,8 @@ TPageRequestCompletion::TPageRequestCompletion(TPageRequestCompletionParams&& pa
     Y_DEBUG_ABORT_UNLESS(Locations_.size() <= Max<ui32>());
     Y_DEBUG_ABORT_UNLESS(ActorSystem_ && ReplyTo_ && PageCollection_);
     for (ui32 index = 0; index < Locations_.size(); ++index) {
-        ReadyPages_[index].store(
+        Slots_[index].Owner = this;
+        Slots_[index].Ready.store(
             params.Status == NKikimrProto::OK ? 0 : ClosedPageSlot, std::memory_order_relaxed);
     }
     if (RemainingPages_.load(std::memory_order_relaxed) == 0 || params.Status != NKikimrProto::OK) {
@@ -144,7 +145,7 @@ bool TPageRequestCompletion::PublishPage(ui32 index, TCachePageRef& page) noexce
     // Disarm before publication: a closer may take and destroy this owner as soon as CAS succeeds
     const TCacheItem item = page.TakeItemRef();
     ui64 expected = 0;
-    if (!ReadyPages_[index].compare_exchange_strong(
+    if (!Slots_[index].Ready.compare_exchange_strong(
             expected, item.Raw(), std::memory_order_release, std::memory_order_relaxed))
     {
         page = TCachePageRef::AdoptItemRef(item);
@@ -229,7 +230,7 @@ void TPageRequestCompletion::Apply(TAction action) noexcept {
 void TPageRequestCompletion::ReleasePages() noexcept {
     for (ui32 index = 0; index < Locations_.size(); ++index) {
         const TCacheItem item = TCacheItem::FromRaw(
-            ReadyPages_[index].exchange(ClosedPageSlot, std::memory_order_acq_rel));
+            Slots_[index].Ready.exchange(ClosedPageSlot, std::memory_order_acq_rel));
         if (!item.IsNull()) {
             // No other callback helps this closer, even if reference release reenters Complete
             auto page = TCachePageRef::AdoptItemRef(item);
@@ -279,7 +280,7 @@ THolder<TEvResult> TPageRequestCompletion::TakeResult(ui64 reply) noexcept {
         for (ui32 index = 0; index < Locations_.size(); ++index) {
             const NTable::NPage::TPageLocation& location = Locations_[index];
             const TCacheItem item = TCacheItem::FromRaw(
-                ReadyPages_[index].exchange(ClosedPageSlot, std::memory_order_acq_rel));
+                Slots_[index].Ready.exchange(ClosedPageSlot, std::memory_order_acq_rel));
             Y_DEBUG_ABORT_UNLESS(!item.IsNull());
             result->Pages.emplace_back(
                 location.Offset, location.Size, TCachePageRef::AdoptItemRef(item));
@@ -298,10 +299,29 @@ void TPageRequestCompletion::SendResult(THolder<TEvResult> result) noexcept {
     ActorSystem_->Send(ReplyTo_, result.Release(), 0, EventCookie_);
 }
 
-void TRequestPageWaiter::Complete(
-    TSpaceOperation* spaceOp,
-    TPageCacheItem page,
-    EPageFetchCompletion completion) noexcept
+void TPageRequestSlot::Ref() const noexcept {
+    Owner->Ref();
+}
+
+void TPageRequestSlot::UnRef() const noexcept {
+    Owner->UnRef();
+}
+
+bool TPageRequestSlot::IsActive() const noexcept {
+    return Owner->IsActive();
+}
+
+void TPageRequestSlot::Visit(TFunctionRef<void(const TPageFetchWaiter&)> visitor) const noexcept {
+    TRequestPageWaiter view(Owner, static_cast<ui32>(this - Owner->Slots_.Get()));
+    visitor(view);
+}
+
+void TRequestPageWaiter::CompleteRequestPage(
+        TPageRequestCompletion& request,
+        ui32 index,
+        TSpaceOperation* spaceOp,
+        TPageCacheItem page,
+        EPageFetchCompletion completion) noexcept
 {
     TCachePageRef result;
     if (completion == EPageFetchCompletion::Ready) {
@@ -317,7 +337,24 @@ void TRequestPageWaiter::Complete(
             completion = EPageFetchCompletion::Failed;
         }
     }
-    Completion_->Complete(Index_, std::move(result), completion);
+    request.Complete(index, std::move(result), completion);
+}
+
+void TPageRequestSlot::Complete(
+        TSpaceOperation* spaceOp,
+        TPageCacheItem page,
+        EPageFetchCompletion completion) const noexcept
+{
+    TRequestPageWaiter::CompleteRequestPage(
+        *Owner, static_cast<ui32>(this - Owner->Slots_.Get()), spaceOp, page, completion);
+}
+
+void TRequestPageWaiter::Complete(
+    TSpaceOperation* spaceOp,
+    TPageCacheItem page,
+    EPageFetchCompletion completion) noexcept
+{
+    CompleteRequestPage(*Completion_, Index_, spaceOp, page, completion);
     Completion_.Drop();
 }
 

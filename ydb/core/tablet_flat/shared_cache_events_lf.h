@@ -367,6 +367,11 @@ public:
     explicit TPageRequestCompletion(TPageRequestCompletionParams&& params) noexcept;
     ~TPageRequestCompletion() override;
 
+    TPageRequestSlot& Slot(ui32 index) noexcept {
+        Y_DEBUG_ABORT_UNLESS(index < Locations_.size());
+        return Slots_[index];
+    }
+
     // Cache actor only; bind once before publishing any page waiter
     bool BindCollection(TCacheCollectionConstRef collection) noexcept;
     void Complete(ui32 index, TCachePageRef page, EPageFetchCompletion completion) noexcept;
@@ -448,7 +453,8 @@ private:
     TCollectionCacheItem CollectionItem_;
     TVector<TPageLocation> Locations_;
     // Slots own owned page words until taken or permanently closed; callbacks keep the array alive
-    TArrayHolder<std::atomic<ui64>> ReadyPages_;
+    friend struct TPageRequestSlot;
+    TArrayHolder<TPageRequestSlot> Slots_;
     TIntrusivePtr<NPageCollection::TPagesWaitPad> WaitPad_;
     const ui64 Cookie_;
     const NActors::TActorId Notify_;
@@ -567,6 +573,15 @@ public:
         EPageFetchCompletion completion) noexcept override;
 
 private:
+    friend struct TPageRequestSlot;
+
+    static void CompleteRequestPage(
+        TPageRequestCompletion& request,
+        ui32 index,
+        TSpaceOperation* spaceOp,
+        TPageCacheItem page,
+        EPageFetchCompletion completion) noexcept;
+
     TIntrusivePtr<TPageRequestCompletion> Completion_;
     const ui32 Index_;
 };

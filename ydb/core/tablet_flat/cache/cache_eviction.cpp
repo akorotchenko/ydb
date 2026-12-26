@@ -154,10 +154,34 @@ void TCacheEviction<TTraits>::RouteOwnedHot(
     EHotLevel level) noexcept
 {
     ReconcilePage(spaceOp, owner);
-    const TCacheItem item = owner.CacheItem();
+    RoutePublishedHot(spaceOp, owner.CacheItem(), {}, level);
+}
+
+template <class TTraits>
+void TCacheEviction<TTraits>::ReconcileAfterReady(
+    TSpaceOperation& spaceOp,
+    TCacheItemRefImpl<TTraits>& owner,
+    bool preload) noexcept
+{
+    if (preload ? ReconcilePage(spaceOp, owner) : TouchPage(spaceOp, owner)) {
+        RoutePublishedHot(spaceOp, owner.CacheItem(), {}, EHotLevel::L1);
+    }
+}
+
+template <class TTraits>
+void TCacheEviction<TTraits>::RoutePublishedHot(
+    TSpaceOperation& spaceOp,
+    TCacheItem item,
+    std::optional<ECacheTier> tier,
+    EHotLevel level) noexcept
+{
     const auto state = THandleState::FromRaw(
         spaceOp.Handles()[item.Index()].State.load(std::memory_order_acquire));
-    if (item.Matches(state) && state.IsHot() && state.IsStickyNoneField()) {
+    if (item.Matches(state)
+        && state.IsHot()
+        && state.IsStickyNoneField()
+        && (!tier || state.Tier() == *tier))
+    {
         HotPolicy_.RouteHot(spaceOp, spaceOp.View().Tiers[state.Tier()], level, item);
     }
 }

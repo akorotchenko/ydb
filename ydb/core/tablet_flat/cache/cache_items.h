@@ -151,7 +151,8 @@ private:
         ui32 crc32,
         EStickyState sticky,
         bool reserved,
-        bool collectionOwnerHeld) noexcept;
+        bool collectionOwnerHeld,
+        bool lazyFetch = false) noexcept;
     void InitializeCollection(
         TSpaceOperation& spaceOp,
         TCacheItem cacheItem,
@@ -279,11 +280,12 @@ public:
         ui32 crc32,
         EStickyState sticky,
         bool reserved,
-        bool collectionOwnerHeld) noexcept
+        bool collectionOwnerHeld,
+        bool lazyFetch = false) noexcept
     {
         Cache_.Items_.InitializePage(
             SpaceOp_, cacheItem, collection, offset, hashHigh16, size, type, crc32, sticky,
-            reserved, collectionOwnerHeld);
+            reserved, collectionOwnerHeld, lazyFetch);
     }
 
     Y_FORCE_INLINE void InitializeCollection(
@@ -460,7 +462,9 @@ Y_FORCE_INLINE typename TCacheItems<TTraits>::EAcquireStatus TCacheItems<TTraits
             return EAcquireStatus::Ready;
         }
         if (pending && expected.IsPageKind() && !preload) {
-            handle.Payload.PendingPage.Fetch->Preload_.store(false, std::memory_order_relaxed);
+            if (auto* fetch = handle.Payload.PendingPage.Fetch.load(std::memory_order_acquire)) {
+                fetch->Preload_.store(false, std::memory_order_relaxed);
+            }
         }
         ref = TCacheItemRefImpl<TTraits>(cacheItem);
         return pending ? EAcquireStatus::Pending : EAcquireStatus::Ready;
@@ -530,7 +534,21 @@ Y_FORCE_INLINE TCollection* TCacheItems<TTraits>::ReleaseItem(
             return nullptr;
         }
         if (cacheItem.Matches(expected) && expected.IsPageKind() && expected.IsPending()) {
-            TPageFetchState* fetch = handle->Payload.PendingPage.Fetch;
+            auto* fetch = handle->Payload.PendingPage.Fetch.load(std::memory_order_acquire);
+            // The producer cannot publish a completion without first installing an overflow
+            // state or exclusively claiming Completing. Never decrement the last structural ref
+            if (!fetch && expected.Refs() > 1) {
+                if (handle->State.compare_exchange_weak(
+                        expectedRaw, expected.DecrementRefs().Raw(), std::memory_order_release,
+                        std::memory_order_relaxed))
+                {
+                    return nullptr;
+                }
+                continue;
+            }
+            if (!fetch) {
+                fetch = Cache_.Fetches_.EnsureState(*handle, cacheItem);
+            }
             Y_DEBUG_ABORT_UNLESS(fetch && fetch->Page().CacheItem() == cacheItem);
             TOperationItemRef<TTraits> ownerRef(spaceOp, cacheItem);
             cacheOp.Fetches().Release(ownerRef, *fetch);

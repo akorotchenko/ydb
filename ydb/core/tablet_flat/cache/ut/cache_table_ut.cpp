@@ -8170,20 +8170,62 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->StickyOwnedBytes(), 0);
     }
 
-    Y_UNIT_TEST(LazyPageInsertionFindsInsertPositionOnce) {
+    enum class ELazyFollower {
+        None,
+        DuringRelease,
+        DuringPublication,
+        DelayedSubscriber,
+    };
+
+    void CheckLazyPageInsertion(ELazyFollower follower) {
         TPageAttachmentFixture fixture;
         auto& cache = *fixture.Cache;
         const auto location = MakePageLocation(0);
-        ui32 positions = 0;
+
+        struct TContext {
+            TTestCache& Cache;
+            TCollectionCacheItem Collection;
+            ELazyFollower Follower;
+            TIntrusivePtr<TPageFetchWaiter> Subscriber;
+            ui32 Positions = 0;
+            ui32 Allocations = 0;
+            bool Released = false;
+            bool Completing = false;
+            bool Shared = false;
+        } context{ cache, fixture.Item, follower, {} };
+
         TTestTraits hooks{
-            &positions,
-            [](void* ptr, ECacheHookPoint at, TCacheItem) noexcept {
+            &context,
+            [](void* ptr, ECacheHookPoint at, TCacheItem item) noexcept {
+                auto& ctx = *static_cast<TContext*>(ptr);
                 if (at == ECacheHookPoint::AfterInsertPositionFound) {
-                    ++*static_cast<ui32*>(ptr);
+                    ++ctx.Positions;
+                } else if (
+                    at == ECacheHookPoint::AfterTableLinkCas
+                    && ctx.Follower == ELazyFollower::DuringPublication) {
+                    auto pin = TCacheTestAccess::AcquirePending(
+                        ctx.Cache, TCacheKey::Page(ctx.Collection, 0));
+                    pin.Drop();
+                    ctx.Released = true;
+                } else if (at == ECacheHookPoint::BeforePendingFetchRefRelease && ctx.Subscriber) {
+                    auto waiter = std::move(ctx.Subscriber);
+                    auto pin = TCacheTestAccess::AcquirePending(
+                        ctx.Cache, TCacheKey::Page(ctx.Collection, 0));
+                    ctx.Cache.SubscribePending(std::move(pin), std::move(waiter));
+                } else if (at == ECacheHookPoint::BeforeFetchStateAllocation) {
+                    ++ctx.Allocations;
+                } else if (at == ECacheHookPoint::AfterFetchCompletingClaim) {
+                    auto op = ctx.Cache.BeginOperation();
+                    const auto& payload = op.Handles()[item.Index()].Payload.PendingPage;
+                    ctx.Shared = payload.Fetch.load(std::memory_order_acquire) != nullptr;
+                    ctx.Completing = true;
                 }
             },
         };
         TCacheHookGuard guard(cache, hooks);
+        const bool early = follower == ELazyFollower::DuringPublication;
+        const bool subscribe = follower == ELazyFollower::DelayedSubscriber;
+        const bool shared = follower != ELazyFollower::None;
         TTestCachePageRef hit;
         TTestPageFetch fetch;
         TTestCacheItemRef pending;
@@ -8197,9 +8239,62 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
                 },
                 hit, fetch, pending);
             UNIT_ASSERT(status == ECacheResultStatus::Inserted);
-            UNIT_ASSERT_VALUES_EQUAL(positions, 1);
+            UNIT_ASSERT_VALUES_EQUAL(context.Positions, 1);
+            UNIT_ASSERT_VALUES_EQUAL(context.Released, early);
         }
-        UNIT_ASSERT(FailFetch(fetch));
+        const auto page = fetch.CacheItem();
+        UNIT_ASSERT(cache.TryReserveFetchBatch({ &fetch, 1 }));
+        UNIT_ASSERT(DispatchFetch(fetch));
+        {
+            auto op = cache.BeginOperation();
+            const auto& payload = op.Handles()[page.Index()].Payload.PendingPage;
+            UNIT_ASSERT_VALUES_EQUAL(
+                payload.Fetch.load(std::memory_order_acquire) != nullptr, early);
+        }
+        UNIT_ASSERT_VALUES_EQUAL(context.Allocations, early ? 1u : 0u);
+        TTestCachePageRef result;
+        auto waiter = MakeIntrusive<TAcquiringPageFetchWaiter>(cache, result);
+        if (subscribe) {
+            pending = TCacheTestAccess::AcquirePending(cache, TCacheKey::Page(fixture.Item, 0));
+        }
+        std::atomic<ui32> completed = 0;
+        std::atomic<ui32> ready = 0;
+        std::atomic<ui64> completedItem = 0;
+        if (follower == ELazyFollower::DuringRelease) {
+            context.Subscriber = new TTestPageFetchWaiter(completed, ready, completedItem);
+        }
+        UNIT_ASSERT(MakeFetchReady(fetch, MakePageData(page.Index())));
+        if (follower == ELazyFollower::DuringRelease) {
+            UNIT_ASSERT_VALUES_EQUAL(completed.load(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(ready.load(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(completedItem.load(), page.CacheItem().Raw());
+            UNIT_ASSERT_VALUES_EQUAL(cache.ReservedBytes(), 0);
+        }
+        UNIT_ASSERT_VALUES_EQUAL(context.Allocations, shared ? 1u : 0u);
+        if (subscribe) {
+            UNIT_ASSERT(!context.Completing);
+            cache.SubscribePending(std::move(pending), waiter);
+            UNIT_ASSERT(waiter->Ready() && result.CacheItem() == page);
+        }
+        UNIT_ASSERT(context.Completing);
+        UNIT_ASSERT_VALUES_EQUAL(context.Shared, shared);
+        UNIT_ASSERT_VALUES_EQUAL(context.Allocations, shared ? 1u : 0u);
+    }
+
+    Y_UNIT_TEST(LazyPageInsertionFindsInsertPositionOnce) {
+        CheckLazyPageInsertion(ELazyFollower::None);
+    }
+
+    Y_UNIT_TEST(LazyPageInsertionHandlesPinReleasedDuringPublication) {
+        CheckLazyPageInsertion(ELazyFollower::DuringPublication);
+    }
+
+    Y_UNIT_TEST(LazyPageInsertionDefersReadyForDelayedSubscriber) {
+        CheckLazyPageInsertion(ELazyFollower::DelayedSubscriber);
+    }
+
+    Y_UNIT_TEST(LazyPageInsertionRechecksSubscriberAfterRefCountReturnsToOne) {
+        CheckLazyPageInsertion(ELazyFollower::DuringRelease);
     }
 
     Y_UNIT_TEST(DemandBatchSharesOneLazyInsertionAcrossSubscribers) {

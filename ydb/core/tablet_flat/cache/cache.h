@@ -241,7 +241,7 @@ public:
             TIntrusivePtr<TPageFetchWaiter> waiter) noexcept
     {
         const auto item = pending.CacheItem();
-        TPageFetchState* fetch = Space_->OwnedHandle(item).Payload.PendingPage.Fetch;
+        auto* fetch = Fetches_.EnsureState(Space_->OwnedHandle(item), item);
         Y_ABORT_UNLESS(fetch->Subscribe(std::move(waiter)));
         InvokeHook(ECacheHookPoint::AfterFetchWaiterSubscribed, item);
     }
@@ -1566,11 +1566,12 @@ public: // Cache helpers
         ui32 crc32,
         EStickyState sticky,
         bool reserved = true,
-        bool collectionOwnerHeld = false) noexcept
+        bool collectionOwnerHeld = false,
+        bool lazyFetch = false) noexcept
     {
         Items().InitializePage(
             cacheItem, collection, offset, hashHigh16, size, type, crc32, sticky, reserved,
-            collectionOwnerHeld);
+            collectionOwnerHeld, lazyFetch);
     }
 
     Y_FORCE_INLINE TCachePageRefImpl<TTraits> BuildPageRef(

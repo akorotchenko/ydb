@@ -444,7 +444,8 @@ void TCacheItems<TTraits>::InitializePage(
     ui32 crc32,
     EStickyState sticky,
     bool reserved,
-    bool collectionOwnerHeld) noexcept
+    bool collectionOwnerHeld,
+    bool lazyFetch) noexcept
 {
     auto collectionsOp = Cache_.Collections_.BindOperation(spaceOp);
     TOperationItemRef<TTraits> collectionRef(spaceOp);
@@ -478,9 +479,12 @@ void TCacheItems<TTraits>::InitializePage(
             ECacheHookPoint::AfterPageCollectionStateChecked, owner->CacheItem.CacheItem());
         collectionsOp.AddPageReference(*owner);
     }
-    handle.Payload.PendingPage.Fetch =
-        new TPageFetchState(TPageCacheItem::FromValidated(cacheItem));
-    handle.Payload.PendingPage.Fetch->Ref();
+    if (!lazyFetch) {
+        Cache_.InvokeHook(ECacheHookPoint::BeforeFetchStateAllocation, cacheItem);
+        auto* fetch = new TPageFetchState(TPageCacheItem::FromValidated(cacheItem));
+        fetch->Ref();
+        handle.Payload.PendingPage.Fetch = fetch;
+    }
     handle.Next.store(TCacheItem::Make(claimed.Version(), 0).Raw(), std::memory_order_release);
     handle.NextInOwner.store(0, std::memory_order_relaxed);
     if (sticky == EStickyState::Sticky) {

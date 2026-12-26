@@ -39,6 +39,14 @@ public:
         }
     }
 
+    // A structural reference keeps this pending payload alive through publication
+    TPageFetchState* EnsureState(THandle& handle, TCacheItem item) noexcept;
+    bool CompleteLazy(
+        TOperationItemRef<TTraits>& owner,
+        TIntrusivePtr<TPageRequestSlot> primary,
+        NActors::TSharedData&& data,
+        TCachePendingBuffers* pendingBuffers) noexcept;
+
 private:
     friend class TCachePageFetchesOperation<TTraits>;
 
@@ -70,6 +78,14 @@ private:
         TOperationItemRef<TTraits>& finalizerRef,
         TPageFetchState& fetch,
         bool reserved) noexcept;
+    void FinishReady(
+        TOperationItemRef<TTraits>& finalizerRef,
+        TInMemoryReservation inMemory,
+        bool preload,
+        TIntrusivePtr<TPageRequestSlot> primary,
+        TPageFetchWaiter* waiters,
+        NActors::TSharedData&& data,
+        TCachePendingBuffers pending) noexcept;
     void FinishFailed(
         TOperationItemRef<TTraits>& finalizerRef,
         TPageFetchState& fetch,
@@ -80,7 +96,7 @@ private:
         TSpaceOperation& spaceOp,
         TArrayRef<TPageFetchImpl<TTraits>> pages,
         bool readAhead = false) noexcept;
-    bool Dispatch(TSpaceOperation& spaceOp, TCacheItem cacheItem, TPageFetchState& fetch) noexcept;
+    bool Dispatch(TSpaceOperation& spaceOp, TCacheItem cacheItem, TPageFetchState* fetch) noexcept;
 
 private:
     TCacheImpl<TTraits>& Cache_;
@@ -121,7 +137,7 @@ public:
         return Cache_.Fetches_.TryReserveBatch(SpaceOp_, pages, readAhead);
     }
 
-    Y_FORCE_INLINE bool Dispatch(TCacheItem item, TPageFetchState& fetch) noexcept {
+    Y_FORCE_INLINE bool Dispatch(TCacheItem item, TPageFetchState* fetch) noexcept {
         return Cache_.Fetches_.Dispatch(SpaceOp_, item, fetch);
     }
 
@@ -149,6 +165,8 @@ public:
 
     Y_FORCE_INLINE TPageFetchImpl(TPageFetchImpl&& other) noexcept
         : FetchState_(std::move(other.FetchState_))
+        , Page_(std::exchange(other.Page_, {}))
+        , Primary_(std::move(other.Primary_))
     {}
 
     Y_FORCE_INLINE TPageFetchImpl& operator=(TPageFetchImpl&& other) noexcept;
@@ -158,12 +176,12 @@ public:
     }
 
     explicit operator bool() const noexcept {
-        return bool(FetchState_);
+        return bool(Page_);
     }
 
     Y_FORCE_INLINE TPageCacheItem CacheItem() const noexcept {
-        Y_DEBUG_ABORT_UNLESS(FetchState_);
-        return FetchState_->Page();
+        Y_DEBUG_ABORT_UNLESS(Page_);
+        return Page_;
     }
 
     Y_FORCE_INLINE NTable::NPage::TPageLocation Location() const noexcept;
@@ -172,9 +190,15 @@ public:
         return Location().Size;
     }
 
-    void Adopt(TIntrusivePtr<TPageFetchWaiter> waiter) noexcept {
-        Y_ABORT_UNLESS(FetchState_->Subscribe(std::move(waiter)));
-        FetchState_->RetryOnDrop_ = false;
+    void Adopt(TPageRequestSlot& slot) noexcept {
+        Y_ABORT_UNLESS(Page_ && !Primary_);
+        if (FetchState_) {
+            Y_ABORT_UNLESS(!FetchState_->Primary_ && !FetchState_->Closed());
+            FetchState_->Primary_ = &slot;
+            FetchState_->RetryOnDrop_ = false;
+        } else {
+            Primary_ = &slot;
+        }
     }
 
     bool CancelIfUnused() noexcept {
@@ -182,20 +206,29 @@ public:
             return false;
         }
         // A pending reference may still be in transit to the actor
-        FetchState_->RetryOnDrop_ = true;
+        if (Page_ && (FetchState_ || TCacheImpl<TTraits>::TryGet())) {
+            Materialize().RetryOnDrop_ = true;
+        }
         Drop();
         return true;
     }
 
     Y_FORCE_INLINE bool HasActiveWaiters() const noexcept {
-        return FetchState_ && FetchState_->HasActiveWaiters();
+        if (Primary_ && Primary_->IsActive()) {
+            return true;
+        }
+        const auto* fetch = State();
+        return fetch && fetch->HasActiveWaiters();
     }
 
     Y_FORCE_INLINE void ForEachActiveWaiter(
         TFunctionRef<void(const TPageFetchWaiter&)> visitor) const noexcept
     {
-        if (FetchState_) {
-            FetchState_->ForEachActiveWaiter(visitor);
+        if (Primary_ && Primary_->IsActive()) {
+            Primary_->Visit(visitor);
+        }
+        if (const auto* fetch = State()) {
+            fetch->ForEachActiveWaiter(visitor);
         }
     }
 
@@ -215,12 +248,43 @@ private:
 
     Y_FORCE_INLINE explicit TPageFetchImpl(TPageFetchState* fetch) noexcept
         : FetchState_(fetch)
+        , Page_(fetch->Page())
     {
         Y_DEBUG_ABORT_UNLESS(FetchState_ && FetchState_->Page());
     }
 
 private:
+    explicit TPageFetchImpl(TPageCacheItem page) noexcept
+        : Page_(page)
+    {}
+
+    const TPageFetchState* State() const noexcept {
+        if (FetchState_ || !Page_) {
+            return FetchState_.Get();
+        }
+        auto* cache = TCacheImpl<TTraits>::TryGet();
+        if (!cache) {
+            return nullptr;
+        }
+        const auto& handle = cache->Space_->OwnedHandle(Page_.CacheItem());
+        return handle.Payload.PendingPage.Fetch.load(std::memory_order_acquire);
+    }
+
+    TPageFetchState& Materialize() noexcept {
+        if (!FetchState_) {
+            auto& cache = TCacheImpl<TTraits>::Get();
+            const auto item = Page_.CacheItem();
+            auto& handle = cache.Space_->OwnedHandle(item);
+            FetchState_ = cache.Fetches_.EnsureState(handle, item);
+            FetchState_->RetryOnDrop_ = !Primary_;
+            FetchState_->Primary_ = std::move(Primary_);
+        }
+        return *FetchState_;
+    }
+
     TIntrusivePtr<TPageFetchState> FetchState_;
+    TPageCacheItem Page_;
+    TIntrusivePtr<TPageRequestSlot> Primary_;
 };
 
 template <class TTraits>
@@ -230,15 +294,17 @@ Y_FORCE_INLINE TPageFetchImpl<TTraits>& TPageFetchImpl<TTraits>::operator=(
     if (this != &other) {
         Drop();
         FetchState_ = std::move(other.FetchState_);
+        Page_ = std::exchange(other.Page_, {});
+        Primary_ = std::move(other.Primary_);
     }
     return *this;
 }
 
 template <class TTraits>
 Y_FORCE_INLINE NTable::NPage::TPageLocation TPageFetchImpl<TTraits>::Location() const noexcept {
-    Y_DEBUG_ABORT_UNLESS(FetchState_);
+    Y_DEBUG_ABORT_UNLESS(Page_);
     TCacheImpl<TTraits>& cache = TCacheImpl<TTraits>::Get();
-    const TCacheItem cacheItem = FetchState_->Page().CacheItem();
+    const TCacheItem cacheItem = Page_.CacheItem();
     // The fetch owner retains its pending handle reference until completion or failure
     const THandle& handle = cache.Space_->OwnedHandle(cacheItem);
     Y_DEBUG_ABORT_UNLESS([&] {
@@ -247,7 +313,7 @@ Y_FORCE_INLINE NTable::NPage::TPageLocation TPageFetchImpl<TTraits>::Location() 
         return cacheItem.Matches(state)
             && state.IsPageKind()
             && state.IsPending()
-            && handle.Payload.PendingPage.Fetch == FetchState_.Get();
+            && (!FetchState_ || handle.Payload.PendingPage.Fetch == FetchState_.Get());
     }());
     return {
         NTable::NPage::TPageOffset::FromRaw(handle.Key1.load(std::memory_order_relaxed)),
@@ -261,7 +327,7 @@ template <class TTraits>
 Y_FORCE_INLINE bool TPageFetchImpl<TTraits>::Dispatch(
     TCacheOperationView<TTraits>& cacheOp) noexcept
 {
-    return FetchState_ && cacheOp.Fetches().Dispatch(FetchState_->Page().CacheItem(), *FetchState_);
+    return Page_ && cacheOp.Fetches().Dispatch(Page_.CacheItem(), FetchState_.Get());
 }
 
 template <class TTraits>
@@ -270,53 +336,53 @@ Y_FORCE_INLINE bool TPageFetchImpl<TTraits>::MakeReady(
     NActors::TSharedData&& data,
     TCachePendingBuffers* pendingBuffers) noexcept
 {
-    if (!FetchState_) {
+    if (!Page_) {
         return false;
     }
-    bool ready;
-    {
-        // The fetch owns the insertion ref represented by FetchState_, without storing a second item identity.
-        TOperationItemRef<TTraits> owner(cacheOp.SpaceOperation(), FetchState_->Page().CacheItem());
-        ready = cacheOp.Fetches().Complete(owner, *FetchState_, std::move(data), pendingBuffers);
+    const auto item = std::exchange(Page_, {}).CacheItem();
+    TOperationItemRef<TTraits> owner(cacheOp.SpaceOperation(), item);
+    if (!FetchState_) {
+        return TCacheImpl<TTraits>::Get().Fetches_.CompleteLazy(
+            owner, std::move(Primary_), std::move(data), pendingBuffers);
     }
+    const bool ready = cacheOp.Fetches().Complete(owner, *FetchState_, std::move(data), pendingBuffers);
     FetchState_.Drop();
     return ready;
 }
 
 template <class TTraits>
 Y_FORCE_INLINE void TPageFetchImpl<TTraits>::Drop() noexcept {
-    if (!FetchState_) {
+    if (!Page_) {
         return;
     }
-    TCacheImpl<TTraits>* cache = TCacheImpl<TTraits>::TryGet();
+    auto* cache = TCacheImpl<TTraits>::TryGet();
     if (!cache) {
-        // Missing actor context is terminal shutdown, as for item references.
-        FetchState_->AbandonWaiters();
-        FetchState_.Drop();
+        // Shutdown owns the handle and any overflow subscribers
+        if (FetchState_) {
+            FetchState_->AbandonWaiters();
+            FetchState_.Drop();
+        }
+        Primary_.Drop();
+        Page_ = {};
         return;
     }
     auto cacheOp = cache->BeginOperation();
-    if (FetchState_->RetryOnDrop_) {
-        TOperationItemRef<TTraits> owner(cacheOp.SpaceOperation(), FetchState_->Page().CacheItem());
-        cacheOp.Fetches().Fail(owner, *FetchState_, true);
-        FetchState_.Drop();
-    } else {
-        FailReady(cacheOp);
-    }
+    const bool retry = Materialize().RetryOnDrop_;
+    TOperationItemRef<TTraits> owner(cacheOp.SpaceOperation(), std::exchange(Page_, {}).CacheItem());
+    cacheOp.Fetches().Fail(owner, *FetchState_, retry);
+    FetchState_.Drop();
 }
 
 template <class TTraits>
 Y_FORCE_INLINE bool TPageFetchImpl<TTraits>::FailReady(
     TCacheOperationView<TTraits>& cacheOp) noexcept
 {
-    if (!FetchState_) {
+    if (!Page_) {
         return false;
     }
-    bool failed;
-    {
-        TOperationItemRef<TTraits> owner(cacheOp.SpaceOperation(), FetchState_->Page().CacheItem());
-        failed = cacheOp.Fetches().Fail(owner, *FetchState_);
-    }
+    auto& fetch = Materialize();
+    TOperationItemRef<TTraits> owner(cacheOp.SpaceOperation(), std::exchange(Page_, {}).CacheItem());
+    const bool failed = cacheOp.Fetches().Fail(owner, fetch);
     FetchState_.Drop();
     return failed;
 }
