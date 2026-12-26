@@ -8202,6 +8202,55 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         UNIT_ASSERT(FailFetch(fetch));
     }
 
+    Y_UNIT_TEST(TransactionBatchSharesOneLazyInsertionAcrossSubscribers) {
+        TPageAttachmentFixture fixture;
+        auto& cache = *fixture.Cache;
+
+        struct TCounts {
+            ui32 Positions = 0;
+            ui32 Prepared = 0;
+        } counts;
+
+        TTestTraits hooks{
+            &counts,
+            [](void* ptr, ECacheHookPoint at, TCacheItem) noexcept {
+                auto& counters = *static_cast<TCounts*>(ptr);
+                if (at == ECacheHookPoint::AfterInsertPositionFound) {
+                    ++counters.Positions;
+                }
+                if (at == ECacheHookPoint::AfterPageBatchPrepared) {
+                    ++counters.Prepared;
+                }
+            },
+        };
+        TTestCachePageRef first;
+        TTestCachePageRef second;
+        auto publisher = MakeIntrusive<TAcquiringPageFetchWaiter>(cache, first);
+        auto subscriber = MakeIntrusive<TAcquiringPageFetchWaiter>(cache, second);
+        const auto location = MakePageLocation(0);
+        TTestCachePageRequest requests[] = {
+            { location, publisher },
+            { location, subscriber },
+        };
+        const auto reserved = cache.ReservedBytes();
+        TCacheHookGuard guard(cache, hooks);
+        UNIT_ASSERT(cache.FindOrInsertTransactionBatch(fixture.Item, requests));
+        UNIT_ASSERT(requests[0].Status() == ECacheResultStatus::Inserted);
+        UNIT_ASSERT(requests[1].Status() == ECacheResultStatus::Pending);
+        UNIT_ASSERT_VALUES_EQUAL(cache.ReservedBytes(), reserved);
+        UNIT_ASSERT(cache.TryReserveFetchBatch({ &requests[0].Fetch(), 1 }));
+        const auto page = requests[0].Fetch().CacheItem();
+        UNIT_ASSERT(MakeFetchReady(requests[0].Fetch(), MakePageData(page.Index())));
+        UNIT_ASSERT(publisher->Ready() && subscriber->Ready());
+        UNIT_ASSERT(first.CacheItem() == second.CacheItem());
+
+        TTestCachePageRequest hit(location, MakeIntrusive<TPageFetchWaiter>());
+        UNIT_ASSERT(cache.FindOrInsertTransactionBatch(fixture.Item, { &hit, 1 }));
+        UNIT_ASSERT(hit.Status() == ECacheResultStatus::Hit);
+        UNIT_ASSERT_VALUES_EQUAL(counts.Prepared, 0);
+        UNIT_ASSERT_VALUES_EQUAL(counts.Positions, 1);
+    }
+
     Y_UNIT_TEST(PairedInMemoryCreditsBoundUniquePendingAndIgnoreSubscribers) {
         TFixture fixture;
         const ui64 bytes = 4096 + NActors::TSharedData::OverheadSize;

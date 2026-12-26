@@ -287,6 +287,15 @@ public:
             collection, requests, recordStats, waitForMemory, EPageAdmission::Bounded);
     }
 
+    Y_FORCE_INLINE bool FindOrInsertTransactionBatch(
+            TCollectionCacheItem collection,
+            TArrayRef<TCachePageRequestImpl<TTraits>> requests,
+            bool recordStats = true) noexcept
+    {
+        return FindOrInsertBatch(
+            collection, requests, recordStats, true, EPageAdmission::Transaction);
+    }
+
     // In-memory preload waits for available resources
     Y_FORCE_INLINE bool FindOrInsertInMemoryPreloadBatch(
         TCollectionCacheItem collection,
@@ -713,6 +722,22 @@ private:
     struct TPageInsertCandidate {
         TPageInsertCandidate(
                 TCollectionCacheItem collection,
+                const TCachePageRequestImpl<TTraits>& request) noexcept
+            : TPageInsertCandidate(
+                  collection, request.Location,
+                  request.Sticky ? EStickyState::Sticky : EStickyState::None)
+        {
+            Y_DEBUG_ABORT_UNLESS(
+                request.Location
+                && request.Location.Type != NTable::NPage::EPage::Undef
+                && request.Waiter);
+            Y_DEBUG_ABORT_UNLESS(
+                request.Location.Size <= Max<ui64>() - NActors::TSharedData::OverheadSize);
+            CollectionOwnerHeld = true;
+        }
+
+        TPageInsertCandidate(
+                TCollectionCacheItem collection,
                 const NTable::NPage::TPageLocation& page,
                 EStickyState sticky) noexcept
             : Key(TCacheKey::Page(collection, static_cast<ui64>(page.Offset)))
@@ -947,7 +972,7 @@ private:
         TCachePageRefImpl<TTraits>& hit,
         TPageFetchImpl<TTraits>& fetch,
         TCacheItemRefImpl<TTraits>* pending = nullptr);
-    bool PreparePageBatch(
+    void PreparePageBatch(
         TSpaceOperation& spaceOp,
         TCollection& collection,
         TArrayRef<TCachePageRequestImpl<TTraits>> requests,

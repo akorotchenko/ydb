@@ -4562,7 +4562,7 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
         UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PendingRequests->Val(), 0);
     }
 
-    Y_UNIT_TEST(ResourceWaitWithNoFreeHandlesDoesNotWakeItself) {
+    void CheckResourceWaitWithNoFreeHandles(bool transaction) {
         TSharedPageCacheMock sharedCache(TSharedPageCacheMock::DefaultConfig(), true);
         sharedCache.Attach(sharedCache.Sender1, sharedCache.Collection1);
         auto& cache = TCache::Get();
@@ -4600,7 +4600,20 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
                 blocked.push_back(std::move(event));
             }
         });
-        sharedCache.Request(sharedCache.Sender1, sharedCache.Collection1, { location });
+        TIntrusivePtr<TPagesWaitPad> pad;
+        if (transaction) {
+            TPageFetch fetch;
+            TCacheItemRef pending;
+            UNIT_ASSERT(
+                AdmitTransactionPage(collection, location, fetch, pending)
+                == ECacheResultStatus::NoResource);
+            pad = MakeIntrusive<TPagesWaitPad>();
+            pad->PendingRequests = 1;
+            pad->WorkingSetBytes = PAGE_TOTAL_SIZE;
+            pad->WorkingSetPages[sharedCache.Collection1->Label()] = { location };
+        }
+        sharedCache.Request(
+            sharedCache.Sender1, sharedCache.Collection1, { location }, EPriority::Fast, 0, pad);
         sharedCache.Runtime.SimulateSleep(TDuration::MilliSeconds(50));
         UNIT_ASSERT(blocked.empty());
         UNIT_ASSERT_VALUES_EQUAL(wakeups, 0);
@@ -4625,7 +4638,24 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
         foreignCollections.clear();
         sharedCache.CheckFetches({ TFetch{ 10, sharedCache.Collection1, { location } } });
         sharedCache.Provide(sharedCache.Collection1, { location });
+        if (transaction) {
+            sharedCache.Runtime.WaitFor(
+                "transaction fallback result",
+                [&] {
+                    return !sharedCache.Results.empty();
+                },
+                TDuration::Seconds(5));
+            UNIT_ASSERT(sharedCache.Results.front()->Get()->WaitPad == pad);
+        }
         sharedCache.CheckResults({ TFetch{ 1, sharedCache.Collection1, { location } } });
+    }
+
+    Y_UNIT_TEST(ResourceWaitWithNoFreeHandlesDoesNotWakeItself) {
+        CheckResourceWaitWithNoFreeHandles(false);
+    }
+
+    Y_UNIT_TEST(TransactionResourceWaitWithNoFreeHandlesDoesNotWakeItself) {
+        CheckResourceWaitWithNoFreeHandles(true);
     }
 
     Y_UNIT_TEST(PendingResourceEventSurvivesOrdinaryRequest) {

@@ -972,31 +972,18 @@ ECacheResultStatus TCache::FindOrInsertPage(
 }
 
 CACHE_TEMPLATE
-bool TCache::PreparePageBatch(
+void TCache::PreparePageBatch(
     TSpaceOperation& spaceOp,
     TCollection& collection,
     TArrayRef<TCachePageRequestImpl<TTraits>> requests,
     TVector<TPageInsertCandidate>& candidates) noexcept
 {
     auto cacheOp = BindOperation(spaceOp);
-    if (requests.size() > Max<ui32>()) {
-        return false;
-    }
     candidates.reserve(requests.size());
     std::optional<ui64> previousMiss;
     bool ordered = true;
     for (const TCachePageRequestImpl<TTraits>& request : requests) {
-        Y_DEBUG_ABORT_UNLESS(
-            request.Location
-            && request.Location.Type != NTable::NPage::EPage::Undef
-            && request.Waiter);
-        Y_DEBUG_ABORT_UNLESS(
-            request.Location.Size <= Max<ui64>() - NActors::TSharedData::OverheadSize);
-
-        auto& candidate = candidates.emplace_back(
-            collection.CacheItem, request.Location,
-            request.Sticky ? EStickyState::Sticky : EStickyState::None);
-        candidate.CollectionOwnerHeld = true;
+        auto& candidate = candidates.emplace_back(collection.CacheItem, request);
         // Only pages that are absent from the table need admission budget: a page that is already resident is
         // a hit or a pending subscription and must be admitted even when the cache is at its limit.
         NDetail::TFoundItem resident;
@@ -1031,7 +1018,6 @@ bool TCache::PreparePageBatch(
             candidate.Prepare = candidate.Key.Word(1) != candidates[misses[i - 1]].Key.Word(1);
         }
     }
-    return true;
 }
 
 CACHE_TEMPLATE
@@ -1185,15 +1171,19 @@ bool TCache::FindOrInsertBatch(
     {
         return false;
     }
-    if (!PreparePageBatch(spaceOp, owner, requests, candidates)) {
+    const bool transaction = admission == EPageAdmission::Transaction;
+    if (requests.size() > Max<ui32>()) {
         return false;
     }
-    for (auto& candidate : candidates) {
-        candidate.Admission = admission;
-    }
-    InvokeHook(ECacheHookPoint::AfterPageBatchPrepared, collection.CacheItem());
-    if (!AllocatePageBatch(spaceOp, owner, candidates, waitForMemory, admission)) {
-        return false;
+    if (!transaction) {
+        PreparePageBatch(spaceOp, owner, requests, candidates);
+        for (auto& candidate : candidates) {
+            candidate.Admission = admission;
+        }
+        InvokeHook(ECacheHookPoint::AfterPageBatchPrepared, collection.CacheItem());
+        if (!AllocatePageBatch(spaceOp, owner, candidates, waitForMemory, admission)) {
+            return false;
+        }
     }
 
     // A rejected batch returns before this point, so every requested page reports exactly one admission outcome.
@@ -1203,8 +1193,18 @@ bool TCache::FindOrInsertBatch(
         request.Reset();
         TCachePageRefImpl<TTraits> page;
         TPageFetchImpl<TTraits> fetch;
-        const ECacheResultStatus status =
-            cacheOp.FindOrInsertPage(candidates[index], std::move(request.Waiter), page, fetch);
+        const auto insert = [&](TPageInsertCandidate& candidate) {
+            return cacheOp.FindOrInsertPage(candidate, std::move(request.Waiter), page, fetch);
+        };
+        ECacheResultStatus status;
+        if (transaction) {
+            TPageInsertCandidate candidate(collection, request);
+            candidate.WaitForMemory = true;
+            candidate.Admission = admission;
+            status = insert(candidate);
+        } else {
+            status = insert(candidates[index]);
+        }
         if (status == ECacheResultStatus::Hit) {
             if (request.Sticky || Collections_.WantsStickyPage(owner)) {
                 cacheOp.Collections().MakePageSticky(page.CacheItem().CacheItem());

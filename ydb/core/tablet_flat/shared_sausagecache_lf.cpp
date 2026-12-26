@@ -78,6 +78,7 @@ struct TRequest {
     bool CollectionTracked = false;
     NBlockIO::EPriority Priority{};
     bool ReadAhead = false;
+    bool TransactionAdmission = false;
     TVector<bool> Sticky = {};
 };
 
@@ -134,6 +135,7 @@ struct TQueuedRequest {
     TVector<TIntrusivePtr<TPageRequestCompletion>> HandleRequirements;
     bool WaitingTransaction = false;
     bool ReadAhead = false;
+    bool TransactionAdmission = false;
 };
 
 struct TRequestQueue {
@@ -1216,6 +1218,10 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
             request.Sticky.assign(locations.size(), true);
         }
         const ui32 fallback = locations.size() - msg.Fetches.size() - msg.Pending.size();
+        request.TransactionAdmission = !msg.ReadAhead
+            && eventCookie != InMemoryPreloadResultCookie
+            && eventCookie != WalkResultCookie
+            && (completion->WaitPad() || msg.Fetches || msg.Pending);
         if (msg.Fetches || msg.Pending) {
             if (!owner) {
                 // Admitted pages belong to a specific collection generation.
@@ -1231,6 +1237,7 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
             admission->CollectionItem = owner ? owner->CacheItem : TCollectionCacheItem{};
             admission->Priority = msg.Priority;
             admission->ReadAhead = msg.ReadAhead;
+            admission->TransactionAdmission = request.TransactionAdmission;
             admission->TraceId = std::move(msg.TraceId);
             admission->AdmissionIndices.reserve(fallback);
             for (ui32 index = 0; index < fallback; ++index) {
@@ -1356,6 +1363,9 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
         } else if (admission.ReadAhead) {
             admitted =
                 Cache->FindOrInsertReadAheadBatch(admission.CollectionItem, requests, recordStats);
+        } else if (admission.TransactionAdmission) {
+            admitted = Cache->FindOrInsertTransactionBatch(
+                admission.CollectionItem, requests, recordStats);
         } else {
             admitted =
                 Cache->FindOrInsertBatch(admission.CollectionItem, requests, recordStats, true);
@@ -1696,8 +1706,17 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
                     TryAdmitPages(*waiting);
                     continue;
                 }
-                if (PrepareAdmission(*waiting) && TryAdmitPages(*waiting)) {
+                if ((waiting->TransactionAdmission || PrepareAdmission(*waiting))
+                    && TryAdmitPages(*waiting))
+                {
                     continue;
+                }
+                if (waiting->TransactionAdmission
+                    && waiting->CollectionItem
+                    && !Cache->AvailableHandleCount()
+                    && !Cache->ReclaimSpareHandle())
+                {
+                    Cache->ReclaimForAdmission(0);
                 }
                 if (RestartBlockedWalk(*waiting)) {
                     TryAdmitPages(*waiting);
@@ -1921,6 +1940,7 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
         admission->CollectionItem = msg.Completion->CollectionItem();
         admission->Priority = request.Priority;
         admission->ReadAhead = request.ReadAhead;
+        admission->TransactionAdmission = request.TransactionAdmission;
         admission->Retry = true;
         admission->AdmissionIndices.push_back(msg.Index);
         if (!TryAdmitPages(*admission)) {
