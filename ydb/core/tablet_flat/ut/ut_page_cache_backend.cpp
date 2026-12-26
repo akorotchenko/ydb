@@ -271,7 +271,11 @@ Y_UNIT_TEST_SUITE_F(TLFPageCacheBackend, ::NKikimr::NTable::NTest::TTableCacheTe
             stickyRequest.Collection && stickyRequest.Collection.CacheItem() == sticky.CacheItem());
         UNIT_ASSERT(!regular.IsSoleReference());
         UNIT_ASSERT(!sticky.IsSoleReference());
-        const auto* locations = regularRequest.Locations.data();
+        UNIT_ASSERT(regularRequest.Locations.empty() && stickyRequest.Locations.empty());
+        UNIT_ASSERT_VALUES_EQUAL(regularRequest.Fetches.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(stickyRequest.Fetches.size(), 1);
+        UNIT_ASSERT(stickyRequest.Fetches.front().Location() == stickyLocation);
+        const auto* fetches = regularRequest.Fetches.data();
         const auto trace = NWilson::TTraceId::NewTraceId(15, 4095);
         ui32 sent = 0;
         backend->SendTransactionRequest(
@@ -281,8 +285,10 @@ Y_UNIT_TEST_SUITE_F(TLFPageCacheBackend, ::NKikimr::NTable::NTest::TTableCacheTe
                 UNIT_ASSERT(!regular.IsSoleReference());
                 const auto& request = *CheckedCast<NSharedCache::TEvRequest*>(event.Get());
                 UNIT_ASSERT(request.PageCollection.Get() == regular->PageCollection().Get());
-                UNIT_ASSERT(request.Pages.data() == locations);
-                UNIT_ASSERT_VALUES_EQUAL(request.Pages.size(), 1);
+                UNIT_ASSERT(request.Pages.empty());
+                UNIT_ASSERT(request.Fetches.data() == fetches);
+                UNIT_ASSERT_VALUES_EQUAL(request.Fetches.size(), 1);
+                UNIT_ASSERT(request.Fetches.front().Location() == regularLocation);
                 UNIT_ASSERT(request.Priority == NBlockIO::EPriority::Fast);
                 UNIT_ASSERT_VALUES_EQUAL(request.Cookie, 0);
                 UNIT_ASSERT(request.WaitPad == waitPad && request.TraceId == trace);

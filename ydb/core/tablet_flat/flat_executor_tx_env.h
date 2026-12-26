@@ -13,6 +13,7 @@
 #include <util/generic/hash_set.h>
 #include <algorithm>
 #include <optional>
+#include <type_traits>
 #include <utility>
 #include <ydb/core/util/pb.h>
 #include <ydb/core/tablet_flat/protos/flat_executor.pb.h>
@@ -88,15 +89,12 @@ namespace NTabletFlatExecutor {
                 return &pinned->second.GetData(Cache);
             }
 
-            if (env.AdmitMisses && env.AlreadyRequested(pageCollection, offset)) {
+            if (env.AlreadyRequested(pageCollection, offset)) {
                 return nullptr;
             }
             auto readScope = env.BeginOpBatch();
             const ui32 pageHash = hash ? *hash : HashPageKey(item, static_cast<ui64>(offset));
             auto sharedBody = OpBatch_->ProcessPage([&](auto& cacheOp) {
-                if (!env.AdmitMisses) {
-                    return pageCollection->TryGetPage(cacheOp, offset, pageHash);
-                }
                 NSharedCache::TCachePageRef page;
                 NSharedCache::TPageFetch fetch;
                 NSharedCache::TCacheItemRef pending;
@@ -120,9 +118,6 @@ namespace NTabletFlatExecutor {
             });
 
             if (!sharedBody) {
-                if (!env.AdmitMisses) {
-                    env.ToLoadPage(resolveLocation(), pageCollection);
-                }
                 return nullptr;
             }
 
@@ -331,7 +326,7 @@ namespace NTabletFlatExecutor {
 
     public:
         TPageRequests ObtainToLoad() override {
-            if (AdmitMisses) {
+            if constexpr (std::is_same_v<TPageAccess, TCachePageAccess>) {
                 for (auto& entry : Prepared) {
                     auto& request = entry.second;
                     std::sort(request.Locations.begin(), request.Locations.end());
@@ -357,7 +352,6 @@ namespace NTabletFlatExecutor {
 
     protected:
         TPageAccess Cache;
-        bool AdmitMisses = false;
 
     private:
         friend TPageAccess;
@@ -377,11 +371,31 @@ namespace NTabletFlatExecutor {
         {}
 
     protected:
+        const TSharedData* TryGetPrefetchedPage(
+            const TPart* part,
+            const NTable::NPage::TPageRef& ref,
+            TGroupId groupId,
+            ui32 hash) override
+        {
+            const auto* partStore = CheckedCast<const NTable::TPartStore*>(part);
+            auto* collection = Cache.GetPageCollection(partStore, part->DataSlot(groupId));
+            if (const auto* location = std::get_if<TPageLocation>(&ref)) {
+                CheckPageKind(*location, false);
+                return TryGetPage(*location, collection, hash);
+            }
+            return TryGetPageById(std::get<TPageId>(ref), collection, false, hash);
+        }
+
         bool DoBeginOpBatch() noexcept override {
-            return Cache.BeginOpBatch();
+            if (!Cache.BeginOpBatch()) {
+                return false;
+            }
+            SetOpBatch(Cache.GetOpBatch());
+            return true;
         }
 
         void DoEndOpBatch() noexcept override {
+            SetOpBatch(nullptr);
             Cache.EndOpBatch();
         }
     };
@@ -584,39 +598,6 @@ namespace NTabletFlatExecutor {
 
     struct TPageCollectionTxEnv final : TPageCollectionTxEnvImpl<TPageCollectionReadEnv> {
         using TPageCollectionTxEnvImpl::TPageCollectionTxEnvImpl;
-
-        void EnablePageAdmission() noexcept {
-            AdmitMisses = true;
-        }
-
-    protected:
-        const TSharedData* TryGetPrefetchedPage(
-            const TPart* part,
-            const NTable::NPage::TPageRef& ref,
-            TGroupId groupId,
-            ui32 hash) override
-        {
-            const auto* partStore = CheckedCast<const NTable::TPartStore*>(part);
-            auto* collection = Cache.GetPageCollection(partStore, part->DataSlot(groupId));
-            if (const auto* location = std::get_if<TPageLocation>(&ref)) {
-                CheckPageKind(*location, false);
-                return TryGetPage(*location, collection, hash);
-            }
-            return TryGetPageById(std::get<TPageId>(ref), collection, false, hash);
-        }
-
-        bool DoBeginOpBatch() noexcept override {
-            if (!Cache.BeginOpBatch()) {
-                return false;
-            }
-            SetOpBatch(Cache.GetOpBatch());
-            return true;
-        }
-
-        void DoEndOpBatch() noexcept override {
-            SetOpBatch(nullptr);
-            Cache.EndOpBatch();
-        }
     };
 
 }

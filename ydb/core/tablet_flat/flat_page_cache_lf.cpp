@@ -203,7 +203,6 @@ public:
         TFunctionRef<void(ITransactionPages&, TTransactionEnv&)> execute) override
     {
         TPageCollectionTxEnv frame(database, *CheckedCast<TCacheSeat*>(&seat));
-        frame.EnablePageAdmission();
         execute(frame, frame);
         // Execute can complete and destroy the seat; frame destruction must not access it
     }

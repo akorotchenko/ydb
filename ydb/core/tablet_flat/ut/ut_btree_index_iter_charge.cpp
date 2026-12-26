@@ -113,6 +113,15 @@ namespace {
             return Storage_.TryGetIndexPage(part, location, groupId);
         }
 
+        const TSharedData* TryGetPrefetchedPage(
+                const TPart* part,
+                const NPage::TPageRef& ref,
+                TGroupId groupId,
+                ui32 hash) override
+        {
+            return IPages::TryGetPrefetchedPage(part, ref, groupId, hash);
+        }
+
         const TSharedData* TryGetPageById(
             const TPart* part, TPageId pageId, TGroupId groupId) override
         {
