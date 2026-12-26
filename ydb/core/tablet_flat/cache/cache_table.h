@@ -184,6 +184,8 @@ public: // Cache table operations
         TInsertPosition& insertPosition,
         TCacheItem candidate) noexcept;
 
+    // On success either overload leaves the owner pinning the item until FinishErase detaches it.
+    // Last release only recycles the detached item
     bool TryBeginErase(
         TSpaceOperation& spaceOp,
         TCacheItem cacheItem,

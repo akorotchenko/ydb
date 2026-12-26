@@ -19185,7 +19185,27 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
             return TCacheTestAccess::EraseCold(*fixture.Cache, MakeColdItem(*fixture.Cache, index));
         };
 
-        UNIT_ASSERT(erase(indices[1]));
+        struct TObservation {
+            ui32 Predecessor;
+            ui32 Probes = 0;
+        } observation{ indices[0] };
+
+        TTestTraits hooks{
+            &observation,
+            [](void* context, ECacheHookPoint point, TCacheItem item) noexcept {
+                auto& state = *static_cast<TObservation*>(context);
+                if (point == ECacheHookPoint::BeforeTableItemValidation
+                    && item.Index() == state.Predecessor)
+                {
+                    ++state.Probes;
+                }
+            },
+        };
+        {
+            TCacheHookGuard guard(*fixture.Cache, hooks);
+            UNIT_ASSERT(erase(indices[1]));
+        }
+        UNIT_ASSERT_VALUES_EQUAL(observation.Probes, 1);
         UNIT_ASSERT(
             TCacheTestAccess::HandleState(*fixture.Cache, indices[1], std::memory_order_relaxed)
                 .IsFree());

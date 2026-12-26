@@ -134,8 +134,11 @@ TCollection* TCacheItems<TTraits>::ReleaseTombstone(
 
         TCollection* owner =
             expected.IsPageKind() ? cacheOp.Collections().PageCollection(handle) : nullptr;
-        const TCacheKey key = LoadCacheKey(handle, expected.Kind());
-        cacheOp.FinishErase(cacheItem, key);
+        TLogoBlobID collectionId;
+        if (expected.IsCollectionKind()) {
+            const TCacheKey key = LoadCacheKey(handle, expected.Kind());
+            collectionId = TLogoBlobID(key.Word(0), key.Word(1), key.Word(2));
+        }
         Y_DEBUG_ABORT_UNLESS(
             !expected.IsCollectionKind()
             || handle.Payload.Collection.Value->StickyPageListHead.load(std::memory_order_acquire)
@@ -162,8 +165,7 @@ TCollection* TCacheItems<TTraits>::ReleaseTombstone(
             Cache_.NotifyResourcesAvailable();
             if (expected.IsCollectionKind()) {
                 Cache_.NotifyCollectionReleased(
-                    TLogoBlobID(key.Word(0), key.Word(1), key.Word(2)),
-                    TCollectionCacheItem::FromValidated(cacheItem));
+                    collectionId, TCollectionCacheItem::FromValidated(cacheItem));
             }
             return owner;
         }
