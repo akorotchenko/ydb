@@ -97,6 +97,8 @@ private:
     TCacheItem CacheItem_;
 };
 
+using TCacheItemRef = TCacheItemRefImpl<>;
+
 template <class TTraits>
 class TOperationItemRef {
 public:

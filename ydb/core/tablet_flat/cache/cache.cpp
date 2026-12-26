@@ -754,8 +754,29 @@ bool TCache::AttachCollection(
 }
 
 CACHE_TEMPLATE
-bool TCache::PrepareCandidate(TSpaceOperation& spaceOp, TPageInsertCandidate& candidate) noexcept {
+bool TCache::PrepareCandidate(TSpaceOperation& spaceOp, TPageInsertCandidate& candidate) {
     auto cacheOp = BindOperation(spaceOp);
+    const TCollectionCacheItem collection =
+        TCollectionCacheItem::FromValidated(TCacheItem::FromRaw(candidate.Key.Word(0)));
+    if (candidate.Admission == EPageAdmission::Transaction) {
+        // A transaction pins the collection, but it may already be detached
+        if (!spaceOp.Contains(collection.CacheItem())) {
+            return false;
+        }
+        const auto state = THandleState::FromRaw(
+            spaceOp.Handles()[collection.Index()].State.load(std::memory_order_acquire));
+        if (!collection.Matches(state) || !state.IsSticky() || !state.IsStickyField()) {
+            return false;
+        }
+    }
+    if (candidate.ResolveLocation) {
+        const auto location = (*candidate.ResolveLocation)();
+        Y_DEBUG_ABORT_UNLESS(
+            location && static_cast<ui64>(location.Offset) == candidate.Key.Word(1));
+        candidate.Size = location.Size;
+        candidate.Type = location.Type;
+        candidate.Crc32 = location.Crc32;
+    }
     const ui64 reservedBytes = TCacheItems<TTraits>::AccountedPageBytes(candidate.Size);
     bool reserved = true;
     TCacheItem cacheItem;
@@ -776,7 +797,9 @@ bool TCache::PrepareCandidate(TSpaceOperation& spaceOp, TPageInsertCandidate& ca
             ReleaseReservation(reservedBytes, 1);
         }
     } else if (candidate.WaitForMemory) {
-        reserved = cacheOp.TryReserve(reservedBytes, 1);
+        // The actor reserves a transaction batch together to avoid partial reservations
+        reserved = candidate.Admission != EPageAdmission::Transaction
+            && cacheOp.TryReserve(reservedBytes, 1);
         cacheItem = cacheOp.Allocate();
         if (cacheItem.IsNull() && reserved) {
             ReleaseReservation(reservedBytes, 1);
@@ -787,8 +810,6 @@ bool TCache::PrepareCandidate(TSpaceOperation& spaceOp, TPageInsertCandidate& ca
     if (cacheItem.IsNull()) {
         return false;
     }
-    const TCollectionCacheItem collection =
-        TCollectionCacheItem::FromValidated(TCacheItem::FromRaw(candidate.Key.Word(0)));
     TCollection* owner = cacheOp.Collections().PageCollection(collection);
     const ECacheMode admissionMode =
         owner ? owner->CacheMode_.load(std::memory_order_acquire) : ECacheMode::Regular;
@@ -882,15 +903,19 @@ ECacheResultStatus TCache::FindOrInsert(
 
 CACHE_TEMPLATE
 ECacheResultStatus TCache::FindOrInsertPage(
-    TSpaceOperation& spaceOp,
-    TPageInsertCandidate& candidate,
-    TIntrusivePtr<TPageFetchWaiter> waiter,
-    TCachePageRefImpl<TTraits>& hit,
-    TPageFetchImpl<TTraits>& fetch) noexcept
+        TSpaceOperation& spaceOp,
+        TPageInsertCandidate& candidate,
+        TIntrusivePtr<TPageFetchWaiter> waiter,
+        TCachePageRefImpl<TTraits>& hit,
+        TPageFetchImpl<TTraits>& fetch,
+        TCacheItemRefImpl<TTraits>* pending)
 {
     auto cacheOp = BindOperation(spaceOp);
     hit.Drop();
     fetch = {};
+    if (pending) {
+        pending->Drop(spaceOp);
+    }
     TOperationItemRef ref(spaceOp);
     const ECacheResultStatus status = cacheOp.FindOrInsert(candidate, ref.Get());
     switch (status) {
@@ -918,9 +943,17 @@ ECacheResultStatus TCache::FindOrInsertPage(
                     cacheOp.Collections().MakePageSticky(cacheItem);
                 }
             }
-            // The acquired pending ref prevents waiter-list closure until this operation releases it.
-            Y_ABORT_UNLESS(pageFetch->Subscribe(waiter));
-            InvokeHook(ECacheHookPoint::AfterFetchWaiterSubscribed, cacheItem);
+            if (pending && status == ECacheResultStatus::Pending) {
+                *pending = ref.Take();
+                return status;
+            }
+            if (pending) {
+                pageFetch->RetryOnDrop_ = true;
+            } else {
+                // The acquired pending ref prevents waiter-list closure until this operation releases it.
+                Y_ABORT_UNLESS(pageFetch->Subscribe(waiter));
+                InvokeHook(ECacheHookPoint::AfterFetchWaiterSubscribed, cacheItem);
+            }
             if (status == ECacheResultStatus::Inserted) {
                 if (!state.IsWaitingForMemory()) {
                     pageFetch->InMemoryReservation_.MarkPending();

@@ -2508,6 +2508,178 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
         sharedCache.CheckResults({ TFetch{ 97, descriptor, {} } }, NKikimrProto::RACE);
     }
 
+    ECacheResultStatus AdmitTransactionPage(
+            TCacheCollectionRef& collection,
+            TPageLocation location,
+            TPageFetch& fetch,
+            TCacheItemRef& pending)
+    {
+        TCachePageRef hit;
+        auto op = TCache::Get().BeginOperation();
+        return op.FindOrInsertPage(
+            *collection.Get(), location.Offset,
+            HashPageKey(collection.CacheItem(), static_cast<ui64>(location.Offset)),
+            [&] {
+                return location;
+            },
+            hit, fetch, pending);
+    }
+
+    void CheckTransactionFetchHandoff(bool abandon) {
+        TSharedPageCacheMock sharedCache;
+        const auto& descriptor = sharedCache.Collection1;
+        auto collection = NTable::NTest::AdmitCollection(TCache::Get(), descriptor);
+        const auto location = _P(0);
+        TPageFetch owner;
+        TPageFetch fetch;
+        TCacheItemRef pending;
+        UNIT_ASSERT(
+            AdmitTransactionPage(collection, location, owner, pending)
+            == ECacheResultStatus::Inserted);
+        UNIT_ASSERT(
+            AdmitTransactionPage(collection, location, fetch, pending)
+            == ECacheResultStatus::Pending);
+        UNIT_ASSERT(pending.CacheItem() == owner.CacheItem().CacheItem());
+        auto* follower = new TEvRequest(
+            EPriority::Fast, descriptor, TVector<TPageLocation>{}, ++sharedCache.RequestId);
+        follower->Pending.push_back(std::move(pending));
+        sharedCache.Send(sharedCache.Sender1, follower, ui64(ERequestTypeCookie::Transaction));
+        TWaitForFirstEvent<TEvRequest> waiter(sharedCache.Runtime);
+        waiter.Wait();
+        sharedCache.CheckFetches({});
+
+        TVector<TFetch> expected = { TFetch{ 1, descriptor, { location } } };
+        if (abandon) {
+            owner = {};
+        } else {
+            auto* leader = new TEvRequest(
+                EPriority::Fast, descriptor, TVector<TPageLocation>{}, ++sharedCache.RequestId);
+            leader->Fetches.push_back(std::move(owner));
+            sharedCache.Send(sharedCache.Sender2, leader, ui64(ERequestTypeCookie::Transaction));
+            expected.push_back(TFetch{ 2, descriptor, { location } });
+        }
+        sharedCache.CheckFetches({ TFetch{ 10, descriptor, { location } } });
+        sharedCache.Provide(descriptor, { location });
+        sharedCache.CheckResults(std::move(expected));
+    }
+
+    Y_UNIT_TEST(TransactionFollowerArrivesBeforeFetchOwner) {
+        CheckTransactionFetchHandoff(false);
+    }
+
+    Y_UNIT_TEST(TransactionFollowerRetriesAfterAbandonedFetch) {
+        CheckTransactionFetchHandoff(true);
+    }
+
+    Y_UNIT_TEST(DetachedCollectionDefersTransactionAdmissionToActor) {
+        TSharedPageCacheMock sharedCache;
+        auto& cache = TCache::Get();
+        auto collection = NTable::NTest::AdmitCollection(cache, sharedCache.Collection1);
+        UNIT_ASSERT(cache.DetachCollection(collection.CacheItem()));
+        TPageFetch fetch;
+        TCacheItemRef pending;
+        UNIT_ASSERT(
+            AdmitTransactionPage(collection, _P(0), fetch, pending)
+            == ECacheResultStatus::NoResource);
+        UNIT_ASSERT(!fetch && !pending);
+    }
+
+    void CheckBothTransactionsAbandonBeforeSend(bool ownerFirst) {
+        TSharedPageCacheMock sharedCache;
+        auto& cache = TCache::Get();
+        auto collection = NTable::NTest::AdmitCollection(cache, sharedCache.Collection1);
+        TPageFetch owner;
+        TPageFetch fetch;
+        TCacheItemRef pending;
+        UNIT_ASSERT(
+            AdmitTransactionPage(collection, _P(0), owner, pending)
+            == ECacheResultStatus::Inserted);
+        UNIT_ASSERT(
+            AdmitTransactionPage(collection, _P(0), fetch, pending) == ECacheResultStatus::Pending);
+        if (ownerFirst) {
+            owner = {};
+            pending.Drop();
+        } else {
+            pending.Drop();
+            owner = {};
+        }
+        UNIT_ASSERT_VALUES_EQUAL(cache.ReservedBytes(), 0);
+        UNIT_ASSERT(
+            AdmitTransactionPage(collection, _P(0), fetch, pending)
+            == ECacheResultStatus::Inserted);
+        sharedCache.CheckFetches({});
+        sharedCache.CheckResults({});
+    }
+
+    Y_UNIT_TEST(BothTransactionsAbandonBeforeSendOwnerFirst) {
+        CheckBothTransactionsAbandonBeforeSend(true);
+    }
+
+    Y_UNIT_TEST(BothTransactionsAbandonBeforeSendFollowerFirst) {
+        CheckBothTransactionsAbandonBeforeSend(false);
+    }
+
+    Y_UNIT_TEST(ReadAheadArrivesBeforeTransactionFetchOwner) {
+        TSharedPageCacheMock sharedCache;
+        sharedCache.SetLimit(PAGE_TOTAL_SIZE, 0, PAGE_TOTAL_SIZE);
+        const auto& descriptor = sharedCache.Collection1;
+        sharedCache.Request(sharedCache.Sender1, descriptor, { _P(0) });
+        sharedCache.CheckFetches({ TFetch{ 10, descriptor, { _P(0) } } });
+        sharedCache.Provide(descriptor, { _P(0) });
+        auto held = sharedCache.CheckResults({ TFetch{ 1, descriptor, { _P(0) } } });
+        TCacheCollectionRef collection;
+        UNIT_ASSERT(TCache::Get().Find(descriptor->Label(), collection) == ECacheResultStatus::Hit);
+        TPageFetch owner;
+        TCacheItemRef pending;
+        UNIT_ASSERT(
+            AdmitTransactionPage(collection, _P(1), owner, pending)
+            == ECacheResultStatus::Inserted);
+        sharedCache.Request(
+            sharedCache.Sender2, descriptor, { _P(1) }, EPriority::Bulk, 0, {}, true);
+        sharedCache.CheckFetches({});
+        auto* leader = new TEvRequest(
+            EPriority::Fast, descriptor, TVector<TPageLocation>{}, ++sharedCache.RequestId);
+        leader->Fetches.push_back(std::move(owner));
+        sharedCache.Send(sharedCache.Sender1, leader, ui64(ERequestTypeCookie::Transaction));
+        sharedCache.CheckFetches({ TFetch{ 10, descriptor, { _P(1) } } });
+        sharedCache.Provide(descriptor, { _P(1) });
+        sharedCache.CheckResults(
+            { TFetch{ 2, descriptor, { _P(1) } }, TFetch{ 3, descriptor, { _P(1) } } });
+        UNIT_ASSERT_VALUES_EQUAL(held.size(), 1);
+    }
+
+    Y_UNIT_TEST(OversizedTransactionFetchBatchHasTerminalResult) {
+        TSharedPageCacheMock sharedCache;
+        sharedCache.SetLimit(PAGE_TOTAL_SIZE, 0, PAGE_TOTAL_SIZE);
+        const auto& descriptor = sharedCache.Collection1;
+        auto collection = NTable::NTest::AdmitCollection(TCache::Get(), descriptor);
+        auto pad = MakeIntrusive<TPagesWaitPad>();
+        auto& locations = pad->WorkingSetPages[descriptor->Label()];
+        locations = { _P(0), _P(1) };
+        pad->WorkingSetBytes = 2 * PAGE_TOTAL_SIZE;
+        auto* request = new TEvRequest(
+            EPriority::Fast, descriptor, TVector<TPageLocation>{}, ++sharedCache.RequestId,
+            TEvRequest::TOptions{ .WaitPad = pad });
+        for (const auto& location : locations) {
+            TCacheItemRef pending;
+            TPageFetch fetch;
+            UNIT_ASSERT(
+                AdmitTransactionPage(collection, location, fetch, pending)
+                == ECacheResultStatus::Inserted);
+            request->Fetches.push_back(std::move(fetch));
+        }
+        sharedCache.Send(sharedCache.Sender1, request, ui64(ERequestTypeCookie::Transaction));
+        sharedCache.Runtime.WaitFor(
+            "oversized batch terminates without pinned pages",
+            [&] {
+                return AnyOf(sharedCache.Results, [](const auto& result) {
+                    return result->Get()->WorkingSetTooLarge;
+                });
+            },
+            TDuration::Seconds(5));
+        sharedCache.CheckFetches({});
+    }
+
     Y_UNIT_TEST(CanonicalizationReleasesSoleMessageOwnedDescriptorBeforeIo) {
         std::atomic<ui32> destroyed = 0;
         TSharedPageCacheMock sharedCache;

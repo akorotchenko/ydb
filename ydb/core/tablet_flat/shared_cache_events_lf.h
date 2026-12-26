@@ -57,6 +57,7 @@ enum EEv {
     EvCollectionResult,
     EvCollectionLoad,
     EvCollectionCancel,
+    EvRetryPage,
 
     EvEnd
 
@@ -228,6 +229,9 @@ struct TEvRequest : public TEventLocal<TEvRequest, EvRequest> {
     const EPriority Priority;
     TIntrusiveConstPtr<NPageCollection::IPageCollection> PageCollection;
     TVector<TPageLocation> Pages;
+    // Transactions transfer admitted misses and defer waiter registration to the actor
+    TVector<TPageFetch> Fetches;
+    TVector<TCacheItemRef> Pending;
     TVector<bool> Sticky; // Optional per-page admission hints supplied by the requester.
     bool ReadAhead = false;
     bool LoadPseudo = false;
@@ -464,6 +468,15 @@ struct TEvCollectionReady : public TEventLocal<TEvCollectionReady, EvCollectionR
         : CollectionId(collectionId)
         , CacheItem(cacheItem)
     {}
+};
+
+struct TEvRetryPage : public TEventLocal<TEvRetryPage, EvRetryPage> {
+    TEvRetryPage(TIntrusivePtr<TPageRequestCompletion> completion, ui32 index)
+        : Completion(std::move(completion))
+        , Index(index) {}
+
+    TIntrusivePtr<TPageRequestCompletion> Completion;
+    ui32 Index;
 };
 
 struct TEvRequestAnswered : public TEventLocal<TEvRequestAnswered, EvRequestAnswered> {

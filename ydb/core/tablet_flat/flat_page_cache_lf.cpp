@@ -203,6 +203,7 @@ public:
         TFunctionRef<void(ITransactionPages&, TTransactionEnv&)> execute) override
     {
         TPageCollectionTxEnv frame(database, *CheckedCast<TCacheSeat*>(&seat));
+        frame.EnablePageAdmission();
         execute(frame, frame);
         // Execute can complete and destroy the seat; frame destruction must not access it
     }
@@ -261,11 +262,20 @@ public:
         for (auto& [collectionId, request] : requests) {
             NSharedCache::TCache::Get().Find(collectionId, request.Collection);
             Y_ENSURE(request.Collection, "Trying to get unknown page collection " << collectionId);
-            for (const auto& location : request.Locations) {
+            const auto account = [&](const auto& location) {
                 waitPad.WorkingSetPages[collectionId].push_back(location);
                 if (request.Collection->GetCacheMode() != NTable::NPage::ECacheMode::Sticky) {
                     waitPad.WorkingSetBytes += location.Size + NActors::TSharedData::OverheadSize;
                 }
+            };
+            for (const auto& location : request.Locations) {
+                account(location);
+            }
+            for (const auto& fetch : request.Fetches) {
+                account(fetch.Location());
+            }
+            for (const auto& pending : request.Pending) {
+                account(NSharedCache::TCache::Get().PendingLocation(pending));
             }
         }
         return requests;
@@ -289,6 +299,8 @@ public:
                 .WaitPad = std::move(waitPad),
                 .TraceId = std::move(traceId),
             });
+        event->Fetches = std::move(request.Fetches);
+        event->Pending = std::move(request.Pending);
         send(std::move(event));
     }
 

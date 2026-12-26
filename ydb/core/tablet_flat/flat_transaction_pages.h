@@ -4,6 +4,7 @@
 #include "flat_bio_eggs.h"
 #include "flat_sausage_gut.h"
 #include "cache/cache_ref.h"
+#include "cache/cache_fetches.h"
 
 #include <ydb/core/protos/base.pb.h>
 
@@ -85,6 +86,12 @@ struct TPageReadStats {
 struct TTransactionPageRequest {
     TVector<NTable::NPage::TPageLocation> Locations;
     TCacheCollectionRef Collection;
+    TVector<NSharedCache::TPageFetch> Fetches;
+    TVector<NSharedCache::TCacheItemRef> Pending;
+
+    size_t PageCount() const noexcept {
+        return Locations.size() + Fetches.size() + Pending.size();
+    }
 };
 
 using TPageRequests = THashMap<TLogoBlobID, TTransactionPageRequest>;

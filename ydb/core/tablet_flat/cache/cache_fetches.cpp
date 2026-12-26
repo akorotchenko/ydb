@@ -59,13 +59,14 @@ bool TCachePageFetches<TTraits>::Complete(
 
 template <class TTraits>
 bool TCachePageFetches<TTraits>::Fail(
-    TOperationItemRef<TTraits>& owner,
-    TPageFetchState& fetch) noexcept
+        TOperationItemRef<TTraits>& owner,
+        TPageFetchState& fetch,
+        bool retry) noexcept
 {
     if (!TryGetPendingHandle(owner, fetch)) {
         return false;
     }
-    fetch.SetFailed();
+    fetch.SetFailed(retry);
     Release(owner, fetch);
     return true;
 }
@@ -91,8 +92,7 @@ void TCachePageFetches<TTraits>::Release(
             expected.Refs() == 1 && fetch.Completion() != EPageFetchCompletion::Pending;
         if (finish
             && expected.IsStickyField()
-            && fetch.Completion() == EPageFetchCompletion::Failed)
-        {
+            && fetch.Completion() != EPageFetchCompletion::Ready) {
             // List owners may need this pending predecessor while withdrawing Sticky siblings
             Cache_.Collections_.BindOperation(spaceOp).UnlinkPendingStickyPage(cacheItem);
             expectedRaw = handle.State.load(std::memory_order_relaxed);
@@ -138,6 +138,7 @@ void TCachePageFetches<TTraits>::FinishFailed(
     Y_DEBUG_ABORT_UNLESS(completing.IsStickyNoneField());
     const ui64 reservedBytes =
         reserved ? TCacheItems<TTraits>::PendingPayloadBytes(handle, EItemKind::Page) : 0;
+    const auto completion = fetch.Completion();
     DeletePendingFetch(handle);
     handle.Payload.InitializePage({});
     if (reserved) {
@@ -149,9 +150,8 @@ void TCachePageFetches<TTraits>::FinishFailed(
     const TCacheKey key = LoadCacheKey(handle, EItemKind::Page);
     Cache_.Table_.FinishErase(spaceOp, cacheItem, key);
     TPageFetchState::DrainWaiters(
-        waiters, [&spaceOp, cacheItem](TIntrusivePtr<TPageFetchWaiter> waiter) {
-            waiter->Complete(
-                &spaceOp, TPageCacheItem::FromValidated(cacheItem), EPageFetchCompletion::Failed);
+        waiters, [&spaceOp, cacheItem, completion](TIntrusivePtr<TPageFetchWaiter> waiter) {
+            waiter->Complete(&spaceOp, TPageCacheItem::FromValidated(cacheItem), completion);
         });
 }
 
@@ -173,7 +173,7 @@ void TCachePageFetches<TTraits>::Finish(
         && handle.Payload.PendingPage.Fetch == &fetch);
     TPageFetchWaiter* waiters = fetch.DetachWaiters();
     Y_DEBUG_ABORT_UNLESS(waiters != TPageFetchState::Sealed);
-    if (fetch.Completion() == EPageFetchCompletion::Failed) {
+    if (fetch.Completion() != EPageFetchCompletion::Ready) {
         FinishFailed(finalizerRef, fetch, waiters, reserved);
         return;
     }

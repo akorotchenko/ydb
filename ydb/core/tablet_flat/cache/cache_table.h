@@ -353,7 +353,6 @@ private: // Data members
     TCacheImpl<TTraits>& Cache_;
 };
 
-using TCacheItemRef = TCacheItemRefImpl<>;
 using TCacheTable = TCacheTableImpl<>;
 
 // Inline implementations

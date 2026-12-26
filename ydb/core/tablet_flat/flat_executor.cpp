@@ -2730,13 +2730,13 @@ void TExecutor::PostponeTransaction(TSeat* seat, ITransactionPages& pages, TTran
         Send(MakeSharedPageCacheId(), std::move(event), 0, ui64(ERequestTypeCookie::Transaction));
     };
     for (auto& [pageCollectionId, request] : toLoad) {
-        Y_DEBUG_ABORT_UNLESS(request.Locations);
+        Y_DEBUG_ABORT_UNLESS(request.PageCount());
 
         if (auto logl = Logger->Log(ELnLev::Dbg03)) {
             logl
                 << NFmt::Do(*this) << " " << NFmt::Do(*seat)
                 << " request page collection " << pageCollectionId
-                << " pages " << request.Locations;
+                << " pages " << request.PageCount();
         }
 
         PageCache->SendTransactionRequest(

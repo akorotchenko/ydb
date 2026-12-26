@@ -285,11 +285,17 @@ Y_UNIT_TEST_SUITE_F(TPageReadEnv, NTable::NTest::TTableCacheTest) {
                 UNIT_ASSERT_VALUES_EQUAL(pages.GetStats().ToLoadBytes, bytes);
                 const auto requests = pages.ObtainToLoad();
                 UNIT_ASSERT_VALUES_EQUAL(requests.size(), 1);
-                const auto& locations =
-                    requests.at(f.Part->GetPageCollection(f.Part->DataSlot({}))->Label()).Locations;
-                UNIT_ASSERT_VALUES_EQUAL(locations.size(), 3);
+                const auto& request =
+                    requests.at(f.Part->GetPageCollection(f.Part->DataSlot({}))->Label());
+                UNIT_ASSERT_VALUES_EQUAL(request.PageCount(), 3);
+                if constexpr (LockFree) {
+                    UNIT_ASSERT(request.Locations.empty());
+                    UNIT_ASSERT_VALUES_EQUAL(request.Fetches.size(), 3);
+                }
                 for (ui32 index : xrange(3)) {
-                    UNIT_ASSERT(locations[index].Offset == f.Locations[index].Offset);
+                    const auto location =
+                        LockFree ? request.Fetches[index].Location() : request.Locations[index];
+                    UNIT_ASSERT(location.Offset == f.Locations[index].Offset);
                 }
                 UNIT_ASSERT(pages.ObtainToLoad().empty());
                 UNIT_ASSERT(!pages.TryGetPage(f.Part.Get(), f.Locations[0], {}));
@@ -318,12 +324,14 @@ Y_UNIT_TEST_SUITE_F(TPageReadEnv, NTable::NTest::TTableCacheTest) {
                                               const NTable::TPageLocation& expected) {
                     const auto requests = pages.ObtainToLoad();
                     UNIT_ASSERT_VALUES_EQUAL(requests.size(), 1);
-                    const auto& locations = requests.at(descriptor.Label()).Locations;
-                    UNIT_ASSERT_VALUES_EQUAL(locations.size(), 1);
-                    UNIT_ASSERT(locations.front().Offset == expected.Offset);
-                    UNIT_ASSERT(locations.front().Type == expected.Type);
-                    UNIT_ASSERT_VALUES_EQUAL(locations.front().Size, expected.Size);
-                    UNIT_ASSERT_VALUES_EQUAL(locations.front().Crc32, expected.Crc32);
+                    const auto& request = requests.at(descriptor.Label());
+                    UNIT_ASSERT_VALUES_EQUAL(request.PageCount(), 1);
+                    const auto location =
+                        LockFree ? request.Fetches.front().Location() : request.Locations.front();
+                    UNIT_ASSERT(location.Offset == expected.Offset);
+                    UNIT_ASSERT(location.Type == expected.Type);
+                    UNIT_ASSERT_VALUES_EQUAL(location.Size, expected.Size);
+                    UNIT_ASSERT_VALUES_EQUAL(location.Crc32, expected.Crc32);
                 };
 
                 NTable::TPartGroupRowIter coldIndex(f.Part.Get(), &pages, {});

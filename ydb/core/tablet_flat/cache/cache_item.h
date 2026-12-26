@@ -639,6 +639,7 @@ enum class EPageFetchCompletion {
     Pending,
     Ready,
     Failed,
+    Retry,
 };
 
 class TPageFetchWaiter : public TThrRefBase {
@@ -690,6 +691,9 @@ private:
     template <class>
     friend class TCacheItems;
 
+    // Accessed only by the fetch owner
+    bool RetryOnDrop_ = false;
+
     void AbandonWaiters() noexcept;
 
     bool HasActiveWaiters() const noexcept;
@@ -705,10 +709,12 @@ private:
         Completion_.store(EPageFetchCompletion::Ready, std::memory_order_release);
     }
 
-    void SetFailed() noexcept {
+    void SetFailed(bool retry) noexcept {
         Y_DEBUG_ABORT_UNLESS(
             Completion_.load(std::memory_order_relaxed) == EPageFetchCompletion::Pending);
-        Completion_.store(EPageFetchCompletion::Failed, std::memory_order_release);
+        Completion_.store(
+            retry ? EPageFetchCompletion::Retry : EPageFetchCompletion::Failed,
+            std::memory_order_release);
     }
 
     EPageFetchCompletion Completion() const noexcept {

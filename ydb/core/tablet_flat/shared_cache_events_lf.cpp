@@ -118,6 +118,11 @@ void TPageRequestCompletion::Complete(
 {
     Y_DEBUG_ABORT_UNLESS(index < Locations_.size());
     Y_DEBUG_ABORT_UNLESS(completion != EPageFetchCompletion::Pending);
+    if (completion == EPageFetchCompletion::Retry && Notify_ && CompletionId_ && IsActive()) {
+        // Keep this slot outstanding while the cache actor replaces the abandoned fetch.
+        ActorSystem_->Send(Notify_, new TEvRetryPage(this, index), 0, 0);
+        return;
+    }
     TAction action;
     if (completion != EPageFetchCompletion::Ready || !IsActive() || !PublishPage(index, page)) {
         action = Update(EAction::Fail, EReplyMode::Now);

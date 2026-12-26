@@ -225,6 +225,39 @@ public:
         return false;
     }
 
+    void RecordPageMisses(ui64 pages, ui64 bytes) noexcept {
+        RequestCounters_.Add(
+            TCacheRequestStats{
+                .RequestedPages = pages,
+                .RequestedBytes = bytes,
+                .MissPages = pages,
+                .MissBytes = bytes,
+            });
+    }
+
+    // The pending reference keeps the waiter list open until subscription
+    void SubscribePending(
+            TCacheItemRefImpl<TTraits> pending,
+            TIntrusivePtr<TPageFetchWaiter> waiter) noexcept
+    {
+        const auto item = pending.CacheItem();
+        TPageFetchState* fetch = Space_->OwnedHandle(item).Payload.PendingPage.Fetch;
+        Y_ABORT_UNLESS(fetch->Subscribe(std::move(waiter)));
+        InvokeHook(ECacheHookPoint::AfterFetchWaiterSubscribed, item);
+    }
+
+    NTable::NPage::TPageLocation PendingLocation(
+            const TCacheItemRefImpl<TTraits>& pending) const noexcept
+    {
+        const auto& handle = Space_->OwnedHandle(pending.CacheItem());
+        return {
+            NTable::NPage::TPageOffset::FromRaw(handle.Key1.load(std::memory_order_relaxed)),
+            handle.Payload.PendingPage.Size.load(std::memory_order_relaxed),
+            handle.Metadata.Type,
+            handle.Metadata.Crc32,
+        };
+    }
+
     Y_FORCE_INLINE ECacheResultStatus
     Find(TCollectionCacheItem collection, ui64 offset, TCachePageRefImpl<TTraits>& page) noexcept;
 
@@ -671,6 +704,7 @@ private:
 
     enum class EPageAdmission {
         Bounded,
+        Transaction,
         Preload,
         Written,
         ReadAhead,
@@ -688,6 +722,19 @@ private:
             , Sticky(sticky)
         {}
 
+        TPageInsertCandidate(
+                TCollectionCacheItem collection,
+                NTable::NPage::TPageOffset offset,
+                ui32 hash,
+                TFunctionRef<NTable::NPage::TPageLocation()>& resolveLocation) noexcept
+            : Key(TCacheKey::Page(collection, static_cast<ui64>(offset)))
+            , Hash(hash)
+            , CollectionOwnerHeld(true)
+            , WaitForMemory(true)
+            , ResolveLocation(&resolveLocation)
+            , Admission(EPageAdmission::Transaction)
+        {}
+
         static constexpr bool IsPageKind() noexcept {
             return true;
         }
@@ -700,10 +747,12 @@ private:
         EStickyState Sticky = EStickyState::None;
         ui32 Hash = Key.Hash();
         TCacheItem CacheItem;
-        bool CollectionOwnerHeld = false; // a batch owns the collection through candidate retries
+        bool CollectionOwnerHeld =
+            false; // the caller pins the collection through candidate retries
         bool Prepare =
             false; // the page is absent from the table and needs an allocated pending item
         bool WaitForMemory = false;
+        TFunctionRef<NTable::NPage::TPageLocation()>* ResolveLocation = nullptr;
         EPageAdmission Admission = EPageAdmission::Bounded;
     };
 
@@ -896,7 +945,8 @@ private:
         TPageInsertCandidate& candidate,
         TIntrusivePtr<TPageFetchWaiter> waiter,
         TCachePageRefImpl<TTraits>& hit,
-        TPageFetchImpl<TTraits>& fetch) noexcept;
+        TPageFetchImpl<TTraits>& fetch,
+        TCacheItemRefImpl<TTraits>* pending = nullptr);
     bool PreparePageBatch(
         TSpaceOperation& spaceOp,
         TCollection& collection,
@@ -957,7 +1007,7 @@ private:
         TKeyedCandidate& candidate,
         TCacheItemRefImpl<TTraits>& ref) noexcept(noexcept(PrepareCandidate(spaceOp, candidate)));
 
-    bool PrepareCandidate(TSpaceOperation& spaceOp, TPageInsertCandidate& candidate) noexcept;
+    bool PrepareCandidate(TSpaceOperation& spaceOp, TPageInsertCandidate& candidate);
     bool PrepareCandidate(TSpaceOperation& spaceOp, TCollectionInsertCandidate& candidate) noexcept;
     bool PrepareCandidate(TSpaceOperation& spaceOp, TCollectionValueCandidate& candidate);
 
@@ -1074,6 +1124,9 @@ private:
         const THandleState state =
             THandleState::FromRaw(handle.State.load(std::memory_order_relaxed));
         Y_DEBUG_ABORT_UNLESS(existing.Matches(state) && state.IsPageKind());
+        if (candidate.ResolveLocation) {
+            return true;
+        }
         const ui64 size = handle.Payload.LoadPageSize();
         return size == candidate.Size
             && handle.Metadata.Type == candidate.Type
@@ -1390,6 +1443,23 @@ public: // Cache helpers
         TCollection* pageOwner = nullptr) noexcept
     {
         Cache_.MakeReadyState(SpaceOp_, cacheItem, readyState, pageOwner);
+    }
+
+    Y_FORCE_INLINE ECacheResultStatus FindOrInsertPage(
+            TCollection& collection,
+            NTable::NPage::TPageOffset offset,
+            ui32 hash,
+            TFunctionRef<NTable::NPage::TPageLocation()> resolveLocation,
+            TCachePageRefImpl<TTraits>& hit,
+            TPageFetchImpl<TTraits>& fetch,
+            TCacheItemRefImpl<TTraits>& pending)
+    {
+        TPageInsertCandidate candidate(collection.CacheItem, offset, hash, resolveLocation);
+        const auto status = Cache_.FindOrInsertPage(SpaceOp_, candidate, {}, hit, fetch, &pending);
+        if (status == ECacheResultStatus::Hit && Cache_.Collections_.WantsStickyPage(collection)) {
+            Collections().MakePageSticky(hit.CacheItem().CacheItem());
+        }
+        return status;
     }
 
     Y_FORCE_INLINE ECacheResultStatus FindOrInsertPage(

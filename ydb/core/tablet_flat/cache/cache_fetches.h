@@ -63,7 +63,7 @@ private:
         TPageFetchState& fetch,
         NActors::TSharedData&& data,
         TCachePendingBuffers* pendingBuffers) noexcept;
-    bool Fail(TOperationItemRef<TTraits>& owner, TPageFetchState& fetch) noexcept;
+    bool Fail(TOperationItemRef<TTraits>& owner, TPageFetchState& fetch, bool retry) noexcept;
     void Release(TOperationItemRef<TTraits>& owner, TPageFetchState& fetch) noexcept;
 
     void Finish(
@@ -99,8 +99,12 @@ public:
         return Cache_.Fetches_.Complete(owner, fetch, std::move(data), pendingBuffers);
     }
 
-    Y_FORCE_INLINE bool Fail(TOperationItemRef<TTraits>& owner, TPageFetchState& fetch) noexcept {
-        return Cache_.Fetches_.Fail(owner, fetch);
+    Y_FORCE_INLINE bool Fail(
+            TOperationItemRef<TTraits>& owner,
+            TPageFetchState& fetch,
+            bool retry = false) noexcept
+    {
+        return Cache_.Fetches_.Fail(owner, fetch, retry);
     }
 
     Y_FORCE_INLINE void Release(
@@ -166,6 +170,21 @@ public:
 
     Y_FORCE_INLINE ui64 Size() const noexcept {
         return Location().Size;
+    }
+
+    void Adopt(TIntrusivePtr<TPageFetchWaiter> waiter) noexcept {
+        Y_ABORT_UNLESS(FetchState_->Subscribe(std::move(waiter)));
+        FetchState_->RetryOnDrop_ = false;
+    }
+
+    bool CancelIfUnused() noexcept {
+        if (HasActiveWaiters()) {
+            return false;
+        }
+        // A pending reference may still be in transit to the actor
+        FetchState_->RetryOnDrop_ = true;
+        Drop();
+        return true;
     }
 
     Y_FORCE_INLINE bool HasActiveWaiters() const noexcept {
@@ -277,7 +296,13 @@ Y_FORCE_INLINE void TPageFetchImpl<TTraits>::Drop() noexcept {
         return;
     }
     auto cacheOp = cache->BeginOperation();
-    FailReady(cacheOp);
+    if (FetchState_->RetryOnDrop_) {
+        TOperationItemRef<TTraits> owner(cacheOp.SpaceOperation(), FetchState_->Page().CacheItem());
+        cacheOp.Fetches().Fail(owner, *FetchState_, true);
+        FetchState_.Drop();
+    } else {
+        FailReady(cacheOp);
+    }
 }
 
 template <class TTraits>

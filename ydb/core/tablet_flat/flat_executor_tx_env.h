@@ -11,7 +11,9 @@
 #include "flat_store_hotdog.h"
 #include "flat_store_solid.h"
 #include <util/generic/hash_set.h>
+#include <algorithm>
 #include <optional>
+#include <utility>
 #include <ydb/core/util/pb.h>
 #include <ydb/core/tablet_flat/protos/flat_executor.pb.h>
 
@@ -89,11 +91,35 @@ namespace NTabletFlatExecutor {
             auto readScope = env.BeginOpBatch();
             const ui32 pageHash = hash ? *hash : HashPageKey(item, static_cast<ui64>(offset));
             auto sharedBody = OpBatch_->ProcessPage([&](auto& cacheOp) {
-                return pageCollection->TryGetPage(cacheOp, offset, pageHash);
+                if (!env.AdmitMisses) {
+                    return pageCollection->TryGetPage(cacheOp, offset, pageHash);
+                }
+                NSharedCache::TCachePageRef page;
+                NSharedCache::TPageFetch fetch;
+                NSharedCache::TCacheItemRef pending;
+                std::optional<NTable::NPage::TPageLocation> resolved;
+                const auto resolve = [&]() -> NTable::NPage::TPageLocation {
+                    if (!resolved) {
+                        resolved = resolveLocation();
+                    }
+                    return *resolved;
+                };
+                const auto status = cacheOp.FindOrInsertPage(
+                    *pageCollection, offset, pageHash, resolve, page, fetch, pending);
+                if (status != NSharedCache::ECacheResultStatus::Hit) {
+                    const auto location = fetch ? fetch.Location()
+                        : pending ? Cache.PendingLocation(pending)
+                                  : resolve();
+                    RecordAdmission(
+                        env, pageCollection, location, std::move(fetch), std::move(pending));
+                }
+                return page;
             });
 
             if (!sharedBody) {
-                env.ToLoadPage(resolveLocation(), pageCollection);
+                if (!env.AdmitMisses) {
+                    env.ToLoadPage(resolveLocation(), pageCollection);
+                }
                 return nullptr;
             }
 
@@ -110,6 +136,40 @@ namespace NTabletFlatExecutor {
         }
 
     private:
+        template <class TEnv>
+        void RecordAdmission(
+                TEnv& env,
+                TPageCollection* collection,
+                const NTable::TPageLocation& location,
+                NSharedCache::TPageFetch fetch,
+                NSharedCache::TCacheItemRef pending)
+        {
+            const bool first = env.ToLoadPage(location, collection);
+            if (!first && !fetch && !pending) {
+                return;
+            }
+            auto& request = env.Prepared[collection->Id()];
+            if (!first) {
+                // A retry can acquire a handle for an earlier resource miss
+                const auto previous =
+                    std::find(request.Locations.begin(), request.Locations.end(), location);
+                if (previous == request.Locations.end()) {
+                    return;
+                }
+                request.Locations.erase(previous);
+            }
+            if (!fetch && !pending) {
+                request.Locations.push_back(location);
+                return;
+            }
+
+            if (fetch) {
+                request.Fetches.push_back(std::move(fetch));
+            } else {
+                request.Pending.push_back(std::move(pending));
+            }
+        }
+
         TBackend& Cache;
         TSeat& Seat;
         std::optional<TBackend::TOpBatch> OpBatch_;
@@ -205,7 +265,7 @@ namespace NTabletFlatExecutor {
             return index ? isIndex || type == NTable::NPage::EPage::Undef : !isIndex;
         }
 
-        void ToLoadPage(const TPageLocation& location, TPageCollection *pageCollection) {
+        bool ToLoadPage(const TPageLocation& location, TPageCollection* pageCollection) {
             auto res = ToLoad[Cache.GetCollectionId(pageCollection)].insert(location);
             if (res.second) {
                 Stats.ToLoadPages++;
@@ -214,6 +274,7 @@ namespace NTabletFlatExecutor {
             } else {
                 Y_ASSERT(res.first->Type == location.Type && res.first->Size == location.Size && res.first->Crc32 == location.Crc32);
             }
+            return res.second;
         }
 
     protected:
@@ -265,6 +326,19 @@ namespace NTabletFlatExecutor {
 
     public:
         TPageRequests ObtainToLoad() override {
+            if (AdmitMisses) {
+                for (auto& entry : Prepared) {
+                    auto& request = entry.second;
+                    std::sort(request.Locations.begin(), request.Locations.end());
+                    std::sort(
+                        request.Fetches.begin(), request.Fetches.end(),
+                        [](const auto& left, const auto& right) {
+                            return left.Location().Offset < right.Location().Offset;
+                        });
+                }
+                ToLoad.clear();
+                return std::exchange(Prepared, {});
+            }
             TPageRequests result;
             for (auto& [pageCollectionId, pages_] : ToLoad) {
                 TVector<TPageLocation> pages(pages_.begin(), pages_.end());
@@ -278,11 +352,13 @@ namespace NTabletFlatExecutor {
 
     protected:
         TPageAccess Cache;
+        bool AdmitMisses = false;
 
     private:
         friend TPageAccess;
 
         THashMap<TLogoBlobID, THashSetOfLocation> ToLoad;
+        TPageRequests Prepared;
 
         bool ReadMissingReferences = false;
         ui64 MissingReferencesSize_ = 0;
@@ -503,6 +579,10 @@ namespace NTabletFlatExecutor {
 
     struct TPageCollectionTxEnv final : TPageCollectionTxEnvImpl<TPageCollectionReadEnv> {
         using TPageCollectionTxEnvImpl::TPageCollectionTxEnvImpl;
+
+        void EnablePageAdmission() noexcept {
+            AdmitMisses = true;
+        }
 
     protected:
         const TSharedData* TryGetPrefetchedPage(
