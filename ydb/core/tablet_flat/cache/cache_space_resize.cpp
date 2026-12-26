@@ -208,9 +208,11 @@ bool TCacheSpace::DrainHotResize(THotResize& resize, ui32& level, ui64& raw) noe
     }
 
     const ui64 slot = resize.NextCutSlot_++;
-    level = HotLevelForSlot(slot, resize.OldEffectiveHotSlots_);
     raw = NewestView().Tiers[resize.Tier_].HotStorage.Slots[slot].exchange(
         0, std::memory_order_acq_rel);
+    if (raw != 0) {
+        level = HotLevelForSlot(slot, resize.OldEffectiveHotSlots_);
+    }
     if (resize.NextCutSlot_ == resize.OldEffectiveHotSlots_) {
         resize.Reset();
     }
