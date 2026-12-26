@@ -677,6 +677,17 @@ private:
     };
 
     struct TPageInsertCandidate {
+        TPageInsertCandidate(
+                TCollectionCacheItem collection,
+                const NTable::NPage::TPageLocation& page,
+                EStickyState sticky) noexcept
+            : Key(TCacheKey::Page(collection, static_cast<ui64>(page.Offset)))
+            , Size(page.Size)
+            , Type(page.Type)
+            , Crc32(page.Crc32)
+            , Sticky(sticky)
+        {}
+
         static constexpr bool IsPageKind() noexcept {
             return true;
         }
@@ -830,11 +841,6 @@ private:
         return cacheOp.FindOrInsert(keyedCandidate, ref);
     }
 
-    static TPageInsertCandidate BuildPageInsertCandidate(
-        TCollectionCacheItem collection,
-        const NTable::NPage::TPageLocation& page,
-        EStickyState sticky) noexcept;
-
     ECacheResultStatus FindOrInsert(
         TCollectionCacheItem collection,
         const NTable::NPage::TPageLocation& page,
@@ -853,7 +859,7 @@ private:
         Y_DEBUG_ABORT_UNLESS(page && page.Type != NTable::NPage::EPage::Undef && waiter);
         Y_DEBUG_ABORT_UNLESS(sticky == EStickyState::None || sticky == EStickyState::Sticky);
         auto cacheOp = BeginOperation();
-        TPageInsertCandidate candidate = BuildPageInsertCandidate(collection, page, sticky);
+        TPageInsertCandidate candidate(collection, page, sticky);
         const ECacheResultStatus status =
             cacheOp.FindOrInsertPage(candidate, std::move(waiter), hit, fetch);
         TStats stats;
@@ -895,13 +901,11 @@ private:
         TSpaceOperation& spaceOp,
         TCollection& collection,
         TArrayRef<TCachePageRequestImpl<TTraits>> requests,
-        TVector<TPageInsertCandidate>& candidates,
-        ui64& reservedBytes) noexcept;
+        TVector<TPageInsertCandidate>& candidates) noexcept;
     bool AllocatePageBatch(
         TSpaceOperation& spaceOp,
         TCollection& collection,
         TVector<TPageInsertCandidate>& candidates,
-        ui64 reservedBytes,
         bool waitForMemory,
         EPageAdmission admission) noexcept;
 

@@ -11,6 +11,7 @@
 #include <util/generic/scope.h>
 #include <util/system/spinlock.h>
 
+#include <algorithm>
 #include <type_traits>
 #include <thread>
 #include <utility>
@@ -849,21 +850,6 @@ bool TCache::PrepareCandidate(TSpaceOperation& spaceOp, TCollectionValueCandidat
 }
 
 CACHE_TEMPLATE
-typename TCache::TPageInsertCandidate TCache::BuildPageInsertCandidate(
-    TCollectionCacheItem collection,
-    const NTable::NPage::TPageLocation& page,
-    EStickyState sticky) noexcept
-{
-    return {
-        .Key = TCacheKey::Page(collection, static_cast<ui64>(page.Offset)),
-        .Size = page.Size,
-        .Type = page.Type,
-        .Crc32 = page.Crc32,
-        .Sticky = sticky,
-    };
-}
-
-CACHE_TEMPLATE
 ECacheResultStatus TCache::FindOrInsert(
     TCollectionCacheItem collection,
     const NTable::NPage::TPageLocation& page,
@@ -876,7 +862,7 @@ ECacheResultStatus TCache::FindOrInsert(
     inserted = {};
     hit.Drop();
     auto cacheOp = BeginOperation();
-    TPageInsertCandidate candidate = BuildPageInsertCandidate(collection, page, sticky);
+    TPageInsertCandidate candidate(collection, page, sticky);
     TOperationItemRef ref(cacheOp);
     const ECacheResultStatus status = cacheOp.FindOrInsert(candidate, ref.Get());
     switch (status) {
@@ -957,16 +943,15 @@ bool TCache::PreparePageBatch(
     TSpaceOperation& spaceOp,
     TCollection& collection,
     TArrayRef<TCachePageRequestImpl<TTraits>> requests,
-    TVector<TPageInsertCandidate>& candidates,
-    ui64& reservedBytes) noexcept
+    TVector<TPageInsertCandidate>& candidates) noexcept
 {
     auto cacheOp = BindOperation(spaceOp);
     if (requests.size() > Max<ui32>()) {
         return false;
     }
-    reservedBytes = 0;
     candidates.reserve(requests.size());
-    THashSet<ui64> preparedOffsets;
+    std::optional<ui64> previousMiss;
+    bool ordered = true;
     for (const TCachePageRequestImpl<TTraits>& request : requests) {
         Y_DEBUG_ABORT_UNLESS(
             request.Location
@@ -975,7 +960,7 @@ bool TCache::PreparePageBatch(
         Y_DEBUG_ABORT_UNLESS(
             request.Location.Size <= Max<ui64>() - NActors::TSharedData::OverheadSize);
 
-        TPageInsertCandidate candidate = BuildPageInsertCandidate(
+        auto& candidate = candidates.emplace_back(
             collection.CacheItem, request.Location,
             request.Sticky ? EStickyState::Sticky : EStickyState::None);
         candidate.CollectionOwnerHeld = true;
@@ -984,16 +969,34 @@ bool TCache::PreparePageBatch(
         NDetail::TFoundItem resident;
         candidate.Prepare =
             cacheOp.FindPage(collection.CacheItem, candidate.Key.Word(1), candidate.Hash, resident)
-                == ECacheResultStatus::Miss
-            && preparedOffsets.insert(static_cast<ui64>(request.Location.Offset)).second;
+                == ECacheResultStatus::Miss;
         if (candidate.Prepare) {
-            const ui64 pageBytes = TCacheItems<TTraits>::AccountedPageBytes(candidate.Size);
-            if (reservedBytes > Max<ui64>() - pageBytes) {
-                return false;
+            const ui64 offset = candidate.Key.Word(1);
+            if (previousMiss) {
+                ordered &= offset >= *previousMiss;
+                candidate.Prepare = offset != *previousMiss;
             }
-            reservedBytes += pageBytes;
+            previousMiss = offset;
         }
-        candidates.push_back(std::move(candidate));
+    }
+
+    // Sort only miss indices, preserving request order and the first miss for each offset
+    if (!ordered) {
+        TVector<ui32> misses;
+        for (ui32 i = 0; i < candidates.size(); ++i) {
+            if (candidates[i].Prepare) {
+                misses.push_back(i);
+            }
+        }
+        std::sort(misses.begin(), misses.end(), [&](ui32 a, ui32 b) {
+            const ui64 left = candidates[a].Key.Word(1);
+            const ui64 right = candidates[b].Key.Word(1);
+            return left == right ? a < b : left < right;
+        });
+        for (size_t i = 1; i < misses.size(); ++i) {
+            auto& candidate = candidates[misses[i]];
+            candidate.Prepare = candidate.Key.Word(1) != candidates[misses[i - 1]].Key.Word(1);
+        }
     }
     return true;
 }
@@ -1003,14 +1006,22 @@ bool TCache::AllocatePageBatch(
     TSpaceOperation& spaceOp,
     TCollection& collection,
     TVector<TPageInsertCandidate>& candidates,
-    ui64 reservedBytes,
     bool waitForMemory,
     EPageAdmission admission) noexcept
 {
     auto cacheOp = BindOperation(spaceOp);
+    ui64 reservedBytes = 0;
     ui64 preparedPages = 0;
     for (const TPageInsertCandidate& candidate : candidates) {
-        preparedPages += candidate.Prepare ? 1 : 0;
+        if (!candidate.Prepare) {
+            continue;
+        }
+        const ui64 pageBytes = TCacheItems<TTraits>::AccountedPageBytes(candidate.Size);
+        if (reservedBytes > Max<ui64>() - pageBytes) {
+            return false;
+        }
+        reservedBytes += pageBytes;
+        ++preparedPages;
     }
     const bool wantsInMemory = collection.GetCacheMode() == ECacheMode::TryKeepInMemory;
     if (wantsInMemory) {
@@ -1111,7 +1122,6 @@ bool TCache::FindOrInsertBatch(
     }
 
     TVector<TPageInsertCandidate> candidates;
-    ui64 reservedBytes;
 
     auto cacheOp = BindOperation(spaceOp);
     TOperationItemRef collectionRef(spaceOp, cacheOp.TryAcquireStructural(collection.CacheItem()));
@@ -1142,14 +1152,14 @@ bool TCache::FindOrInsertBatch(
     {
         return false;
     }
-    if (!PreparePageBatch(spaceOp, owner, requests, candidates, reservedBytes)) {
+    if (!PreparePageBatch(spaceOp, owner, requests, candidates)) {
         return false;
     }
     for (auto& candidate : candidates) {
         candidate.Admission = admission;
     }
     InvokeHook(ECacheHookPoint::AfterPageBatchPrepared, collection.CacheItem());
-    if (!AllocatePageBatch(spaceOp, owner, candidates, reservedBytes, waitForMemory, admission)) {
+    if (!AllocatePageBatch(spaceOp, owner, candidates, waitForMemory, admission)) {
         return false;
     }
 

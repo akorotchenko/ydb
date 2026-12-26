@@ -7846,6 +7846,44 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         UNIT_ASSERT(
             TCacheTestAccess::EraseCollection(*fixture.Cache, fixture.Registry, collection));
     }
+    Y_UNIT_TEST(UnorderedBatchReservesOnlyFirstMissPerOffset) {
+        TFixture fixture;
+        const TLogoBlobID id(85, 86, 87);
+        const TCollectionCacheItem collection =
+            AllocateCollection(*fixture.Cache, TCacheKey::Collection(id));
+        UNIT_ASSERT(collection);
+        UNIT_ASSERT(
+            TCacheTestAccess::MakeReady(
+                *fixture.Cache, fixture.Registry, collection, MakeCollection(id)));
+        const ui64 pageBytes = 4096 + NActors::TSharedData::OverheadSize;
+        const ui64 initial = fixture.Cache->PayloadUsage();
+        UNIT_ASSERT(fixture.Cache->UpdateCurrentLimit(initial + 2 * pageBytes));
+        std::atomic<ui32> completed = 0;
+        std::atomic<ui32> ready = 0;
+        std::atomic<ui64> completedItem = 0;
+        TVector<TTestCachePageRequest> requests;
+        for (ui32 offset : { 3u, 1u, 3u, 1u }) {
+            requests.emplace_back(
+                MakePageLocation(offset),
+                new TTestPageFetchWaiter(completed, ready, completedItem));
+        }
+
+        UNIT_ASSERT(fixture.Cache->FindOrInsertBatch(collection, requests));
+        UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->ReservedBytes(), 2 * pageBytes);
+        for (ui32 i = 0; i < 2; ++i) {
+            UNIT_ASSERT(requests[i].Status() == ECacheResultStatus::Inserted);
+            UNIT_ASSERT(requests[i + 2].Status() == ECacheResultStatus::Pending);
+            auto& fetch = requests[i].Fetch();
+            UNIT_ASSERT(fetch.Location() == requests[i].Location);
+            UNIT_ASSERT(DispatchFetch(fetch));
+            UNIT_ASSERT(MakeFetchReady(fetch, MakePageData(fetch.CacheItem().Index())));
+            UNIT_ASSERT_VALUES_EQUAL(completed.load(), 2 * (i + 1));
+            UNIT_ASSERT_VALUES_EQUAL(ready.load(), 2 * (i + 1));
+            UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->ReservedBytes(), (1 - i) * pageBytes);
+        }
+        UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->PayloadUsage(), initial + 2 * pageBytes);
+    }
+
     Y_UNIT_TEST(PageBatchCoalescesDuplicateCandidates) {
         TFixture fixture;
         const TLogoBlobID id(85, 86, 87);
