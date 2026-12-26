@@ -383,8 +383,9 @@ bool TCacheEviction<TTraits>::EnforceCurrentLimit(
     const ui64 soft = Cache_.RetentionLimit();
     const bool currentPressure =
         ExceedsLimit(Cache_.Memory_.PayloadUsage(), Cache_.Memory_.CurrentLimit(), bytes);
-    const bool softPressure = SoftLimitPressure_.exchange(false, std::memory_order_relaxed)
-        || Cache_.Memory_.RetainedBytes() > soft;
+    // Successful cold replacement can leave a stale hint. Recheck limits before shrinking Hot
+    const bool pressureHint = SoftLimitPressure_.exchange(false, std::memory_order_relaxed);
+    const bool retentionPressure = Cache_.Memory_.RetainedBytes() > soft;
     bool progress = false;
     if (currentPressure) {
         progress =
@@ -411,7 +412,7 @@ bool TCacheEviction<TTraits>::EnforceCurrentLimit(
             const bool high = headroom > FractionCeil(EvictableByteBudget(), Cache_.Policy_.Grow)
                 && freeHandles > (usable * 3 + 9) / 10;
             const bool pressure =
-                ExceedsLimit(physical, limit, bytes) || forceShrinkHot || softPressure;
+                ExceedsLimit(physical, limit, bytes) || forceShrinkHot || retentionPressure;
             const auto minimums = Cache_.Policy_.HotMinimums(HasInMemoryWork());
             for (auto tier : { ECacheTier::Regular, ECacheTier::InMemory }) {
                 const ui32 slots =
@@ -447,7 +448,7 @@ bool TCacheEviction<TTraits>::EnforceCurrentLimit(
             }
         }
     }
-    if (currentPressure || softPressure || soft == 0) {
+    if (currentPressure || pressureHint || retentionPressure || soft == 0) {
         progress = ReclaimToLimits(spaceOp, soft, CacheTransitionWorkBatch, bytes) || progress;
         if (Cache_.Memory_.RetainedBytes() > soft) {
             SoftLimitPressure_.store(true, std::memory_order_relaxed);

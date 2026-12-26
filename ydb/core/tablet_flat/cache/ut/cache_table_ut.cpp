@@ -14952,6 +14952,33 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         fixture.Cache->EnforceCurrentLimit();
         UNIT_ASSERT(TCacheTestAccess::EffectiveHotSlots(*fixture.Cache) > hotSlots);
     }
+    Y_UNIT_TEST(ColdReplacementKeepsHotSizeInsideHysteresisBand) {
+        TFixture fixture;
+        auto& cache = *fixture.Cache;
+        const ui64 pageBytes = 4096 + NActors::TSharedData::OverheadSize;
+        const ui64 limit = 20 * pageBytes;
+        UNIT_ASSERT(cache.UpdateCurrentLimit(limit));
+        UNIT_ASSERT(cache.UpdateSoftLimitOverride(limit));
+        const auto collection = MakeCollectionCacheItem(507, 508);
+        for (ui32 offset = 0; offset < 20; ++offset) {
+            const auto page = InsertReadyPage(cache, TCacheKey::Page(collection, offset));
+            if (offset < 6) {
+                UNIT_ASSERT(TCacheTestAccess::EvictFromHot(cache, page));
+            }
+        }
+
+        const ui64 hotSlots = TCacheTestAccess::EffectiveHotSlots(cache);
+        UNIT_ASSERT(hotSlots > TCacheTestAccess::MinimumHotSlots(cache));
+        UNIT_ASSERT_VALUES_EQUAL(cache.PayloadUsage(), limit);
+        UNIT_ASSERT(TCacheTestAccess::TryReserve(cache, pageBytes, 1));
+        UNIT_ASSERT_VALUES_EQUAL(cache.PayloadUsage(), limit);
+        UNIT_ASSERT(cache.RetainedBytes() < cache.RetentionLimit());
+        // The remaining five cold pages provide 25% headroom, between shrink and growth
+        UNIT_ASSERT_VALUES_EQUAL(cache.ColdReclaimableBytes(), limit / 4);
+        cache.EnforceCurrentLimit();
+        UNIT_ASSERT_VALUES_EQUAL(TCacheTestAccess::EffectiveHotSlots(cache), hotSlots);
+        TCacheTestAccess::ReleaseReservation(cache, pageBytes, 1);
+    }
     Y_UNIT_TEST(IncomingPayloadPreventsHotGrowthAbovePolicyLimitWithColdHeadroom) {
         TFixture fixture;
         const TCollectionCacheItem collection = MakeCollectionCacheItem(509, 510);
