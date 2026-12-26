@@ -287,13 +287,14 @@ public:
             collection, requests, recordStats, waitForMemory, EPageAdmission::Bounded);
     }
 
-    Y_FORCE_INLINE bool FindOrInsertTransactionBatch(
+    Y_FORCE_INLINE bool FindOrInsertDemandBatch(
             TCollectionCacheItem collection,
             TArrayRef<TCachePageRequestImpl<TTraits>> requests,
-            bool recordStats = true) noexcept
+            bool recordStats = true,
+            bool claimHandles = false) noexcept
     {
         return FindOrInsertBatch(
-            collection, requests, recordStats, true, EPageAdmission::Transaction);
+            collection, requests, recordStats, true, EPageAdmission::Demand, claimHandles);
     }
 
     // In-memory preload waits for available resources
@@ -713,7 +714,7 @@ private:
 
     enum class EPageAdmission {
         Bounded,
-        Transaction,
+        Demand,
         Preload,
         Written,
         ReadAhead,
@@ -757,7 +758,7 @@ private:
             , CollectionOwnerHeld(true)
             , WaitForMemory(true)
             , ResolveLocation(&resolveLocation)
-            , Admission(EPageAdmission::Transaction)
+            , Admission(EPageAdmission::Demand)
         {}
 
         static constexpr bool IsPageKind() noexcept {
@@ -771,6 +772,7 @@ private:
         ui32 Crc32 = 0;
         EStickyState Sticky = EStickyState::None;
         ui32 Hash = Key.Hash();
+        TCacheItem* SpareHandle = nullptr;
         TCacheItem CacheItem;
         bool CollectionOwnerHeld =
             false; // the caller pins the collection through candidate retries
@@ -989,14 +991,16 @@ private:
         TArrayRef<TCachePageRequestImpl<TTraits>> requests,
         bool recordStats,
         bool waitForMemory,
-        EPageAdmission admission) noexcept;
+        EPageAdmission admission,
+        bool claimHandles = false) noexcept;
     bool FindOrInsertBatch(
         TSpaceOperation& spaceOp,
         TCollectionCacheItem collection,
         TArrayRef<TCachePageRequestImpl<TTraits>> requests,
         bool recordStats,
         bool waitForMemory,
-        EPageAdmission admission) noexcept;
+        EPageAdmission admission,
+        bool claimHandles = false) noexcept;
     ECacheResultStatus FindOrInsertCollection(
         TSpaceOperation& spaceOp,
         TCollectionRegistry* registry,

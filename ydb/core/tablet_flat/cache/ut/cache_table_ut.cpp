@@ -8202,7 +8202,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         UNIT_ASSERT(FailFetch(fetch));
     }
 
-    Y_UNIT_TEST(TransactionBatchSharesOneLazyInsertionAcrossSubscribers) {
+    Y_UNIT_TEST(DemandBatchSharesOneLazyInsertionAcrossSubscribers) {
         TPageAttachmentFixture fixture;
         auto& cache = *fixture.Cache;
 
@@ -8234,7 +8234,9 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         };
         const auto reserved = cache.ReservedBytes();
         TCacheHookGuard guard(cache, hooks);
-        UNIT_ASSERT(cache.FindOrInsertTransactionBatch(fixture.Item, requests));
+        const auto freeHandles = AvailableFreeHandles(cache);
+        UNIT_ASSERT(cache.FindOrInsertDemandBatch(fixture.Item, requests, true, true));
+        UNIT_ASSERT_VALUES_EQUAL(AvailableFreeHandles(cache), freeHandles - 1);
         UNIT_ASSERT(requests[0].Status() == ECacheResultStatus::Inserted);
         UNIT_ASSERT(requests[1].Status() == ECacheResultStatus::Pending);
         UNIT_ASSERT_VALUES_EQUAL(cache.ReservedBytes(), reserved);
@@ -8245,10 +8247,42 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         UNIT_ASSERT(first.CacheItem() == second.CacheItem());
 
         TTestCachePageRequest hit(location, MakeIntrusive<TPageFetchWaiter>());
-        UNIT_ASSERT(cache.FindOrInsertTransactionBatch(fixture.Item, { &hit, 1 }));
+        UNIT_ASSERT(cache.FindOrInsertDemandBatch(fixture.Item, { &hit, 1 }));
         UNIT_ASSERT(hit.Status() == ECacheResultStatus::Hit);
         UNIT_ASSERT_VALUES_EQUAL(counts.Prepared, 0);
         UNIT_ASSERT_VALUES_EQUAL(counts.Positions, 1);
+    }
+
+    Y_UNIT_TEST(DemandBatchKeepsSubscribersWhenTheLastHandleIsUsed) {
+        TPageAttachmentFixture fixture;
+        auto& cache = *fixture.Cache;
+        for (ui64 id = 1000; AvailableFreeHandles(cache) > 1; ++id) {
+            const TLogoBlobID label(83, 84, id);
+            const auto item = AllocateCollection(cache, TCacheKey::Collection(label));
+            UNIT_ASSERT(cache.MakeReady(item, MakeCollection(label)));
+        }
+        UNIT_ASSERT_VALUES_EQUAL(AvailableFreeHandles(cache), 1);
+        TTestCachePageRef page;
+        auto subscriber = MakeIntrusive<TAcquiringPageFetchWaiter>(cache, page);
+        TTestCachePageRequest requests[] = {
+            { MakePageLocation(0), MakeIntrusive<TPageFetchWaiter>() },
+            { MakePageLocation(1), MakeIntrusive<TPageFetchWaiter>() },
+            { MakePageLocation(0), subscriber },
+        };
+        UNIT_ASSERT(!cache.FindOrInsertDemandBatch(fixture.Item, requests, true, true));
+        UNIT_ASSERT_VALUES_EQUAL(AvailableFreeHandles(cache), 1);
+        UNIT_ASSERT(requests[0].Waiter && requests[1].Waiter && requests[2].Waiter);
+        UNIT_ASSERT(cache.FindOrInsertDemandBatch(fixture.Item, requests));
+        UNIT_ASSERT(requests[0].Status() == ECacheResultStatus::Inserted);
+        UNIT_ASSERT(requests[1].Status() == ECacheResultStatus::NoResource);
+        UNIT_ASSERT(requests[2].Status() == ECacheResultStatus::Pending);
+        auto& fetch = requests[0].Fetch();
+        UNIT_ASSERT(cache.TryReserveFetchBatch({ &fetch, 1 }));
+        const auto item = fetch.CacheItem();
+        UNIT_ASSERT(MakeFetchReady(fetch, MakePageData(item.Index())));
+        UNIT_ASSERT(subscriber->Ready());
+        UNIT_ASSERT(page.CacheItem() == item);
+        UNIT_ASSERT_VALUES_EQUAL(cache.ReservedBytes(), 0);
     }
 
     Y_UNIT_TEST(PairedInMemoryCreditsBoundUniquePendingAndIgnoreSubscribers) {

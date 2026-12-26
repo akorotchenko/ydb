@@ -758,8 +758,8 @@ bool TCache::PrepareCandidate(TSpaceOperation& spaceOp, TPageInsertCandidate& ca
     auto cacheOp = BindOperation(spaceOp);
     const TCollectionCacheItem collection =
         TCollectionCacheItem::FromValidated(TCacheItem::FromRaw(candidate.Key.Word(0)));
-    if (candidate.Admission == EPageAdmission::Transaction) {
-        // A transaction pins the collection, but it may already be detached
+    if (candidate.Admission == EPageAdmission::Demand) {
+        // The caller pins the collection, but it may already be detached
         if (!spaceOp.Contains(collection.CacheItem())) {
             return false;
         }
@@ -797,10 +797,12 @@ bool TCache::PrepareCandidate(TSpaceOperation& spaceOp, TPageInsertCandidate& ca
             ReleaseReservation(reservedBytes, 1);
         }
     } else if (candidate.WaitForMemory) {
-        // The actor reserves a transaction batch together to avoid partial reservations
-        reserved = candidate.Admission != EPageAdmission::Transaction
-            && cacheOp.TryReserve(reservedBytes, 1);
-        cacheItem = cacheOp.Allocate();
+        // The actor reserves demand fetches together to avoid partial reservations
+        reserved =
+            candidate.Admission != EPageAdmission::Demand && cacheOp.TryReserve(reservedBytes, 1);
+        cacheItem = candidate.SpareHandle
+            ? std::exchange(*candidate.SpareHandle, TCacheItem{})
+            : cacheOp.Allocate();
         if (cacheItem.IsNull() && reserved) {
             ReleaseReservation(reservedBytes, 1);
         }
@@ -1116,7 +1118,8 @@ bool TCache::FindOrInsertBatch(
     TArrayRef<TCachePageRequestImpl<TTraits>> requests,
     bool recordStats,
     bool waitForMemory,
-    EPageAdmission admission) noexcept
+    EPageAdmission admission,
+    bool claimHandles) noexcept
 {
     if (requests.empty()) {
         return true;
@@ -1124,7 +1127,8 @@ bool TCache::FindOrInsertBatch(
 
     auto cacheOp = BeginOperation();
     return FindOrInsertBatch(
-        cacheOp.SpaceOperation(), collection, requests, recordStats, waitForMemory, admission);
+        cacheOp.SpaceOperation(), collection, requests, recordStats, waitForMemory, admission,
+        claimHandles);
 }
 
 CACHE_TEMPLATE
@@ -1134,7 +1138,8 @@ bool TCache::FindOrInsertBatch(
     TArrayRef<TCachePageRequestImpl<TTraits>> requests,
     bool recordStats,
     bool waitForMemory,
-    EPageAdmission admission) noexcept
+    EPageAdmission admission,
+    bool claimHandles) noexcept
 {
     if (requests.empty()) {
         return true;
@@ -1171,11 +1176,36 @@ bool TCache::FindOrInsertBatch(
     {
         return false;
     }
-    const bool transaction = admission == EPageAdmission::Transaction;
+    const bool demand = admission == EPageAdmission::Demand;
     if (requests.size() > Max<ui32>()) {
         return false;
     }
-    if (!transaction) {
+    // A caller without a restart gate must own enough handles before subscribing to any page
+    TVector<TCacheItem> spares;
+    Y_DEFER {
+        for (const auto item : spares) {
+            if (!item.IsNull()) {
+                const auto state = THandleState::FromRaw(
+                    spaceOp.Handles()[item.Index()].State.load(std::memory_order_relaxed));
+                cacheOp.Items().DiscardCandidate(item, state.Kind(), 0);
+            }
+        }
+    };
+    if (claimHandles) {
+        Y_DEBUG_ABORT_UNLESS(demand);
+        if (spaceOp.AvailableHandleCount() < requests.size()) {
+            return false;
+        }
+        spares.reserve(requests.size());
+        for (size_t i = 0; i < requests.size(); ++i) {
+            const auto spare = cacheOp.Items().AllocateForPreload();
+            if (spare.IsNull()) {
+                return false;
+            }
+            spares.push_back(spare);
+        }
+    }
+    if (!demand) {
         PreparePageBatch(spaceOp, owner, requests, candidates);
         for (auto& candidate : candidates) {
             candidate.Admission = admission;
@@ -1197,9 +1227,10 @@ bool TCache::FindOrInsertBatch(
             return cacheOp.FindOrInsertPage(candidate, std::move(request.Waiter), page, fetch);
         };
         ECacheResultStatus status;
-        if (transaction) {
+        if (demand) {
             TPageInsertCandidate candidate(collection, request);
             candidate.WaitForMemory = true;
+            candidate.SpareHandle = claimHandles ? &spares[index] : nullptr;
             candidate.Admission = admission;
             status = insert(candidate);
         } else {
@@ -1425,7 +1456,7 @@ ECacheResultStatus TCache::FindOrInsert(
             if (candidate.CacheItem.IsNull()) {
                 bool reusePosition = false;
                 if constexpr (std::is_same_v<TKeyedCandidate, TPageInsertCandidate>) {
-                    reusePosition = candidate.Admission == EPageAdmission::Transaction;
+                    reusePosition = candidate.Admission == EPageAdmission::Demand;
                 }
                 if (!reusePosition) {
                     cacheOp.DropInsertOwner(found);
