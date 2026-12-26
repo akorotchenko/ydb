@@ -1206,13 +1206,6 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
         if (!completion->IsActive() || completion->Locations().empty()) {
             return true;
         }
-        auto admission = MakeHolder<TQueuedRequest>();
-        admission->Sender = sender;
-        admission->Completion = completion;
-        admission->CollectionItem = owner ? owner->CacheItem : TCollectionCacheItem{};
-        admission->Priority = msg.Priority;
-        admission->ReadAhead = msg.ReadAhead;
-        admission->TraceId = std::move(msg.TraceId);
         const auto& locations = completion->Locations();
         Y_ENSURE(msg.Sticky.empty() || msg.Sticky.size() == locations.size());
         auto& request = requestIt->second;
@@ -1229,22 +1222,31 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
                 completion->Cancel(TPageRequestCompletion::EReplyMode::Now);
                 return true;
             }
-            AdoptAdmittedPages(*admission, msg, request, *owner, fallback);
+            AdoptAdmittedPages(msg, request, *owner, fallback);
         }
-        admission->AdmissionIndices.reserve(fallback);
-        for (ui32 index = 0; index < fallback; ++index) {
-            admission->AdmissionIndices.push_back(index);
-        }
-        if (admission->AdmissionIndices && !TryAdmitPages(*admission, attached)) {
-            if (eventCookie == InMemoryPreloadResultCookie) {
-                requestIt->second.Cancelled = true;
-                completion->Cancel(TPageRequestCompletion::EReplyMode::Now);
-                ActualizeCacheSizeLimit();
-                return false;
-            } else if (RestartBlockedWalk(*admission)) {
-                TryAdmitPages(*admission);
-            } else {
-                ResourceWaits.push_back(std::move(admission));
+        if (fallback) {
+            auto admission = MakeHolder<TQueuedRequest>();
+            admission->Sender = sender;
+            admission->Completion = completion;
+            admission->CollectionItem = owner ? owner->CacheItem : TCollectionCacheItem{};
+            admission->Priority = msg.Priority;
+            admission->ReadAhead = msg.ReadAhead;
+            admission->TraceId = std::move(msg.TraceId);
+            admission->AdmissionIndices.reserve(fallback);
+            for (ui32 index = 0; index < fallback; ++index) {
+                admission->AdmissionIndices.push_back(index);
+            }
+            if (!TryAdmitPages(*admission, attached)) {
+                if (eventCookie == InMemoryPreloadResultCookie) {
+                    requestIt->second.Cancelled = true;
+                    completion->Cancel(TPageRequestCompletion::EReplyMode::Now);
+                    ActualizeCacheSizeLimit();
+                    return false;
+                } else if (RestartBlockedWalk(*admission)) {
+                    TryAdmitPages(*admission);
+                } else {
+                    ResourceWaits.push_back(std::move(admission));
+                }
             }
         }
         RetryResourceWaits();
@@ -1252,24 +1254,13 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
         return true;
     }
 
-    void AdoptAdmittedPages(
-            TQueuedRequest& admission,
-            TEvRequest& msg,
-            TRequest& request,
-            TCollection& owner,
-            ui32 fallback)
-    {
-        const auto& locations = admission.Completion->Locations();
-        TVector<TCachePageRequest> requests;
-        requests.reserve(locations.size() - fallback);
-        admission.AdmissionIndices.reserve(locations.size() - fallback);
+    void AdoptAdmittedPages(TEvRequest& msg, TRequest& request, TCollection& owner, ui32 fallback) {
+        const auto& locations = request.Completion->Locations();
+        ui32 index = fallback;
         ui64 bytes = 0;
-        auto addPage = [&]() -> TCachePageRequest& {
-            const ui32 index = fallback + requests.size();
-            admission.AdmissionIndices.push_back(index);
+        auto bind = [&] {
             bytes += locations[index].Size;
-            return requests.emplace_back(
-                locations[index], new TRequestPageWaiter(admission.Completion, index));
+            return MakeIntrusive<TRequestPageWaiter>(request.Completion, index++);
         };
         TVector<TPageFetch> readAhead;
         for (auto& fetch : msg.Fetches) {
@@ -1284,29 +1275,51 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
                     }
                 });
             }
-            auto& page = addPage();
-            fetch.Adopt(std::move(page.Waiter));
+            fetch.Adopt(bind());
             if (promoted) {
                 readAhead.push_back(std::move(fetch));
-                page.SetPending();
-            } else {
-                page.SetInserted(std::move(fetch));
             }
         }
-        for (auto& pending : msg.Pending) {
-            auto& page = addPage();
-            Cache->SubscribePending(std::move(pending), std::move(page.Waiter));
-            page.SetPending();
-        }
-        Cache->RecordPageMisses(admission.AdmissionIndices.size(), bytes);
         if (readAhead) {
-            // Reserve promoted pages independently so unrelated demand misses cannot block them.
-            QueueFetch(
-                std::move(readAhead), admission.Priority, admission.Sender,
-                NWilson::TTraceId(admission.TraceId), admission.Completion, true);
+            EraseIf(msg.Fetches, [](const auto& fetch) {
+                return !fetch;
+            });
         }
-        HandlePageAdmission(
-            admission, requests, request, owner.GetCacheMode() == ECacheMode::TryKeepInMemory);
+        const bool promote = request.ReadAhead || !QueueForPriority(request.Priority);
+        for (auto& pending : msg.Pending) {
+            const auto offset = locations[index].Offset;
+            Cache->SubscribePending(std::move(pending), bind());
+            if (promote) {
+                if (auto queued = TakeQueuedPage(request.CollectionId, offset)) {
+                    msg.Fetches.push_back(std::move(queued));
+                }
+            }
+        }
+        const ui64 pages = index - fallback;
+        Cache->RecordPageMisses(pages, bytes);
+        if (request.EventCookie != InMemoryPreloadResultCookie
+            && request.EventCookie != WalkResultCookie)
+        {
+            Counters.RequestedPages->Add(pages);
+            Counters.RequestedBytes->Add(bytes);
+            Counters.CacheMissPages->Add(pages);
+            Counters.CacheMissBytes->Add(bytes);
+            if (owner.GetCacheMode() == ECacheMode::TryKeepInMemory) {
+                Counters.CacheMissInMemoryPages->Add(pages);
+                Counters.CacheMissInMemoryBytes->Add(bytes);
+            }
+        }
+        if (readAhead) {
+            // Reserve promoted pages independently so unrelated demand misses cannot block them
+            QueueFetch(
+                std::move(readAhead), request.Priority, request.Sender,
+                NWilson::TTraceId(msg.TraceId), request.Completion, true);
+        }
+        if (msg.Fetches) {
+            QueueFetch(
+                std::move(msg.Fetches), request.Priority, request.Sender,
+                NWilson::TTraceId(msg.TraceId), request.Completion, request.ReadAhead);
+        }
     }
 
     bool TryAdmitPages(TQueuedRequest& admission, TCollection* attached = nullptr) {

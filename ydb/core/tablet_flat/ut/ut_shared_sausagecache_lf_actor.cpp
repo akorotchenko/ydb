@@ -676,6 +676,9 @@ struct TSharedPageCacheMock {
             auto& result = *r->Get();
             actual.push_back(TFetch{ result.Cookie, result.PageCollection, {} });
             for (auto& p : r->Get()->Pages) {
+                if (status == NKikimrProto::OK) {
+                    UNIT_ASSERT(p.Page.GetOffset() == p.Offset);
+                }
                 actual.back().Pages.push_back(_P(p.Offset.AsPageIndex()));
                 pages.emplace(p.Offset.AsPageIndex(), std::move(p.Page));
             }
@@ -2646,6 +2649,60 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
         sharedCache.CheckResults(
             { TFetch{ 2, descriptor, { _P(1) } }, TFetch{ 3, descriptor, { _P(1) } } });
         UNIT_ASSERT_VALUES_EQUAL(held.size(), 1);
+    }
+
+    Y_UNIT_TEST(TransactionHandoffPreservesMixedPageIndicesAndReadAheadPromotion) {
+        TSharedPageCacheMock sharedCache;
+        const auto& descriptor = sharedCache.Collection1;
+        auto collection = NTable::NTest::AdmitCollection(TCache::Get(), descriptor);
+        auto insert = [&](ui32 index) {
+            TPageFetch fetch;
+            TCacheItemRef pending;
+            UNIT_ASSERT(
+                AdmitTransactionPage(collection, _P(index), fetch, pending)
+                == ECacheResultStatus::Inserted);
+            return fetch;
+        };
+        auto promoted = insert(1);
+        auto regular = insert(2);
+        auto owner = insert(3);
+        TCacheItemRef pending;
+        TPageFetch fetch;
+        UNIT_ASSERT(
+            AdmitTransactionPage(collection, _P(3), fetch, pending) == ECacheResultStatus::Pending);
+        sharedCache.Request(
+            sharedCache.Sender2, descriptor, { _P(1) }, EPriority::Bulk, 0, {}, true);
+        sharedCache.CheckFetches({});
+
+        const auto requested = sharedCache.Counters->RequestedPages->Val();
+        const auto misses = sharedCache.Counters->CacheMissPages->Val();
+        auto* mixed = new TEvRequest(
+            EPriority::Fast, descriptor, TVector<TPageLocation>{ _P(0) }, ++sharedCache.RequestId);
+        mixed->Fetches.push_back(std::move(promoted));
+        mixed->Fetches.push_back(std::move(regular));
+        mixed->Pending.push_back(std::move(pending));
+        sharedCache.Send(sharedCache.Sender1, mixed, ui64(ERequestTypeCookie::Transaction));
+        sharedCache.CheckFetches(
+            {
+                TFetch{ 10, descriptor, { _P(0) } },
+                TFetch{ 10, descriptor, { _P(1) } },
+                TFetch{ 10, descriptor, { _P(2) } },
+            });
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->RequestedPages->Val(), requested + 4);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->CacheMissPages->Val(), misses + 4);
+
+        auto* leader = new TEvRequest(
+            EPriority::Fast, descriptor, TVector<TPageLocation>{}, ++sharedCache.RequestId);
+        leader->Fetches.push_back(std::move(owner));
+        sharedCache.Send(sharedCache.Sender2, leader, ui64(ERequestTypeCookie::Transaction));
+        sharedCache.CheckFetches({ TFetch{ 10, descriptor, { _P(3) } } });
+        sharedCache.Provide(descriptor, { _P(0), _P(1), _P(2), _P(3) });
+        sharedCache.CheckResults(
+            {
+                TFetch{ 1, descriptor, { _P(1) } },
+                TFetch{ 2, descriptor, { _P(0), _P(1), _P(2), _P(3) } },
+                TFetch{ 3, descriptor, { _P(3) } },
+            });
     }
 
     Y_UNIT_TEST(OversizedTransactionFetchBatchHasTerminalResult) {
