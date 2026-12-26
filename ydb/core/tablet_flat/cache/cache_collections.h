@@ -28,6 +28,7 @@ public:
         return { Cache_, spaceOp };
     }
 
+    void AccountReadyPageAdmission(TCollection& owner, NTable::NPage::EPage type, i64 bytes) noexcept;
     void AddResidentPageBytes(TCollection& owner, NTable::NPage::EPage type, i64 bytes) noexcept;
     void AddReadyPageBytes(TCollection& owner, NTable::NPage::EPage type, i64 bytes) noexcept;
     void PublishInMemoryEligibleBytes(TCollection& owner) noexcept;
@@ -51,6 +52,10 @@ public:
     }
 
 private:
+    void UpdateResidentPageBytes(TCollection& owner, NTable::NPage::EPage type, i64 bytes) noexcept;
+    void UpdateReadyPageBytes(TCollection& owner, NTable::NPage::EPage type, i64 bytes) noexcept;
+    void PublishResidentPageBytes(TCollection& owner) noexcept;
+
     friend class TCacheCollectionsOperation<TTraits>;
     friend class TCacheImpl<TTraits>;
 

@@ -2836,6 +2836,37 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         TTestCacheCollectionRef Owner;
     };
 
+    Y_UNIT_TEST(PageCompletionPublishesCollectionBytesOnce) {
+        TPageAttachmentFixture fixture;
+        auto& cache = *fixture.Cache;
+        ui32 publications = 0;
+        TTestTraits hooks{
+            &publications,
+            [](void* context, ECacheHookPoint point, TCacheItem) noexcept {
+                if (point == ECacheHookPoint::BeforeInMemoryEligibleBytesPublished) {
+                    ++*static_cast<ui32*>(context);
+                }
+            },
+        };
+        TTestCachePageRef held;
+        TPageCacheItem page;
+        {
+            TCacheHookGuard guard(cache, hooks);
+            page = InsertOwnedSizedPage(cache, fixture.Item, 0, 64, 'p', held);
+        }
+        UNIT_ASSERT_VALUES_EQUAL(publications, 1);
+        const auto* owner = TCacheTestAccess::CollectionValue(cache, fixture.Item.Index());
+        const ui64 bytes = held.size() + NActors::TSharedData::OverheadSize;
+        UNIT_ASSERT_VALUES_EQUAL(owner->ResidentPageBytes(), bytes);
+        UNIT_ASSERT_VALUES_EQUAL(owner->ReadyPageBytes(), bytes);
+        UNIT_ASSERT(TCacheTestAccess::EvictFromHot(cache, page));
+        UNIT_ASSERT(TCacheTestAccess::RetirePageResult(cache, page));
+        UNIT_ASSERT_VALUES_EQUAL(owner->ResidentPageBytes(), bytes);
+        UNIT_ASSERT_VALUES_EQUAL(owner->ReadyPageBytes(), 0);
+        held.Drop();
+        UNIT_ASSERT_VALUES_EQUAL(owner->ResidentPageBytes(), 0);
+    }
+
     Y_UNIT_TEST(PageSetOwnsOneCollectionAttachment) {
         for (bool keepOwner : { false, true }) {
             TPageAttachmentFixture fixture;

@@ -567,9 +567,7 @@ void TCache::MakeReadyState(
             usage.AddBytes(static_cast<i64>(bytes));
             usage.AddPage(initial.Kind());
             if (pageOwner) {
-                Collections_.AddResidentPageBytes(
-                    *pageOwner, handle.Metadata.Type, static_cast<i64>(bytes));
-                Collections_.AddReadyPageBytes(
+                Collections_.AccountReadyPageAdmission(
                     *pageOwner, handle.Metadata.Type, static_cast<i64>(bytes));
             }
             Memory_.CompleteReservedBytes(bytes);

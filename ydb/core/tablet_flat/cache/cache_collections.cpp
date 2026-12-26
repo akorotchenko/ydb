@@ -48,7 +48,28 @@ void TCacheCollections<TTraits>::PublishInMemoryEligibleBytes(TCollection& owner
 }
 
 template <class TTraits>
+void TCacheCollections<TTraits>::AccountReadyPageAdmission(
+    TCollection& owner,
+    NTable::NPage::EPage type,
+    i64 bytes) noexcept
+{
+    UpdateResidentPageBytes(owner, type, bytes);
+    UpdateReadyPageBytes(owner, type, bytes);
+    PublishResidentPageBytes(owner);
+}
+
+template <class TTraits>
 void TCacheCollections<TTraits>::AddResidentPageBytes(
+    TCollection& owner,
+    NTable::NPage::EPage type,
+    i64 bytes) noexcept
+{
+    UpdateResidentPageBytes(owner, type, bytes);
+    PublishResidentPageBytes(owner);
+}
+
+template <class TTraits>
+void TCacheCollections<TTraits>::UpdateResidentPageBytes(
     TCollection& owner,
     NTable::NPage::EPage type,
     i64 bytes) noexcept
@@ -67,6 +88,10 @@ void TCacheCollections<TTraits>::AddResidentPageBytes(
     if (type == NTable::NPage::EPage::BTreeIndex) {
         add(owner.BTreeIndexV1ResidentBytes_);
     }
+}
+
+template <class TTraits>
+void TCacheCollections<TTraits>::PublishResidentPageBytes(TCollection& owner) noexcept {
     PublishInMemoryEligibleBytes(owner);
     if (!owner.BytesNotificationPending_.exchange(true, std::memory_order_acq_rel)) {
         Cache_.NotifyCollectionBytesChanged(owner.Id(), owner.CacheItem);
@@ -79,6 +104,16 @@ void TCacheCollections<TTraits>::AddReadyPageBytes(
     NTable::NPage::EPage type,
     i64 bytes) noexcept
 {
+    UpdateReadyPageBytes(owner, type, bytes);
+    PublishInMemoryEligibleBytes(owner);
+}
+
+template <class TTraits>
+void TCacheCollections<TTraits>::UpdateReadyPageBytes(
+    TCollection& owner,
+    NTable::NPage::EPage type,
+    i64 bytes) noexcept
+{
     owner.ReadyPageBytes_.fetch_add(bytes, std::memory_order_relaxed);
     if (type != NTable::NPage::EPage::Skip) {
         owner.InMemoryEligibleReadyBytes_.fetch_add(bytes, std::memory_order_relaxed);
@@ -86,7 +121,6 @@ void TCacheCollections<TTraits>::AddReadyPageBytes(
     if (type == NTable::NPage::EPage::BTreeIndex) {
         owner.BTreeIndexV1ReadyBytes_.fetch_add(bytes, std::memory_order_relaxed);
     }
-    PublishInMemoryEligibleBytes(owner);
 }
 
 template <class TTraits>
