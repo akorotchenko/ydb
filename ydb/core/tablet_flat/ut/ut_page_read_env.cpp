@@ -303,6 +303,32 @@ Y_UNIT_TEST_SUITE_F(TPageReadEnv, NTable::NTest::TTableCacheTest) {
             });
     }
 
+    Y_UNIT_TEST(TransactionMissIsRememberedUntilRequestsAreTaken) {
+        TReadFixture<true> f;
+        const auto& location = f.Locations.front();
+        const auto slot = f.Part->DataSlot({});
+        const auto item = f.Part->PageCollections.at(slot).CacheItem();
+        auto& cache = TCache::Get();
+        UNIT_ASSERT(cache.DetachCollection(item));
+        f.Backend->WithTransactionPages(
+            f.Database, *f.Seat, [&](ITransactionPages& pages, TTransactionEnv&) {
+                UNIT_ASSERT(!pages.TryGetPage(f.Part.Get(), location, {}));
+                const auto owner =
+                    NTable::NTest::AdmitCollection(cache, f.Part->GetPageCollectionRef(slot));
+                UNIT_ASSERT(owner.CacheItem() == item);
+                auto loaded = f.Load(location);
+                UNIT_ASSERT(loaded);
+
+                // A second probe would hit the now ready page
+                UNIT_ASSERT(!pages.TryGetPage(f.Part.Get(), location, {}));
+                auto requests = pages.ObtainToLoad();
+                UNIT_ASSERT_VALUES_EQUAL(requests.size(), 1);
+                UNIT_ASSERT_VALUES_EQUAL(requests.begin()->second.Locations.size(), 1);
+                UNIT_ASSERT(requests.begin()->second.Locations.front() == location);
+                UNIT_ASSERT(pages.TryGetPage(f.Part.Get(), location, {}));
+            });
+    }
+
     Y_UNIT_TEST_TWIN(V1ReadsCompleteLocationsOnlyOnMiss, LockFree) {
         TReadFixture<LockFree> f(true, true, true);
         const auto& meta = f.Part->IndexPages.GetBTree({});

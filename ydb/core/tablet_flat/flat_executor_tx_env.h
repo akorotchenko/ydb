@@ -88,6 +88,9 @@ namespace NTabletFlatExecutor {
                 return &pinned->second.GetData(Cache);
             }
 
+            if (env.AdmitMisses && env.AlreadyRequested(pageCollection, offset)) {
+                return nullptr;
+            }
             auto readScope = env.BeginOpBatch();
             const ui32 pageHash = hash ? *hash : HashPageKey(item, static_cast<ui64>(offset));
             auto sharedBody = OpBatch_->ProcessPage([&](auto& cacheOp) {
@@ -144,20 +147,8 @@ namespace NTabletFlatExecutor {
                 NSharedCache::TPageFetch fetch,
                 NSharedCache::TCacheItemRef pending)
         {
-            const bool first = env.ToLoadPage(location, collection);
-            if (!first && !fetch && !pending) {
-                return;
-            }
+            env.ToLoadPage(location, collection);
             auto& request = env.Prepared[collection->Id()];
-            if (!first) {
-                // A retry can acquire a handle for an earlier resource miss
-                const auto previous =
-                    std::find(request.Locations.begin(), request.Locations.end(), location);
-                if (previous == request.Locations.end()) {
-                    return;
-                }
-                request.Locations.erase(previous);
-            }
             if (!fetch && !pending) {
                 request.Locations.push_back(location);
                 return;
@@ -258,14 +249,29 @@ namespace NTabletFlatExecutor {
         }
 
     private:
-        using THashSetOfLocation = THashSet<TPageLocation, NTable::NPage::TPageLocationByOffsetHash>;
+        struct TLocationEqual {
+            bool operator()(const TPageLocation& left, const TPageLocation& right) const noexcept {
+                return left.Offset == right.Offset;
+            }
+        };
+
+        using THashSetOfLocation =
+            THashSet<TPageLocation, NTable::NPage::TPageLocationByOffsetHash, TLocationEqual>;
+
+        bool AlreadyRequested(TPageCollection* collection, NTable::TPageOffset offset) const {
+            if (ToLoad.empty()) {
+                return false;
+            }
+            const auto it = ToLoad.find(Cache.GetCollectionId(collection));
+            return it != ToLoad.end() && it->second.find(offset) != it->second.end();
+        }
 
         static bool IsExpectedPageKind(NTable::NPage::EPage type, bool index) noexcept {
             const bool isIndex = NTable::NPage::IsIndexPage(type);
             return index ? isIndex || type == NTable::NPage::EPage::Undef : !isIndex;
         }
 
-        bool ToLoadPage(const TPageLocation& location, TPageCollection* pageCollection) {
+        void ToLoadPage(const TPageLocation& location, TPageCollection* pageCollection) {
             auto res = ToLoad[Cache.GetCollectionId(pageCollection)].insert(location);
             if (res.second) {
                 Stats.ToLoadPages++;
@@ -274,7 +280,6 @@ namespace NTabletFlatExecutor {
             } else {
                 Y_ASSERT(res.first->Type == location.Type && res.first->Size == location.Size && res.first->Crc32 == location.Crc32);
             }
-            return res.second;
         }
 
     protected:

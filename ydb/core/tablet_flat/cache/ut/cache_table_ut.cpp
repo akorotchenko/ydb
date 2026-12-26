@@ -8169,6 +8169,39 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         UNIT_ASSERT(detached);
         UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->StickyOwnedBytes(), 0);
     }
+
+    Y_UNIT_TEST(LazyPageInsertionFindsInsertPositionOnce) {
+        TPageAttachmentFixture fixture;
+        auto& cache = *fixture.Cache;
+        const auto location = MakePageLocation(0);
+        ui32 positions = 0;
+        TTestTraits hooks{
+            &positions,
+            [](void* ptr, ECacheHookPoint at, TCacheItem) noexcept {
+                if (at == ECacheHookPoint::AfterInsertPositionFound) {
+                    ++*static_cast<ui32*>(ptr);
+                }
+            },
+        };
+        TCacheHookGuard guard(cache, hooks);
+        TTestCachePageRef hit;
+        TTestPageFetch fetch;
+        TTestCacheItemRef pending;
+        {
+            auto cacheOp = cache.BeginOperation();
+            const auto status = cacheOp.FindOrInsertPage(
+                fixture.Owner.GetCollection(cache), location.Offset,
+                HashPageKey(fixture.Item, static_cast<ui64>(location.Offset)),
+                [location] {
+                    return location;
+                },
+                hit, fetch, pending);
+            UNIT_ASSERT(status == ECacheResultStatus::Inserted);
+            UNIT_ASSERT_VALUES_EQUAL(positions, 1);
+        }
+        UNIT_ASSERT(FailFetch(fetch));
+    }
+
     Y_UNIT_TEST(PairedInMemoryCreditsBoundUniquePendingAndIgnoreSubscribers) {
         TFixture fixture;
         const ui64 bytes = 4096 + NActors::TSharedData::OverheadSize;

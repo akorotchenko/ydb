@@ -1419,13 +1419,24 @@ ECacheResultStatus TCache::FindOrInsert(
         const ECacheResultStatus status = cacheOp.FindForInsert(candidate, found);
         bool inserted = false;
         if (status == ECacheResultStatus::Miss) {
-            if (candidate.CacheItem.IsNull()) {
-                // Preparation may throw; the insertion position is recomputed afterwards
+            Y_DEFER {
                 cacheOp.DropInsertOwner(found);
+            };
+            if (candidate.CacheItem.IsNull()) {
+                bool reusePosition = false;
+                if constexpr (std::is_same_v<TKeyedCandidate, TPageInsertCandidate>) {
+                    reusePosition = candidate.Admission == EPageAdmission::Transaction;
+                }
+                if (!reusePosition) {
+                    cacheOp.DropInsertOwner(found);
+                }
                 if (!PrepareCandidate(spaceOp, candidate)) {
                     return ECacheResultStatus::NoResource;
                 }
-                continue;
+                if (!reusePosition) {
+                    continue;
+                }
+                // InsertAt revalidates the bucket route and releases the predecessor on every path
             }
             if (!cacheOp.InsertAt(found, candidate.CacheItem)) {
                 continue;
