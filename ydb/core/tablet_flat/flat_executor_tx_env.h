@@ -89,8 +89,16 @@ namespace NTabletFlatExecutor {
                 return &pinned->second.GetData(Cache);
             }
 
-            if (env.AlreadyRequested(pageCollection, offset)) {
-                return nullptr;
+            typename TEnv::TRequestGroup* group = nullptr;
+            THashSet<NTable::TPageOffset>::insert_ctx offsetCtx = nullptr;
+            if (!env.ToLoad.empty()) {
+                const auto it = env.ToLoad.find(pageCollection->Id());
+                if (it != env.ToLoad.end()) {
+                    group = &it->second;
+                    if (group->Offsets.contains(offset, offsetCtx)) {
+                        return nullptr;
+                    }
+                }
             }
             auto readScope = env.BeginOpBatch();
             const ui32 pageHash = hash ? *hash : HashPageKey(item, static_cast<ui64>(offset));
@@ -111,8 +119,22 @@ namespace NTabletFlatExecutor {
                     const auto location = fetch ? fetch.Location()
                         : pending ? Cache.PendingLocation(pending)
                                   : resolve();
-                    RecordAdmission(
-                        env, pageCollection, location, std::move(fetch), std::move(pending));
+                    if (group) {
+                        group->Offsets.emplace_direct(offsetCtx, offset);
+                    } else {
+                        group = &env.ToLoad[pageCollection->Id()];
+                        group->Offsets.insert(offset);
+                    }
+                    env.Stats.ToLoadPages++;
+                    env.Stats.ToLoadBytes += location.Size;
+                    auto& request = group->Request;
+                    if (fetch) {
+                        request.Fetches.push_back(std::move(fetch));
+                    } else if (pending) {
+                        request.Pending.push_back(std::move(pending));
+                    } else {
+                        request.Locations.push_back(location);
+                    }
                 }
                 return page;
             });
@@ -134,28 +156,6 @@ namespace NTabletFlatExecutor {
         }
 
     private:
-        template <class TEnv>
-        void RecordAdmission(
-                TEnv& env,
-                TPageCollection* collection,
-                const NTable::TPageLocation& location,
-                NSharedCache::TPageFetch fetch,
-                NSharedCache::TCacheItemRef pending)
-        {
-            env.ToLoadPage(location, collection);
-            auto& request = env.Prepared[collection->Id()];
-            if (!fetch && !pending) {
-                request.Locations.push_back(location);
-                return;
-            }
-
-            if (fetch) {
-                request.Fetches.push_back(std::move(fetch));
-            } else {
-                request.Pending.push_back(std::move(pending));
-            }
-        }
-
         TBackend& Cache;
         TSeat& Seat;
         std::optional<TBackend::TOpBatch> OpBatch_;
@@ -253,13 +253,10 @@ namespace NTabletFlatExecutor {
         using THashSetOfLocation =
             THashSet<TPageLocation, NTable::NPage::TPageLocationByOffsetHash, TLocationEqual>;
 
-        bool AlreadyRequested(TPageCollection* collection, NTable::TPageOffset offset) const {
-            if (ToLoad.empty()) {
-                return false;
-            }
-            const auto it = ToLoad.find(Cache.GetCollectionId(collection));
-            return it != ToLoad.end() && it->second.find(offset) != it->second.end();
-        }
+        struct TRequestGroup {
+            THashSet<NTable::TPageOffset> Offsets;
+            TTransactionPageRequest Request;
+        };
 
         static bool IsExpectedPageKind(NTable::NPage::EPage type, bool index) noexcept {
             const bool isIndex = NTable::NPage::IsIndexPage(type);
@@ -327,27 +324,30 @@ namespace NTabletFlatExecutor {
     public:
         TPageRequests ObtainToLoad() override {
             if constexpr (std::is_same_v<TPageAccess, TCachePageAccess>) {
-                for (auto& entry : Prepared) {
-                    auto& request = entry.second;
+                TPageRequests requests;
+                for (auto& [id, group] : ToLoad) {
+                    auto& request = group.Request;
                     std::sort(request.Locations.begin(), request.Locations.end());
                     std::sort(
                         request.Fetches.begin(), request.Fetches.end(),
                         [](const auto& left, const auto& right) {
                             return left.Location().Offset < right.Location().Offset;
                         });
+                    requests.emplace(id, std::move(request));
                 }
                 ToLoad.clear();
-                return std::exchange(Prepared, {});
+                return requests;
+            } else {
+                TPageRequests result;
+                for (auto& [pageCollectionId, pages_] : ToLoad) {
+                    TVector<TPageLocation> pages(pages_.begin(), pages_.end());
+                    std::sort(pages.begin(), pages.end());
+                    result.emplace(
+                        pageCollectionId, TTransactionPageRequest{ .Locations = std::move(pages) });
+                }
+                ToLoad.clear();
+                return result;
             }
-            TPageRequests result;
-            for (auto& [pageCollectionId, pages_] : ToLoad) {
-                TVector<TPageLocation> pages(pages_.begin(), pages_.end());
-                std::sort(pages.begin(), pages.end());
-                result.emplace(
-                    pageCollectionId, TTransactionPageRequest{ .Locations = std::move(pages) });
-            }
-            ToLoad.clear();
-            return result;
         }
 
     protected:
@@ -356,8 +356,11 @@ namespace NTabletFlatExecutor {
     private:
         friend TPageAccess;
 
-        THashMap<TLogoBlobID, THashSetOfLocation> ToLoad;
-        TPageRequests Prepared;
+        using TRequestedPages = std::conditional_t<
+            std::is_same_v<TPageAccess, TCachePageAccess>,
+            TRequestGroup,
+            THashSetOfLocation>;
+        THashMap<TLogoBlobID, TRequestedPages> ToLoad;
 
         bool ReadMissingReferences = false;
         ui64 MissingReferencesSize_ = 0;

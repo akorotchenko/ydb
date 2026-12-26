@@ -362,6 +362,9 @@ Y_UNIT_TEST_SUITE_F(TPageReadEnv, NTable::NTest::TTableCacheTest) {
 
                 NTable::TPartGroupRowIter coldIndex(f.Part.Get(), &pages, {});
                 UNIT_ASSERT(coldIndex.Seek(0) == NTable::EReady::Page);
+                if constexpr (LockFree) {
+                    UNIT_ASSERT(!pages.TryGetIndexPageById(f.Part.Get(), meta.RootV1PageId(), {}));
+                }
                 checkRequest(*index, rootLocation);
                 UNIT_ASSERT_VALUES_EQUAL(index->LocationCompletions, 1);
                 UNIT_ASSERT_VALUES_EQUAL(index->LocationReads, 0);
@@ -397,7 +400,8 @@ Y_UNIT_TEST_SUITE_F(TPageReadEnv, NTable::NTest::TTableCacheTest) {
                 UNIT_ASSERT_VALUES_EQUAL(data->LocationCompletions, 1);
                 UNIT_ASSERT_VALUES_EQUAL(index->LocationReads, 0);
                 UNIT_ASSERT_VALUES_EQUAL(data->LocationReads, 0);
-                UNIT_ASSERT_VALUES_EQUAL(index->OffsetReads, 2 + 2 * meta.LevelCount());
+                UNIT_ASSERT_VALUES_EQUAL(
+                    index->OffsetReads, 2 + 2 * meta.LevelCount() + (LockFree ? 1 : 0));
                 UNIT_ASSERT_VALUES_EQUAL(data->OffsetReads, 2);
             });
     }

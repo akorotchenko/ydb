@@ -8205,6 +8205,8 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
                     && ctx.Follower == ELazyFollower::DuringPublication) {
                     auto pin = TCacheTestAccess::AcquirePending(
                         ctx.Cache, TCacheKey::Page(ctx.Collection, 0));
+                    Y_ABORT_UNLESS(
+                        TCacheTestAccess::HandleState(ctx.Cache, pin.Index()).Refs() == 2);
                     pin.Drop();
                     ctx.Released = true;
                 } else if (at == ECacheHookPoint::BeforePendingFetchRefRelease && ctx.Subscriber) {
@@ -8225,7 +8227,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         TCacheHookGuard guard(cache, hooks);
         const bool early = follower == ELazyFollower::DuringPublication;
         const bool subscribe = follower == ELazyFollower::DelayedSubscriber;
-        const bool shared = follower != ELazyFollower::None;
+        const bool shared = subscribe || follower == ELazyFollower::DuringRelease;
         TTestCachePageRef hit;
         TTestPageFetch fetch;
         TTestCacheItemRef pending;
@@ -8248,10 +8250,9 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         {
             auto op = cache.BeginOperation();
             const auto& payload = op.Handles()[page.Index()].Payload.PendingPage;
-            UNIT_ASSERT_VALUES_EQUAL(
-                payload.Fetch.load(std::memory_order_acquire) != nullptr, early);
+            UNIT_ASSERT(!payload.Fetch.load(std::memory_order_acquire));
         }
-        UNIT_ASSERT_VALUES_EQUAL(context.Allocations, early ? 1u : 0u);
+        UNIT_ASSERT_VALUES_EQUAL(context.Allocations, 0u);
         TTestCachePageRef result;
         auto waiter = MakeIntrusive<TAcquiringPageFetchWaiter>(cache, result);
         if (subscribe) {
@@ -8287,6 +8288,51 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
 
     Y_UNIT_TEST(LazyPageInsertionHandlesPinReleasedDuringPublication) {
         CheckLazyPageInsertion(ELazyFollower::DuringPublication);
+    }
+
+    Y_UNIT_TEST(LosingLazyPageInsertReturnsTheUnpublishedProducerRef) {
+        TPageAttachmentFixture fixture;
+        auto& cache = *fixture.Cache;
+        const auto location = MakePageLocation(0);
+        const auto free = AvailableFreeHandles(cache);
+
+        struct TContext {
+            TTestCache& Cache;
+            TCollectionCacheItem Collection;
+            bool Racing = false;
+            TPageCacheItem Winner;
+        } context{ cache, fixture.Item, false, {} };
+
+        TTestTraits hooks{
+            &context,
+            [](void* ptr, ECacheHookPoint at, TCacheItem) noexcept {
+                auto& ctx = *static_cast<TContext*>(ptr);
+                if (at == ECacheHookPoint::BeforeTableLinkCas && !ctx.Racing) {
+                    ctx.Racing = true;
+                    ctx.Winner = InsertReadyPage(ctx.Cache, TCacheKey::Page(ctx.Collection, 0));
+                }
+            },
+        };
+        TCacheHookGuard guard(cache, hooks);
+        TTestCachePageRef hit;
+        TTestPageFetch fetch;
+        TTestCacheItemRef pending;
+        {
+            auto op = cache.BeginOperation();
+            const auto status = op.FindOrInsertPage(
+                fixture.Owner.GetCollection(cache), location.Offset,
+                HashPageKey(fixture.Item, static_cast<ui64>(location.Offset)),
+                [location] {
+                    return location;
+                },
+                hit, fetch, pending);
+            UNIT_ASSERT(status == ECacheResultStatus::Hit);
+        }
+        UNIT_ASSERT(hit && hit.CacheItem() == context.Winner);
+        UNIT_ASSERT(!fetch && !pending);
+        UNIT_ASSERT_VALUES_EQUAL(AvailableFreeHandles(cache), free - 1);
+        UNIT_ASSERT_VALUES_EQUAL(cache.ReservedBytes(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(TCacheTestAccess::PageReferences(cache, fixture.Item), 1);
     }
 
     Y_UNIT_TEST(LazyPageInsertionDefersReadyForDelayedSubscriber) {

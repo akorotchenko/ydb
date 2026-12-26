@@ -175,7 +175,10 @@ bool TCacheTable::InsertAt(
     THandle& handle = spaceOp.Handles()[candidateIndex];
     const THandleState state = THandleState::FromRaw(handle.State.load(std::memory_order_relaxed));
     Y_DEBUG_ABORT_UNLESS(
-        candidate.Matches(state) && !state.IsFree() && !state.IsTombstone() && state.Refs() == 0);
+        candidate.Matches(state)
+        && !state.IsFree()
+        && !state.IsTombstone()
+        && (state.Refs() == 0 || (state.IsPageKind() && state.IsPending() && state.Refs() == 1)));
 
     const TCacheItem successor =
         insertPosition.Item.IsNull() ? TCacheItem::Make(state.Version(), 0) : insertPosition.Item;

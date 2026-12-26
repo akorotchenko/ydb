@@ -1454,8 +1454,8 @@ public: // Cache helpers
         Items().RefillSpareItem();
     }
 
-    Y_FORCE_INLINE void RecycleCandidate(TCacheItem cacheItem) noexcept {
-        Items().RecycleCandidate(cacheItem);
+    Y_FORCE_INLINE void RecycleCandidate(TCacheItem cacheItem, bool producerRef = false) noexcept {
+        Items().RecycleCandidate(cacheItem, producerRef);
     }
 
     Y_FORCE_INLINE bool MakeReady(
@@ -1567,11 +1567,12 @@ public: // Cache helpers
         EStickyState sticky,
         bool reserved = true,
         bool collectionOwnerHeld = false,
-        bool lazyFetch = false) noexcept
+        bool lazyFetch = false,
+        bool producerRef = false) noexcept
     {
         Items().InitializePage(
             cacheItem, collection, offset, hashHigh16, size, type, crc32, sticky, reserved,
-            collectionOwnerHeld, lazyFetch);
+            collectionOwnerHeld, lazyFetch, producerRef);
     }
 
     Y_FORCE_INLINE TCachePageRefImpl<TTraits> BuildPageRef(

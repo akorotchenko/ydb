@@ -132,7 +132,7 @@ private:
     void RefillSpareItem(TSpaceOperation& spaceOp) noexcept;
 
     // Candidate cleanup
-    void RecycleCandidate(TSpaceOperation& spaceOp, TCacheItem cacheItem) noexcept;
+    void RecycleCandidate(TSpaceOperation& spaceOp, TCacheItem cacheItem, bool producerRef) noexcept;
     void DiscardCandidate(
         TSpaceOperation& spaceOp,
         TCacheItem cacheItem,
@@ -152,7 +152,8 @@ private:
         EStickyState sticky,
         bool reserved,
         bool collectionOwnerHeld,
-        bool lazyFetch = false) noexcept;
+        bool lazyFetch = false,
+        bool producerRef = false) noexcept;
     void InitializeCollection(
         TSpaceOperation& spaceOp,
         TCacheItem cacheItem,
@@ -259,8 +260,8 @@ public:
     }
 
     // Candidate cleanup
-    Y_FORCE_INLINE void RecycleCandidate(TCacheItem cacheItem) noexcept {
-        Cache_.Items_.RecycleCandidate(SpaceOp_, cacheItem);
+    Y_FORCE_INLINE void RecycleCandidate(TCacheItem cacheItem, bool producerRef = false) noexcept {
+        Cache_.Items_.RecycleCandidate(SpaceOp_, cacheItem, producerRef);
     }
 
     Y_FORCE_INLINE void
@@ -281,11 +282,12 @@ public:
         EStickyState sticky,
         bool reserved,
         bool collectionOwnerHeld,
-        bool lazyFetch = false) noexcept
+        bool lazyFetch = false,
+        bool producerRef = false) noexcept
     {
         Cache_.Items_.InitializePage(
             SpaceOp_, cacheItem, collection, offset, hashHigh16, size, type, crc32, sticky,
-            reserved, collectionOwnerHeld, lazyFetch);
+            reserved, collectionOwnerHeld, lazyFetch, producerRef);
     }
 
     Y_FORCE_INLINE void InitializeCollection(

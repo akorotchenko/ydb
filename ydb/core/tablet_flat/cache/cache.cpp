@@ -830,7 +830,7 @@ bool TCache::PrepareCandidate(TSpaceOperation& spaceOp, TPageInsertCandidate& ca
     cacheOp.InitializePage(
         cacheItem, collection, candidate.Key.Word(1), static_cast<ui16>(candidate.Hash >> 16),
         candidate.Size, candidate.Type, candidate.Crc32, sticky, reserved,
-        candidate.CollectionOwnerHeld, lazyFetch);
+        candidate.CollectionOwnerHeld, lazyFetch, candidate.ResolveLocation != nullptr);
     THandle& initialized = spaceOp.Handles()[cacheItem.Index()];
     const bool wantsInMemory =
         !THandleState::FromRaw(initialized.State.load(std::memory_order_relaxed)).IsStickyField()
@@ -1488,6 +1488,14 @@ ECacheResultStatus TCache::FindOrInsert(
             if (!cacheOp.InsertAt(found, candidate.CacheItem)) {
                 continue;
             }
+            if constexpr (std::is_same_v<TKeyedCandidate, TPageInsertCandidate>) {
+                if (candidate.ResolveLocation) {
+                    // The link CAS published the producer ref together with the pending page
+                    ref = TCacheItemRef(candidate.CacheItem);
+                    cacheOp.RefillSpareItem();
+                    return ECacheResultStatus::Inserted;
+                }
+            }
             inserted = true;
         } else {
             Y_DEBUG_ABORT_UNLESS(status == ECacheResultStatus::Hit);
@@ -1520,7 +1528,11 @@ ECacheResultStatus TCache::FindOrInsert(
 
         Y_DEBUG_ABORT_UNLESS(MatchesCandidateMetadata(spaceOp, candidate, found.Item));
         if (!candidate.CacheItem.IsNull()) {
-            cacheOp.RecycleCandidate(candidate.CacheItem);
+            bool producerRef = false;
+            if constexpr (std::is_same_v<TKeyedCandidate, TPageInsertCandidate>) {
+                producerRef = candidate.ResolveLocation != nullptr;
+            }
+            cacheOp.RecycleCandidate(candidate.CacheItem, producerRef);
             candidate.CacheItem = {};
         }
         ref = acquired.Take();

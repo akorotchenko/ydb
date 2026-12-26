@@ -294,7 +294,8 @@ void TCacheItems<TTraits>::RefillSpareItem(TSpaceOperation& spaceOp) noexcept {
 template <class TTraits>
 void TCacheItems<TTraits>::RecycleCandidate(
     TSpaceOperation& spaceOp,
-    TCacheItem cacheItem) noexcept
+    TCacheItem cacheItem,
+    bool producerRef) noexcept
 {
     auto collectionsOp = Cache_.Collections_.BindOperation(spaceOp);
     THandle& handle = spaceOp.Handles()[cacheItem.Index()];
@@ -307,8 +308,13 @@ void TCacheItems<TTraits>::RecycleCandidate(
         cacheItem.Matches(state)
         && !state.IsFree()
         && !state.IsTombstone()
-        && state.Refs() == 0
+        && state.Refs() == ui32(producerRef)
         && !state.HasPageAttachment());
+    // A losing candidate was never linked. Its private producer ref has no release callback
+    if (producerRef) {
+        Y_DEBUG_ABORT_UNLESS(state.IsPageKind() && state.IsPending());
+        state = state.DecrementRefs();
+    }
     const bool pending = state.IsPending();
     const bool reserved = pending && !state.IsWaitingForMemory();
     const ui64 reservedBytes = reserved ? PendingPayloadBytes(handle, state.Kind()) : 0;
@@ -445,7 +451,8 @@ void TCacheItems<TTraits>::InitializePage(
     EStickyState sticky,
     bool reserved,
     bool collectionOwnerHeld,
-    bool lazyFetch) noexcept
+    bool lazyFetch,
+    bool producerRef) noexcept
 {
     auto collectionsOp = Cache_.Collections_.BindOperation(spaceOp);
     TOperationItemRef<TTraits> collectionRef(spaceOp);
@@ -482,6 +489,9 @@ void TCacheItems<TTraits>::InitializePage(
     if (!lazyFetch) {
         Cache_.InvokeHook(ECacheHookPoint::BeforeFetchStateAllocation, cacheItem);
         auto* fetch = new TPageFetchState(TPageCacheItem::FromValidated(cacheItem));
+        if (producerRef) {
+            fetch->Preload_.store(false, std::memory_order_relaxed);
+        }
         fetch->Ref();
         handle.Payload.PendingPage.Fetch = fetch;
     }
@@ -494,7 +504,8 @@ void TCacheItems<TTraits>::InitializePage(
         claimed.WithState(reserved ? EHandleState::Begin : EHandleState::WaitingForMemory)
             .WithKind(EItemKind::Page)
             .WithFrequency(0)
-            .WithSticky(sticky);
+            .WithSticky(sticky)
+            .WithRefs(ui32(producerRef));
     handle.State.store(initialized.Raw(), std::memory_order_relaxed);
     if (sticky == EStickyState::Sticky) {
         TOperationItemRef<TTraits> collectionRef(spaceOp);
