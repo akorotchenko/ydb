@@ -66,7 +66,10 @@ TPageRequestCompletion::TPageRequestCompletion(TPageRequestCompletionParams&& pa
           params.Collection ? params.Collection->PageCollection()
                             : std::move(params.PageCollection))
     , CollectionItem_(params.Collection ? params.Collection.CacheItem() : TCollectionCacheItem{})
-    , Locations_(std::move(params.Pages))
+    , OwnedLocations_(std::move(params.Pages))
+    , Locations_(
+          params.PreparedLocations.empty() ? MakeConstArrayRef(OwnedLocations_)
+                                           : params.PreparedLocations)
     , Slots_(Locations_.empty() ? nullptr : new TPageRequestSlot[Locations_.size()])
     , WaitPad_(std::move(params.WaitPad))
     , Cookie_(params.Cookie)
@@ -89,7 +92,11 @@ TPageRequestCompletion::TPageRequestCompletion(TPageRequestCompletionParams&& pa
 }
 
 TPageRequestCompletion::~TPageRequestCompletion() {
-    ReleasePages();
+    // TakeResult closes every slot on success, but callbacks may still reference the array
+    const ui64 control = Control_.load(std::memory_order_relaxed);
+    if (!(control & ReplyClaimedMask) || Status(control) != NKikimrProto::OK) {
+        ReleasePages();
+    }
 }
 
 bool TPageRequestCompletion::BindCollection(TCacheCollectionConstRef collection) noexcept {

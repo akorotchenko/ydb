@@ -3288,6 +3288,11 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
         auto admitted =
             sharedCache.CheckResults({ TFetch{ 1, sharedCache.Collection1, expected } });
 
+        auto waitPad = MakeIntrusive<TPagesWaitPad>();
+        auto& working = waitPad->WorkingSetPages[sharedCache.Collection1->Label()];
+        working.push_back(_P(0));
+        working.insert(working.end(), locations.begin(), locations.end());
+        const auto* suffix = working.data() + 1;
         TIntrusivePtr<TPageRequestCompletion> completion = new TPageRequestCompletion(
             TPageRequestCompletionParams{
                 .ActorSystem = sharedCache.Runtime.GetActorSystem(0),
@@ -3296,9 +3301,14 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
                 .ExecutorGeneration = 19,
                 .RequestId = 23,
                 .PageCollection = sharedCache.Collection1,
-                .Pages = locations,
+                .PreparedLocations = MakeConstArrayRef(working).Slice(1),
+                .WaitPad = waitPad,
                 .Cookie = 29,
             });
+
+        waitPad.Drop();
+        UNIT_ASSERT(completion->Locations().data() == suffix);
+        UNIT_ASSERT_VALUES_EQUAL(completion->Locations().size(), PageCount);
 
         TVector<std::thread> threads;
         threads.reserve(PageCount);

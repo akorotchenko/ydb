@@ -39,7 +39,8 @@ template <class TStore, class TMakeCollection>
 TIntrusivePtr<TStore> MakeRegistrationPart(
     bool sharedIndex,
     TMakeCollection makeCollection,
-    TSharedData* indexSlotPage = nullptr)
+    TSharedData* indexSlotPage = nullptr,
+    TSharedData* firstDataPage = nullptr)
 {
     NTable::NTest::TLayoutCook layout;
     layout.Col(0, 0, NScheme::NTypeIds::Uint32).Col(0, 1, NScheme::NTypeIds::String);
@@ -59,13 +60,24 @@ TIntrusivePtr<TStore> MakeRegistrationPart(
         conf.WriteBTreeIndexV1 = true;
         conf.WriteBTreeIndexV2 = false;
     }
+    if (firstDataPage) {
+        conf.Group(0).PageRows = 1;
+    }
     NTable::NTest::TPartCook cook(layout, conf);
     if (sharedIndex) {
         cook.AddN(ui32(1), TString(64, 'x'), TString(64, 'y'));
+        if (firstDataPage) {
+            cook.AddN(ui32(2), TString(64, 'x'), TString(64, 'y'));
+        }
     } else {
         cook.AddN(ui32(1), TString(64, 'x'));
     }
     const auto source = cook.Finish().Lone();
+    if (firstDataPage) {
+        const ui32 slot = source->DataSlot({});
+        const auto location = source->PageColls[slot]->GetLocation(0);
+        *firstDataPage = TSharedData(*source->Store->GetPage(slot, location.Offset));
+    }
     if (indexSlotPage) {
         const ui32 slot = source->IndexSlot({});
         const auto location = source->PageColls[slot]->GetLocation(0);
@@ -98,14 +110,15 @@ TIntrusivePtr<TStore> MakeRegistrationPart(
 
 TIntrusivePtr<NTable::TCachePartStore> MakeRegistrationPart(
     bool sharedIndex = false,
-    TSharedData* indexSlotPage = nullptr)
+    TSharedData* indexSlotPage = nullptr,
+    TSharedData* firstDataPage = nullptr)
 {
     return MakeRegistrationPart<NTable::TCachePartStore>(
         sharedIndex,
         [](const auto& collection) {
             return NTable::NTest::AdmitCollection(TCache::Get(), collection);
         },
-        indexSlotPage);
+        indexSlotPage, firstDataPage);
 }
 
 TIntrusivePtr<NTable::TPrivatePartStore> MakePrivateRegistrationPart(bool sharedIndex = false) {
@@ -232,14 +245,16 @@ Y_UNIT_TEST_SUITE_F(TLFPageCacheBackend, ::NKikimr::NTable::NTest::TTableCacheTe
 
         auto backend = MakeLFExecutorPageCache();
         TSharedData retainedData;
-        auto part = MakeRegistrationPart(true, &retainedData);
+        TSharedData firstData;
+        auto part = MakeRegistrationPart(true, &retainedData, &firstData);
         const auto& regular = part->PageCollections[part->DataSlot({})];
         const auto& sticky = part->PageCollections[part->DataSlot(TGroupId(1))];
         const auto& retained = part->PageCollections[part->IndexSlot({})];
         UNIT_ASSERT(regular->GetCacheMode() == ECacheMode::Regular);
         UNIT_ASSERT(
             TCache::Get().SetCollectionPagesCacheMode(sticky.CacheItem(), ECacheMode::Sticky));
-        const auto regularLocation = regular->PageCollection()->GetLocation(0);
+        const auto pinned = regular->PageCollection()->GetLocation(0);
+        const auto regularLocation = regular->PageCollection()->GetLocation(1);
         const auto stickyLocation = sticky->PageCollection()->GetLocation(0);
         const auto retainedLocation = retained->PageCollection()->GetLocation(0);
 
@@ -250,7 +265,21 @@ Y_UNIT_TEST_SUITE_F(TLFPageCacheBackend, ::NKikimr::NTable::NTest::TTableCacheTe
         NSharedCache::TEvResult loaded(retained->PageCollection(), NKikimrProto::OK, 0);
         loaded.Pages.emplace_back(
             retainedLocation.Offset, retainedLocation.Size, std::move(retainedPage));
+        auto data = NTable::NTest::AdmitPage(
+            TCache::Get(), regular->PageCollection(), pinned, std::move(firstData));
+        UNIT_ASSERT(data);
+        loaded.Pages.emplace_back(pinned.Offset, pinned.Size, data.Acquire());
+        loaded.Pages.emplace_back(pinned.Offset, pinned.Size, std::move(data));
         UNIT_ASSERT(backend->AdoptLoadedPages(*seat, &loaded));
+        const auto& pins = CheckedCast<TCacheSeat*>(seat.get())->GetPinnedPages();
+        UNIT_ASSERT_VALUES_EQUAL(pins.size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(pins.at(regular.CacheItem()).size(), 1);
+        UNIT_ASSERT(
+            pins.at(regular.CacheItem()).at(pinned.Offset).GetCollectionItem()
+            == regular.CacheItem());
+        UNIT_ASSERT(
+            pins.at(retained.CacheItem()).at(retainedLocation.Offset).GetCollectionItem()
+            == retained.CacheItem());
 
         TPageCollectionReadEnv readEnv(*CheckedCast<TCacheSeat*>(seat.get()));
         ITransactionPages& pages = readEnv;
@@ -297,12 +326,18 @@ Y_UNIT_TEST_SUITE_F(TLFPageCacheBackend, ::NKikimr::NTable::NTest::TTableCacheTe
                 UNIT_ASSERT(
                     waitPad->WorkingSetPages.at(retained->Id()).front() == retainedLocation);
                 UNIT_ASSERT(waitPad->WorkingSetPages.at(sticky->Id()).front() == stickyLocation);
-                UNIT_ASSERT(waitPad->WorkingSetPages.at(regular->Id()).front() == regularLocation);
+                const auto& working = waitPad->WorkingSetPages.at(regular->Id());
+                UNIT_ASSERT_VALUES_EQUAL(working.size(), 2);
+                UNIT_ASSERT(working.front() == pinned);
+                UNIT_ASSERT_VALUES_EQUAL(request.Locations().size(), 1);
+                UNIT_ASSERT(request.Locations().data() == working.data() + 1);
+                UNIT_ASSERT(request.Locations().front() == regularLocation);
                 UNIT_ASSERT_VALUES_EQUAL(
                     waitPad->WorkingSetBytes,
                     retainedLocation.Size
                         + regularLocation.Size
-                        + 2 * NActors::TSharedData::OverheadSize);
+                        + pinned.Size
+                        + 3 * NActors::TSharedData::OverheadSize);
                 UNIT_ASSERT(waitPad->HasPinnedPages.load(std::memory_order_acquire));
             });
         UNIT_ASSERT_VALUES_EQUAL(sent, 1);

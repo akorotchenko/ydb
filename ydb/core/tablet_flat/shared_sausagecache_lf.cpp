@@ -1170,10 +1170,11 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
     {
         const TLogoBlobID id = msg.PageCollection->Label();
         const ui64 maxPageHandles = Cache->TargetHandleCount() - TCache::RequestHandleOverhead;
-        if (msg.Pages.size() > maxPageHandles) {
+        const auto requestedPages = msg.Locations();
+        if (requestedPages.size() > maxPageHandles) {
             THashSet<TPageOffset> distinctOffsets;
-            distinctOffsets.reserve(msg.Pages.size());
-            for (const TPageLocation& page : msg.Pages) {
+            distinctOffsets.reserve(requestedPages.size());
+            for (const TPageLocation& page : requestedPages) {
                 distinctOffsets.insert(page.Offset);
             }
             if (distinctOffsets.size() > maxPageHandles) {
@@ -1212,6 +1213,7 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
             .Collection = borrowed,
             .PageCollection = std::move(pageCollection),
             .Pages = std::move(msg.Pages),
+            .PreparedLocations = msg.PreparedLocations,
             .WaitPad = std::move(msg.WaitPad),
             .Cookie = msg.Cookie,
             .Notify = SelfId(),
@@ -1872,6 +1874,11 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
         auto* msg = ev->Get();
         if (msg->Fetches || msg->Pending) {
             Y_ENSURE(!msg->LoadPseudo && !msg->ReadAhead && msg->Sticky.empty());
+        }
+        if (!msg->PreparedLocations.empty()) {
+            Y_ENSURE(msg->WaitPad && msg->Pages.empty());
+            Y_ENSURE(msg->PreparedLocations.size() >= msg->Fetches.size() + msg->Pending.size());
+        } else if (msg->Fetches || msg->Pending) {
             msg->Pages.reserve(msg->Pages.size() + msg->Fetches.size() + msg->Pending.size());
             for (const auto& fetch : msg->Fetches) {
                 msg->Pages.push_back(fetch.Location());
@@ -1902,7 +1909,7 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
             collection = TryAttachCollection(msg->PageCollection, ev->Sender);
         }
         if (collection) {
-            RecordPendingInMemoryPages(*collection, msg->Pages);
+            RecordPendingInMemoryPages(*collection, msg->Locations());
         }
         RequestPages(ev->Sender, ev->Cookie, *msg, collection);
     }

@@ -2256,6 +2256,12 @@ Y_UNIT_TEST(One_Transaction_Two_Keys) {
     UNIT_ASSERT_VALUES_EQUAL(counters->CacheMissPages->Val(), 7);
 }
 
+// Blocked requests never reach the actor to release their admissions before replay or retry
+static void ReleaseBlockedAdmissions(NSharedCache::TEvRequest& request) {
+    request.Pending.clear();
+    request.Fetches.clear();
+}
+
 Y_UNIT_TEST(ResourcePressurePostponesTransactionAndRetriesReads) {
     TMyEnvBase env;
     BasicSetup(env);
@@ -2280,6 +2286,7 @@ Y_UNIT_TEST(ResourcePressurePostponesTransactionAndRetriesReads) {
     block.pop_front();
     block.Stop();
     UNIT_ASSERT(request->Get()->WaitPad);
+    ReleaseBlockedAdmissions(*request->Get());
     auto* result = new NSharedCache::TEvResult(
         request->Get()->PageCollection, NKikimrProto::RACE, request->Get()->Cookie,
         NSharedCache::TEvResult::TOptions{
@@ -2404,6 +2411,7 @@ void CheckOversizedTransactionResult(bool pressure, bool grantFirst, bool cancel
     const auto pad = request->Get()->WaitPad;
     UNIT_ASSERT(pad && pad->RetainedCollections.empty());
     UNIT_ASSERT(pad->HasPinnedPages.load(std::memory_order_acquire));
+    ReleaseBlockedAdmissions(*request->Get());
     const ui32 executions = state.Executions;
     const auto reply = [&](bool oversized, bool ready, bool resourcePressure) {
         auto result = MakeHolder<NSharedCache::TEvResult>(
@@ -2555,7 +2563,8 @@ Y_UNIT_TEST(ReviewR40TransactionHandleWorkingSetIsRejectedEndToEnd) {
         if (ev->Get()->WaitPad) {
             UNIT_ASSERT(ev->Get()->WaitPad->RetainedCollections.empty());
             UNIT_ASSERT_LE(
-                ev->Get()->Pages.size(), cache.TargetHandleCount() - TCache::RequestHandleOverhead);
+                ev->Get()->Locations().size(),
+                cache.TargetHandleCount() - TCache::RequestHandleOverhead);
         }
     });
     auto results = env.Env.AddObserver<NSharedCache::TEvResult>([&](auto& ev) {
@@ -2595,6 +2604,16 @@ Y_UNIT_TEST(ReviewR40TransactionHandleWorkingSetIsRejectedEndToEnd) {
     env.WaitFor<TEvents::TEvWakeup>();
 }
 
+// Replay the blocked request with Sticky admission hints before any waiter is registered
+static void PrepareStickyReplay(NSharedCache::TEvRequest& request) {
+    const auto locations = request.Locations();
+    decltype(request.Pages) pages(locations.begin(), locations.end());
+    ReleaseBlockedAdmissions(request);
+    request.PreparedLocations = {};
+    request.Pages = std::move(pages);
+    request.Sticky.assign(request.Pages.size(), true);
+}
+
 Y_UNIT_TEST(ReviewR14ExecutorPublishesStickyPinsOnNextAttempt) {
     TMyEnvBase env;
     BasicSetup(env);
@@ -2611,7 +2630,7 @@ Y_UNIT_TEST(ReviewR14ExecutorPublishesStickyPinsOnNextAttempt) {
     auto firstPad = block.front()->Get()->WaitPad;
     UNIT_ASSERT(firstPad);
     UNIT_ASSERT(!firstPad->HasPinnedPages.load());
-    block.front()->Get()->Sticky.assign(block.front()->Get()->Pages.size(), true);
+    PrepareStickyReplay(*block.front()->Get());
     block.Unblock();
 
     env.Env.WaitFor(
@@ -2659,10 +2678,12 @@ Y_UNIT_TEST(ReviewR14ExecutorPublishesPartialStickyResult) {
 
     // Fetch real Sticky references without the transaction pad, so completion cannot publish its flag.
     const auto edge = env->AllocateEdgeActor();
+    auto& original = *request->Get();
+    PrepareStickyReplay(original);
     auto fetch = MakeHolder<NSharedCache::TEvRequest>(
-        NBlockIO::EPriority::Fast, request->Get()->PageCollection, request->Get()->Pages,
-        request->Get()->Cookie);
-    fetch->Sticky.assign(fetch->Pages.size(), true);
+        NBlockIO::EPriority::Fast, original.PageCollection, std::move(original.Pages),
+        original.Cookie);
+    fetch->Sticky = std::move(original.Sticky);
     env->Send(new IEventHandle(MakeSharedPageCacheId(), edge, fetch.Release(), 0, request->Cookie));
     auto loaded =
         env.Env.GrabEdgeEventRethrow<NSharedCache::TEvResult>(edge, TDuration::Seconds(10));
@@ -2856,14 +2877,41 @@ Y_UNIT_TEST(Compaction) {
     UNIT_ASSERT_VALUES_EQUAL(completed, false);
     UNIT_ASSERT_VALUES_EQUAL(counters->CacheMissPages->Val(), 0);
 
+    const auto& request = block.front();
+    const auto pad = request->Get()->WaitPad;
+    const auto sender = request->Sender;
+    const auto label = request->Get()->PageCollection->Label();
+    UNIT_ASSERT(pad && !request->Get()->Locations().empty());
+    const auto root = request->Get()->Locations().front().Offset;
     block.Stop();
 
-    Cerr << "...compacting" << Endl;
-    env.SendSync(new NFake::TEvCompact(TableId));
-    Cerr << "...waiting until compacted" << Endl;
-    env.WaitFor<NFake::TEvCompacted>();
+    TWaitForFirstEvent<NSharedCache::TEvRequest> joined(env.Env, [&](const auto& ev) {
+        const auto* msg = ev->Get();
+        if (msg->ReadAhead && msg->PageCollection->Label() == label) {
+            for (const auto& page : msg->Locations()) {
+                if (page.Offset == root) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    });
+    TWaitForFirstEvent<NSharedCache::TEvDetach> detached(env.Env, [&](const auto& ev) {
+        return ev->Sender == sender && ev->Get()->PageCollectionId == label;
+    });
+    TBlockEvents<NSharedCache::TEvResult> replies(env.Env, [&](const auto& ev) {
+        return ev->Get()->WaitPad == pad;
+    });
 
+    env.SendSync(new NFake::TEvCompact(TableId));
+    joined.Wait(TDuration::Seconds(10));
+    // The compactor needs the original producer. Delay only the transaction's reply
     block.Unblock();
+    detached.Wait(TDuration::Seconds(10));
+    UNIT_ASSERT_VALUES_EQUAL(replies.size(), 1);
+    UNIT_ASSERT(!completed);
+    UNIT_ASSERT_VALUES_EQUAL(retried, (TVector<ui32>{ 1 }));
+    replies.Stop().Unblock();
 
     // page collection invalidation activates waiting transactions:
     env.Env.WaitFor("blocked TEvRequest 2", [&]{ return completed; }, TDuration::Seconds(10));

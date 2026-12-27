@@ -229,6 +229,13 @@ struct TEvRequest : public TEventLocal<TEvRequest, EvRequest> {
     const EPriority Priority;
     TIntrusiveConstPtr<NPageCollection::IPageCollection> PageCollection;
     TVector<TPageLocation> Pages;
+    // Immutable request suffix owned by WaitPad
+    TArrayRef<const TPageLocation> PreparedLocations;
+
+    TArrayRef<const TPageLocation> Locations() const noexcept {
+        return PreparedLocations.empty() ? MakeConstArrayRef(Pages) : PreparedLocations;
+    }
+
     // Transactions transfer admitted misses and defer waiter registration to the actor
     TVector<TPageFetch> Fetches;
     TVector<TCacheItemRef> Pending;
@@ -342,6 +349,7 @@ struct TPageRequestCompletionParams {
     TIntrusiveConstPtr<NPageCollection::IPageCollection> PageCollection;
     NKikimrProto::EReplyStatus Status = NKikimrProto::OK;
     TVector<TPageLocation> Pages;
+    TArrayRef<const TPageLocation> PreparedLocations;
     TIntrusivePtr<NPageCollection::TPagesWaitPad> WaitPad;
     ui64 Cookie = 0;
     NActors::TActorId Notify;
@@ -398,7 +406,7 @@ public:
         return WaitPad_;
     }
 
-    const TVector<TPageLocation>& Locations() const noexcept {
+    TArrayRef<const TPageLocation> Locations() const noexcept {
         return Locations_;
     }
 
@@ -451,7 +459,8 @@ private:
     // A failure callback can reply without the cache TLS context
     TIntrusiveConstPtr<NPageCollection::IPageCollection> PageCollection_;
     TCollectionCacheItem CollectionItem_;
-    TVector<TPageLocation> Locations_;
+    TVector<TPageLocation> OwnedLocations_;
+    TArrayRef<const TPageLocation> Locations_;
     // Slots own owned page words until taken or permanently closed; callbacks keep the array alive
     friend struct TPageRequestSlot;
     TArrayHolder<TPageRequestSlot> Slots_;

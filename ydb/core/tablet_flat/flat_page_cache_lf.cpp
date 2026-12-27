@@ -233,9 +233,20 @@ public:
         auto& cacheSeat = *CheckedCast<TCacheSeat*>(&seat);
         if (event) {
             auto& result = *CheckedCast<NSharedCache::TEvResult*>(event);
+            if (result.Pages.empty()) {
+                return cacheSeat.HasPins();
+            }
+            auto current = result.Pages.front().Page.GetCollectionItem();
+            auto* pinned = &cacheSeat.GetPinnedCollection(current);
+            pinned->reserve(pinned->size() + result.Pages.size());
             for (auto& loaded : result.Pages) {
-                auto& pinned = cacheSeat.GetPinnedCollection(loaded.Page.GetCollectionItem());
-                pinned.emplace(loaded.Page.GetOffset(), std::move(loaded.Page));
+                Y_DEBUG_ABORT_UNLESS(loaded.Offset == loaded.Page.GetOffset());
+                const auto item = loaded.Page.GetCollectionItem();
+                if (item != current) {
+                    current = item;
+                    pinned = &cacheSeat.GetPinnedCollection(current);
+                }
+                pinned->emplace(loaded.Offset, std::move(loaded.Page));
             }
         }
         return cacheSeat.HasPins();
@@ -261,8 +272,11 @@ public:
         for (auto& [collectionId, request] : requests) {
             NSharedCache::TCache::Get().Find(collectionId, request.Collection);
             Y_ENSURE(request.Collection, "Trying to get unknown page collection " << collectionId);
+            auto& locations = waitPad.WorkingSetPages[collectionId];
+            const size_t prefix = locations.size();
+            locations.reserve(prefix + request.PageCount());
             const auto account = [&](const auto& location) {
-                waitPad.WorkingSetPages[collectionId].push_back(location);
+                locations.push_back(location);
                 if (request.Collection->GetCacheMode() != NTable::NPage::ECacheMode::Sticky) {
                     waitPad.WorkingSetBytes += location.Size + NActors::TSharedData::OverheadSize;
                 }
@@ -276,6 +290,8 @@ public:
             for (const auto& pending : request.Pending) {
                 account(NSharedCache::TCache::Get().PendingLocation(pending));
             }
+            request.PreparedPad = &waitPad;
+            request.PreparedLocations = MakeConstArrayRef(locations).Slice(prefix);
         }
         return requests;
     }
@@ -298,6 +314,10 @@ public:
                 .WaitPad = std::move(waitPad),
                 .TraceId = std::move(traceId),
             });
+        if (event->WaitPad && event->WaitPad.Get() == request.PreparedPad) {
+            event->PreparedLocations = request.PreparedLocations;
+            event->Pages.clear();
+        }
         event->Fetches = std::move(request.Fetches);
         event->Pending = std::move(request.Pending);
         send(std::move(event));

@@ -89,6 +89,10 @@ struct TTransactionPageRequest {
     TVector<NSharedCache::TPageFetch> Fetches;
     TVector<NSharedCache::TCacheItemRef> Pending;
 
+    // The caller keeps PreparedPad alive and its request suffix immutable through send
+    const NPageCollection::TPagesWaitPad* PreparedPad = nullptr;
+    TArrayRef<const NTable::NPage::TPageLocation> PreparedLocations;
+
     size_t PageCount() const noexcept {
         return Locations.size() + Fetches.size() + Pending.size();
     }
