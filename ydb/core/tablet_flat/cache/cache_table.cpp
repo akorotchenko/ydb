@@ -493,7 +493,8 @@ bool TCacheTable::TryBeginErase(
     TSpaceOperation& spaceOp,
     TCacheItem cacheItem,
     THandleState& expected,
-    TCacheItemRef& owner) noexcept
+    TCacheItemRef& owner,
+    TCollection** pageCollection) noexcept
 {
     Y_DEBUG_ABORT_UNLESS(!owner && !expected.IsCompleting());
     if (!spaceOp.Contains(cacheItem) || cacheItem.IsFrozen() || !cacheItem.Matches(expected)) {
@@ -512,7 +513,11 @@ bool TCacheTable::TryBeginErase(
         return false;
     }
     owner = TCacheItemRef(cacheItem);
-    Cache_.Items_.RetirePayload(spaceOp, spaceOp.Handles()[cacheItem.Index()], expected);
+    auto* collection = Cache_.Items_.RetirePayload(
+        spaceOp, spaceOp.Handles()[cacheItem.Index()], expected, desired);
+    if (pageCollection) {
+        *pageCollection = collection;
+    }
     return true;
 }
 
@@ -546,7 +551,7 @@ bool TCacheTable::TryBeginErase(
         expected = THandleState::FromRaw(expectedRaw);
         return false;
     }
-    Cache_.Items_.RetirePayload(spaceOp, handle, expected);
+    Cache_.Items_.RetirePayload(spaceOp, handle, expected, desired);
     return true;
 }
 

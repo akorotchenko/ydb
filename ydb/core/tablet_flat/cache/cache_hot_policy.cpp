@@ -45,8 +45,9 @@ Y_FORCE_INLINE bool TCacheHotPolicy<TTraits>::TakeHotFrequency(
             return false;
         }
         const THandleState desired = expected.WithFrequency(0);
-        if (handle.State.compare_exchange_weak(
-                expectedRaw, desired.Raw(), std::memory_order_acquire, std::memory_order_relaxed))
+        if (!expected.Frequency()
+            || handle.State.compare_exchange_weak(
+                    expectedRaw, desired.Raw(), std::memory_order_acquire, std::memory_order_relaxed))
         {
             state = desired;
             frequency = expected.Frequency();
@@ -63,8 +64,12 @@ void TCacheHotPolicy<TTraits>::ProcessHot(
     TCacheItem cacheItem) noexcept
 {
     for (;;) {
+        const bool ageOnAcquire =
+            tier.Id == ECacheTier::Regular && !Cache_.Eviction_.HasInMemoryWork();
+        THandleState taken;
         TOperationItemRef<TTraits> evictionRef(
-            spaceOp, Cache_.Items_.BindOperation(spaceOp).TryAcquireHotItemRef(cacheItem, tier.Id));
+            spaceOp, Cache_.Items_.BindOperation(spaceOp).TryAcquireHotItemRef(
+                cacheItem, tier.Id, ageOnAcquire ? &taken : nullptr));
         if (!evictionRef) {
             return;
         }
@@ -87,7 +92,14 @@ void TCacheHotPolicy<TTraits>::ProcessHot(
 
         THandleState state;
         ui8 frequency;
-        if (!TakeHotFrequency(handle, cacheItem, tier.Id, state, frequency)) {
+        if (ageOnAcquire) {
+            if (!cacheItem.Matches(reconciled) || !reconciled.IsHot() || !reconciled.IsStickyNoneField()) {
+                return;
+            }
+            // Hits after the acquisition belong to the next aging pass
+            frequency = taken.Frequency();
+            state = taken.IncrementRefs().WithFrequency(0);
+        } else if (!TakeHotFrequency(handle, cacheItem, tier.Id, state, frequency)) {
             return;
         }
 
@@ -95,7 +107,7 @@ void TCacheHotPolicy<TTraits>::ProcessHot(
             if (level != EHotLevel::L0) {
                 level = EHotLevel::L0;
             } else {
-                if (Cache_.Eviction_.TryEvictHot(handle, state, evictionRef.Get())) {
+                if (Cache_.Eviction_.TryEvictHot(handle, state, evictionRef)) {
                     return;
                 }
 

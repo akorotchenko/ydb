@@ -133,18 +133,13 @@ public:
         return ResidentPageBytes_.load(std::memory_order_relaxed);
     }
 
-    ui64 ReadyPageBytes() const noexcept {
-        const i64 bytes = ReadyPageBytes_.load(std::memory_order_relaxed);
-        return bytes > 0 ? static_cast<ui64>(bytes) : 0;
-    }
-
     bool IsInMemoryEligiblePage(NTable::NPage::EPage type) const noexcept {
         return type != NTable::NPage::EPage::Skip
             && (!SkipBTreeIndexV1Shadow() || type != NTable::NPage::EPage::BTreeIndex);
     }
 
     ui64 InMemoryEligibleResidentBytes() const noexcept {
-        const ui64 bytes = InMemoryEligibleResidentBytes_.load(std::memory_order_relaxed);
+        const ui64 bytes = ResidentPageBytes();
         const ui64 shadowBytes = SkipBTreeIndexV1Shadow()
             ? BTreeIndexV1ResidentBytes_.load(std::memory_order_relaxed)
             : 0;
@@ -191,11 +186,8 @@ private:
     std::atomic<ECacheMode> CacheMode_;
     std::atomic<ui64> InMemoryGeneration_{ 0 };
     std::atomic<ui64> ResidentPageBytes_{ 0 };
-    // Ring transitions update this estimate after publishing their page state.
-    std::atomic<i64> ReadyPageBytes_{ 0 };
-    std::atomic<ui64> InMemoryEligibleResidentBytes_{ 0 };
     std::atomic<i64> InMemoryEligibleReadyBytes_{ 0 };
-    // Keep accounting excludes Skip permanently. Track V1 bytes independently so
+    // Track V1 bytes independently so
     // changing the reader's shadow selection cannot change publication/reclaim deltas.
     std::atomic<bool> SkipBTreeIndexV1Shadow_{ false };
     std::atomic<ui64> BTreeIndexV1ResidentBytes_{ 0 };

@@ -12,6 +12,8 @@
 
 namespace NKikimr::NSharedCache {
 
+class TCollection;
+
 template <class TTraits>
 class TCacheItemRefImpl;
 template <class TTraits>
@@ -144,6 +146,10 @@ private:
         THandle& handle,
         THandleState state,
         const TCacheItemRefImpl<TTraits>& owner) noexcept;
+    bool TryEvictHot(
+        THandle& handle,
+        THandleState state,
+        TOperationItemRef<TTraits>& owner) noexcept;
 
     Y_FORCE_INLINE void ProcessHot(
         TSpaceOperation& spaceOp,
@@ -166,7 +172,10 @@ private:
     }
 
     // Cold routing and reclamation
-    void FinishPageErase(TSpaceOperation& spaceOp, TCacheItem item) noexcept;
+    void FinishPageErase(
+        TSpaceOperation& spaceOp,
+        TCacheItem item,
+        TCollection* owner = nullptr) noexcept;
     bool EraseCold(TSpaceOperation& spaceOp, TColdCacheItem item, ECacheTier expectedTier) noexcept;
 
     Y_FORCE_INLINE void

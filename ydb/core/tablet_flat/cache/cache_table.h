@@ -190,7 +190,8 @@ public: // Cache table operations
         TSpaceOperation& spaceOp,
         TCacheItem cacheItem,
         THandleState& expected,
-        TCacheItemRefImpl<TTraits>& owner) noexcept;
+        TCacheItemRefImpl<TTraits>& owner,
+        TCollection** pageCollection = nullptr) noexcept;
 
     bool TryBeginErase(
         TSpaceOperation& spaceOp,

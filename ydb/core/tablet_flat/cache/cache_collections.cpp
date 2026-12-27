@@ -91,9 +91,6 @@ void TCacheCollections<TTraits>::UpdateResidentPageBytes(
         }
     };
     add(owner.ResidentPageBytes_);
-    if (type != NTable::NPage::EPage::Skip) {
-        add(owner.InMemoryEligibleResidentBytes_);
-    }
     if (type == NTable::NPage::EPage::BTreeIndex) {
         add(owner.BTreeIndexV1ResidentBytes_);
     }
@@ -123,10 +120,7 @@ void TCacheCollections<TTraits>::UpdateReadyPageBytes(
     NTable::NPage::EPage type,
     i64 bytes) noexcept
 {
-    owner.ReadyPageBytes_.fetch_add(bytes, std::memory_order_relaxed);
-    if (type != NTable::NPage::EPage::Skip) {
-        owner.InMemoryEligibleReadyBytes_.fetch_add(bytes, std::memory_order_relaxed);
-    }
+    owner.InMemoryEligibleReadyBytes_.fetch_add(bytes, std::memory_order_relaxed);
     if (type == NTable::NPage::EPage::BTreeIndex) {
         owner.BTreeIndexV1ReadyBytes_.fetch_add(bytes, std::memory_order_relaxed);
     }
@@ -1178,15 +1172,6 @@ bool TCacheCollections<TTraits>::TryClaimDeletion(
         }
         Cache_.InvokeHook(ECacheHookPoint::BeforeCollectionEraseClaim, collectionItem);
         if (Cache_.Table_.TryBeginErase(spaceOp, collectionItem, expected, owner)) {
-            const THandleState desired = expected.IncrementRefs()
-                                             .WithState(EHandleState::Tombstone)
-                                             .WithFrequency(0)
-                                             .WithShrinkWaiter(expected.HasShrinkWaiter());
-            if (expected.IsCold()) {
-                Cache_.UpdateColdReclaimable(
-                    TCacheItems<TTraits>::ReclaimableBytes(handle, EItemKind::Collection), expected,
-                    desired);
-            }
             sourceState = expected;
             Cache_.InvokeHook(ECacheHookPoint::AfterTombstoneOwnerClaim, collectionItem);
             return true;

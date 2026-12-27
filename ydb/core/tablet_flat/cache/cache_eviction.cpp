@@ -331,6 +331,20 @@ bool TCacheEviction<TTraits>::TryEvictHot(
 }
 
 template <class TTraits>
+bool TCacheEviction<TTraits>::TryEvictHot(
+    THandle& handle,
+    THandleState before,
+    TOperationItemRef<TTraits>& owner) noexcept
+{
+    if (!TryEvictHot(handle, before, owner.Get())) {
+        return false;
+    }
+    const auto cold = before.WithState(THandleState::ColdState(before.Tier())).WithFrequency(0);
+    Cache_.Items_.ReleaseDemotedPage(owner, cold);
+    return true;
+}
+
+template <class TTraits>
 bool TCacheEviction<TTraits>::EvictFromHot(TSpaceOperation& spaceOp, ui32 index) noexcept {
     const auto state =
         THandleState::FromRaw(spaceOp.Handles()[index].State.load(std::memory_order_acquire));
@@ -358,7 +372,7 @@ bool TCacheEviction<TTraits>::EvictFromHot(
         {
             return false;
         }
-        if (TryEvictHot(handle, state, ref.Get())) {
+        if (TryEvictHot(handle, state, ref)) {
             return true;
         }
     }
@@ -424,12 +438,16 @@ bool TCacheEviction<TTraits>::PromoteCold(
 template <class TTraits>
 void TCacheEviction<TTraits>::FinishPageErase(
     TSpaceOperation& spaceOp,
-    TCacheItem cacheItem) noexcept
+    TCacheItem cacheItem,
+    TCollection* owner) noexcept
 {
     auto cacheOp = Cache_.BindOperation(spaceOp);
     THandle& handle = spaceOp.Handles()[cacheItem.Index()];
     Cache_.InvokeHook(ECacheHookPoint::AfterTombstoneOwnerClaim, cacheItem);
-    if (TCollection* owner = cacheOp.Collections().PageCollection(handle); owner
+    if (!owner) {
+        owner = cacheOp.Collections().PageCollection(handle);
+    }
+    if (owner
         && owner->GetCacheMode() == ECacheMode::TryKeepInMemory
         && owner->IsInMemoryEligiblePage(handle.Metadata.Type))
     {
@@ -513,17 +531,9 @@ bool TCacheEviction<TTraits>::EraseCold(
         }
         Cache_.InvokeHook(
             ECacheHookPoint::BeforeColdEraseClaim, TCacheItem::FromRaw(coldItem.Raw()));
-        if (Cache_.Table_.TryBeginErase(spaceOp, cacheItem, expected, ownerRef.Get())) {
-            // The tombstone owner now pins the page and its collection during accounting and notification.
-            pageCollection = expected.IsPageKind()
-                ? Cache_.Collections_.BindOperation(spaceOp).PageCollection(handle)
-                : nullptr;
-            const ui64 bytes = TCacheItems<TTraits>::ReclaimableBytes(handle, expected.Kind());
-            const THandleState desired =
-                expected.IncrementRefs().WithState(EHandleState::Tombstone).WithFrequency(0);
-            if (Cache_.Memory_.Residency.UpdateColdReclaimable(bytes, expected, desired)) {
-                Cache_.NotifyResourcesAvailable();
-            }
+        if (Cache_.Table_.TryBeginErase(
+                spaceOp, cacheItem, expected, ownerRef.Get(), &pageCollection))
+        {
             Cache_.InvokeHook(
                 ECacheHookPoint::AfterTombstoneOwnerClaim, TCacheItem::FromRaw(coldItem.Raw()));
             break;

@@ -63,7 +63,11 @@ public:
     }
 
     // Payload lifetime
-    void RetirePayload(TSpaceOperation& spaceOp, THandle& handle, THandleState source) noexcept;
+    TCollection* RetirePayload(
+        TSpaceOperation& spaceOp,
+        THandle& handle,
+        THandleState source,
+        THandleState retired) noexcept;
     void DeletePayload(
         THandle& handle,
         EItemKind kind,
@@ -72,6 +76,7 @@ public:
 
 private:
     friend class TCacheItemsOperation<TTraits>;
+    friend class TCacheEviction<TTraits>;
     friend class TCachePageRefImpl<TTraits>;
     friend class TCacheCollectionRefImpl<TTraits>;
     // Structural reference acquisition
@@ -92,7 +97,8 @@ private:
     TCacheItemRefImpl<TTraits> TryAcquireHotItemRef(
         TSpaceOperation& spaceOp,
         TCacheItem item,
-        ECacheTier expectedTier) noexcept;
+        ECacheTier expectedTier,
+        THandleState* taken = nullptr) noexcept;
     Y_FORCE_INLINE TCacheItemRefImpl<TTraits> AcquireMorePageRef(TCacheItem item) noexcept;
     Y_FORCE_INLINE TCacheItemRefImpl<TTraits> AcquireMoreCollectionRef(TCacheItem item) noexcept;
 
@@ -113,7 +119,23 @@ private:
     // Reference release
     Y_FORCE_INLINE TCollection* ReleaseItem(
         TSpaceOperation& spaceOp,
-        TCacheItem cacheItem) noexcept;
+        TCacheItem cacheItem,
+        ui64 knownState = 0) noexcept;
+
+    void ReleaseDemotedPage(TOperationItemRef<TTraits>& owner, THandleState cold) noexcept {
+        if (!cold.IsPageKind() || !cold.IsColdInTier(ECacheTier::Regular)
+            || cold.Refs() != 1 || !Cache_.SoftLimit())
+        {
+            return;
+        }
+        const auto item = owner.CacheItem();
+        // Start from the published Cold state. A failed CAS refreshes it in the normal release loop
+        owner.Disarm();
+        auto& spaceOp = owner.SpaceOperation();
+        if (auto* collection = ReleaseItem(spaceOp, item, cold.Raw())) {
+            Cache_.Collections_.BindOperation(spaceOp).DropPageReference(*collection);
+        }
+    }
 
     Y_FORCE_INLINE bool
     TryReleaseItemRef(TSpaceOperation& spaceOp, TCacheItem cacheItem, ui64& expectedRaw) noexcept;
@@ -205,9 +227,10 @@ public:
 
     Y_FORCE_INLINE TCacheItemRefImpl<TTraits> TryAcquireHotItemRef(
         TCacheItem item,
-        ECacheTier expectedTier) noexcept
+        ECacheTier expectedTier,
+        THandleState* taken = nullptr) noexcept
     {
-        return Cache_.Items_.TryAcquireHotItemRef(SpaceOp_, item, expectedTier);
+        return Cache_.Items_.TryAcquireHotItemRef(SpaceOp_, item, expectedTier, taken);
     }
 
     Y_FORCE_INLINE TCacheItemRefImpl<TTraits> AcquireMoreCollectionRef(TCacheItem item) noexcept {
@@ -516,12 +539,13 @@ Y_FORCE_INLINE void TCacheItems<TTraits>::Release(TCacheItem cacheItem) noexcept
 template <class TTraits>
 Y_FORCE_INLINE TCollection* TCacheItems<TTraits>::ReleaseItem(
     TSpaceOperation& spaceOp,
-    TCacheItem cacheItem) noexcept
+    TCacheItem cacheItem,
+    ui64 knownState) noexcept
 {
     auto cacheOp = Cache_.BindOperation(spaceOp);
     Y_DEBUG_ABORT_UNLESS(spaceOp.Contains(cacheItem));
     THandle* handle = &spaceOp.Handles()[cacheItem.Index()];
-    ui64 expectedRaw = handle->State.load(std::memory_order_relaxed);
+    ui64 expectedRaw = knownState ? knownState : handle->State.load(std::memory_order_relaxed);
     for (;;) {
         const THandleState expected = THandleState::FromRaw(expectedRaw);
         if (cacheItem.Matches(expected) && expected.IsTombstone()) {

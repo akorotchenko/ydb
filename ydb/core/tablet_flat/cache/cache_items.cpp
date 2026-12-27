@@ -59,7 +59,8 @@ template <class TTraits>
 TCacheItemRefImpl<TTraits> TCacheItems<TTraits>::TryAcquireHotItemRef(
     TSpaceOperation& spaceOp,
     TCacheItem cacheItem,
-    ECacheTier expectedTier) noexcept
+    ECacheTier expectedTier,
+    THandleState* taken) noexcept
 {
     if (!spaceOp.Contains(cacheItem) || cacheItem.IsFrozen()) {
         return {};
@@ -75,10 +76,16 @@ TCacheItemRefImpl<TTraits> TCacheItems<TTraits>::TryAcquireHotItemRef(
         {
             return {};
         }
-        const THandleState desired = expected.IncrementRefs();
+        auto desired = expected.IncrementRefs();
+        if (taken) {
+            desired = desired.WithFrequency(0);
+        }
         if (handle.State.compare_exchange_weak(
                 expectedRaw, desired.Raw(), std::memory_order_acquire, std::memory_order_relaxed))
         {
+            if (taken) {
+                *taken = expected;
+            }
             return TCacheItemRefImpl<TTraits>(cacheItem);
         }
     }
@@ -536,13 +543,14 @@ void TCacheItems<TTraits>::InitializeCollection(
 }
 
 template <class TTraits>
-void TCacheItems<TTraits>::RetirePayload(
+TCollection* TCacheItems<TTraits>::RetirePayload(
     TSpaceOperation& spaceOp,
     THandle& handle,
-    THandleState source) noexcept
+    THandleState source,
+    THandleState retired) noexcept
 {
     if (!source.IsReady()) {
-        return;
+        return nullptr;
     }
     Cache_.InvokeHook(
         ECacheHookPoint::BeforeRetirementAccounting,
@@ -562,14 +570,20 @@ void TCacheItems<TTraits>::RetirePayload(
     if (source.IsSticky()) {
         Cache_.Memory_.ReleaseStickyOwnedBytes(source.Kind(), bytes);
     }
+    TCollection* owner = nullptr;
     if (source.IsPageKind()) {
-        if (TCollection* owner =
-                Cache_.Collections_.BindOperation(spaceOp).PageCollection(handle))
-        {
+        owner = Cache_.Collections_.BindOperation(spaceOp).PageCollection(handle);
+        if (owner) {
             Cache_.Collections_.AddReadyPageBytes(
                 *owner, handle.Metadata.Type, -static_cast<i64>(bytes));
         }
     }
+    if (source.IsCold() && source.Refs() == 0) {
+        const ui64 reclaimable =
+            source.IsPageKind() ? bytes : ReclaimableBytes(handle, source.Kind());
+        Cache_.UpdateColdReclaimable(reclaimable, source, retired);
+    }
+    return owner;
 }
 
 template <class TTraits>

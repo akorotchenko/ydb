@@ -690,6 +690,30 @@ public:
         return space.BucketResizeState();
     }
 
+    static void CheckHitAfterHotAging(
+            TTestCache& cache,
+            TCollectionCacheItem collection,
+            TPageCacheItem page)
+    {
+        TTestCachePageRef hit;
+        UNIT_ASSERT(cache.Find(collection, 0, hit) == ECacheResultStatus::Hit);
+        hit.Drop();
+        auto op = cache.BeginOperation();
+        auto& spaceOp = op.SpaceOperation();
+        THandleState taken;
+        TOperationItemRef<TTestTraits> owner(
+            spaceOp, op.Items().TryAcquireHotItemRef(page.CacheItem(), ECacheTier::Regular, &taken));
+        UNIT_ASSERT(owner);
+        UNIT_ASSERT_VALUES_EQUAL(taken.Frequency(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(HandleState(cache, page.Index()).Frequency(), 0);
+        UNIT_ASSERT(cache.Find(collection, 0, hit) == ECacheResultStatus::Hit);
+        hit.Drop();
+        auto& handle = spaceOp.Handles()[page.Index()];
+        UNIT_ASSERT(
+            !cache.Eviction_.TryEvictHot(handle, taken.IncrementRefs().WithFrequency(0), owner));
+        UNIT_ASSERT_VALUES_EQUAL(HandleState(cache, page.Index()).Frequency(), 1);
+    }
+
     static bool EvictFromHot(TTestCache& cache, TPageCacheItem page) {
         auto operation = cache.BeginOperation();
         return operation.Eviction().EvictFromHot(page.Index());
@@ -2845,11 +2869,11 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         const auto* owner = TCacheTestAccess::CollectionValue(cache, fixture.Item.Index());
         const ui64 bytes = held.size() + NActors::TSharedData::OverheadSize;
         UNIT_ASSERT_VALUES_EQUAL(owner->ResidentPageBytes(), bytes);
-        UNIT_ASSERT_VALUES_EQUAL(owner->ReadyPageBytes(), bytes);
+        UNIT_ASSERT_VALUES_EQUAL(owner->InMemoryEligibleReadyBytes(), bytes);
         UNIT_ASSERT(TCacheTestAccess::EvictFromHot(cache, page));
         UNIT_ASSERT(TCacheTestAccess::RetirePageResult(cache, page));
         UNIT_ASSERT_VALUES_EQUAL(owner->ResidentPageBytes(), bytes);
-        UNIT_ASSERT_VALUES_EQUAL(owner->ReadyPageBytes(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(owner->InMemoryEligibleReadyBytes(), 0);
         held.Drop();
         UNIT_ASSERT_VALUES_EQUAL(owner->ResidentPageBytes(), 0);
     }
@@ -3846,7 +3870,8 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         UNIT_ASSERT(TCacheTestAccess::HandleState(*fixture.Cache, page.Index()).IsFree());
         UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->PayloadUsage(), 0);
         UNIT_ASSERT_VALUES_EQUAL(
-            TCacheTestAccess::CollectionValue(*fixture.Cache, collection.Index())->ReadyPageBytes(),
+            TCacheTestAccess::CollectionValue(*fixture.Cache, collection.Index())
+                ->InMemoryEligibleReadyBytes(),
             0);
     }
 
@@ -3931,7 +3956,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
             TCacheTestAccess::ColdVersion(*cache, replacement.Index()) == replacementMembership,
             "R5: demotion changed the replacement page's membership generation");
         UNIT_ASSERT_VALUES_EQUAL(
-            TCacheTestAccess::CollectionValue(*cache, a.Index())->ReadyPageBytes(), 0);
+            TCacheTestAccess::CollectionValue(*cache, a.Index())->InMemoryEligibleReadyBytes(), 0);
     }
 
     Y_UNIT_TEST(ReviewR7LastColdPublicationDoesNotTouchReusedHandle) {
@@ -3999,7 +4024,8 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
                 TCacheTestAccess::ColdVersion(*fixture.Cache, context.Replacement.Index()),
                 context.ReplacementMembership);
             UNIT_ASSERT_VALUES_EQUAL(
-                TCacheTestAccess::CollectionValue(*fixture.Cache, b.Index())->ReadyPageBytes(),
+                TCacheTestAccess::CollectionValue(*fixture.Cache, b.Index())
+                    ->InMemoryEligibleReadyBytes(),
                 bytes);
         }
     }
@@ -4081,7 +4107,8 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->ColdPages(), reheat ? 0 : 1);
         UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->ColdRingEntries(), 0);
         UNIT_ASSERT_VALUES_EQUAL(
-            TCacheTestAccess::CollectionValue(*fixture.Cache, collection.Index())->ReadyPageBytes(),
+            TCacheTestAccess::CollectionValue(*fixture.Cache, collection.Index())
+                ->InMemoryEligibleReadyBytes(),
             bytes);
         if (!reheat) {
             UNIT_ASSERT_VALUES_EQUAL(
@@ -10561,11 +10588,13 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
             fixture.Cache->SetCollectionPagesCacheMode(collection, ECacheMode::TryKeepInMemory));
         UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->InMemoryEligibleResidentBytes(), bytes);
         UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->InMemoryEligibleReadyBytes(), bytes);
+        UNIT_ASSERT_VALUES_EQUAL(owner->ResidentPageBytes(), bytes);
         UNIT_ASSERT_VALUES_EQUAL(owner->InMemoryEligibleResidentBytes(), bytes);
         UNIT_ASSERT_VALUES_EQUAL(owner->InMemoryEligibleReadyBytes(), bytes);
         UNIT_ASSERT(fixture.Cache->SetCollectionSkipBTreeIndexV1Shadow(collection, true));
         UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->InMemoryEligibleResidentBytes(), 0);
         UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->InMemoryEligibleReadyBytes(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(owner->ResidentPageBytes(), bytes);
         UNIT_ASSERT_VALUES_EQUAL(owner->InMemoryEligibleResidentBytes(), 0);
         UNIT_ASSERT_VALUES_EQUAL(owner->InMemoryEligibleReadyBytes(), 0);
         UNIT_ASSERT(fixture.Cache->SetCollectionSkipBTreeIndexV1Shadow(collection, false));
@@ -11696,7 +11725,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
                 }
                 UNIT_ASSERT(TCacheTestAccess::HandleState(*fixture.Cache, page.Index()).IsFree());
                 UNIT_ASSERT_VALUES_EQUAL(value->ResidentPageBytes(), 0);
-                UNIT_ASSERT_VALUES_EQUAL(value->ReadyPageBytes(), 0);
+                UNIT_ASSERT_VALUES_EQUAL(value->InMemoryEligibleReadyBytes(), 0);
                 UNIT_ASSERT_VALUES_EQUAL(
                     TCacheTestAccess::CollectionReferences(*fixture.Cache, collection), 1);
                 UNIT_ASSERT(FindPage(*fixture.Cache, key).Status == ECacheResultStatus::Miss);
@@ -18184,6 +18213,69 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         UNIT_ASSERT(TCacheTestAccess::HandleState(*cache, concurrent.Index()).IsStickyNoneField());
     }
 
+    Y_UNIT_TEST(HotAgingPreservesHitAfterAcquisition) {
+        TPageAttachmentFixture fixture;
+        const auto page = InsertReadyPage(*fixture.Cache, TCacheKey::Page(fixture.Item, 0));
+        TCacheTestAccess::CheckHitAfterHotAging(*fixture.Cache, fixture.Item, page);
+    }
+
+    Y_UNIT_TEST(ReheatBeforeDemotionReleaseReconcilesTheNewCacheMode) {
+        TPageAttachmentFixture fixture;
+        auto& cache = *fixture.Cache;
+        const ui64 bytes = 4096 + NActors::TSharedData::OverheadSize;
+        UNIT_ASSERT(ConfigureInMemory(cache, 4 * bytes));
+        const auto page = InsertReadyPage(cache, TCacheKey::Page(fixture.Item, 0));
+        TCacheGate gate;
+        gate.Slots[0].Arm(ECacheHookPoint::BeforeLastColdModeCheck, page.CacheItem());
+        TCacheHookGuard guard(cache, gate.Hooks);
+        bool evicted = false;
+        TGateThread worker(gate, [&] {
+            TCacheThreadTestAccess::SetTestCache(cache, 0);
+            Y_DEFER {
+                TCacheThreadTestAccess::ClearTestCache();
+            };
+            evicted = TCacheTestAccess::EvictFromHot(cache, page);
+        });
+        gate.Slots[0].Wait();
+        TTestCachePageRef held;
+        UNIT_ASSERT(cache.Find(fixture.Item, 0, held) == ECacheResultStatus::Hit);
+        UNIT_ASSERT(held.CacheItem() == page);
+        held.Drop();
+        UNIT_ASSERT(cache.SetCollectionPagesCacheMode(fixture.Item, ECacheMode::TryKeepInMemory));
+        gate.Slots[0].Release();
+        worker.Join();
+        UNIT_ASSERT(evicted);
+        const auto state = TCacheTestAccess::HandleState(cache, page.Index());
+        UNIT_ASSERT(state.IsHotInTier(ECacheTier::InMemory));
+        UNIT_ASSERT_VALUES_EQUAL(state.Refs(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(cache.ColdPages(), 0);
+    }
+
+    Y_UNIT_TEST(RetirementBeforeDemotionReleaseDropsTheCollectionReference) {
+        TPageAttachmentFixture fixture;
+        auto& cache = *fixture.Cache;
+        const auto page = InsertReadyPage(cache, TCacheKey::Page(fixture.Item, 0));
+        TCacheGate gate;
+        gate.Slots[0].Arm(ECacheHookPoint::BeforeLastColdModeCheck, page.CacheItem());
+        TCacheHookGuard guard(cache, gate.Hooks);
+        bool evicted = false;
+        TGateThread worker(gate, [&] {
+            TCacheThreadTestAccess::SetTestCache(cache, 0);
+            Y_DEFER {
+                TCacheThreadTestAccess::ClearTestCache();
+            };
+            evicted = TCacheTestAccess::EvictFromHot(cache, page);
+        });
+        gate.Slots[0].Wait();
+        UNIT_ASSERT(TCacheTestAccess::RetirePageResult(cache, page));
+        UNIT_ASSERT(TCacheTestAccess::HandleState(cache, page.Index()).IsTombstone());
+        UNIT_ASSERT_VALUES_EQUAL(TCacheTestAccess::PageReferences(cache, fixture.Item), 1);
+        gate.Slots[0].Release();
+        worker.Join();
+        UNIT_ASSERT(evicted);
+        UNIT_ASSERT_VALUES_EQUAL(TCacheTestAccess::PageReferences(cache, fixture.Item), 0);
+    }
+
     Y_UNIT_TEST(ReheatOvertakesHotEvictionAccounting) {
         for (ECacheMode mode : { ECacheMode::Regular, ECacheMode::TryKeepInMemory }) {
             TFixture fixture;
@@ -18266,7 +18358,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
             UNIT_ASSERT(fixture.Cache->Find(collection, 1, held) == ECacheResultStatus::Hit);
             TCollection* value =
                 TCacheTestAccess::CollectionValue(*fixture.Cache, collection.Index());
-            UNIT_ASSERT_VALUES_EQUAL(value->ReadyPageBytes(), bytes);
+            UNIT_ASSERT_VALUES_EQUAL(value->InMemoryEligibleReadyBytes(), bytes);
 
             TCacheGate gate;
             gate.Slots[0].Arm(ECacheHookPoint::AfterHotEvictionPublished, page.CacheItem());
@@ -18288,13 +18380,13 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
             UNIT_ASSERT_VALUES_EQUAL(pinned.Version(), page.Version());
             UNIT_ASSERT(pinned.IsCold());
             UNIT_ASSERT_VALUES_EQUAL(pinned.Refs(), 1);
-            UNIT_ASSERT_VALUES_EQUAL(value->ReadyPageBytes(), bytes);
+            UNIT_ASSERT_VALUES_EQUAL(value->InMemoryEligibleReadyBytes(), bytes);
 
             gate.Slots[0].Release();
             evictor.Join();
             UNIT_ASSERT(evicted);
             UNIT_ASSERT(TCacheTestAccess::HandleState(*cache, page.Index()).IsFree());
-            UNIT_ASSERT_VALUES_EQUAL(value->ReadyPageBytes(), 0);
+            UNIT_ASSERT_VALUES_EQUAL(value->InMemoryEligibleReadyBytes(), 0);
             UNIT_ASSERT_VALUES_EQUAL(cache->ResidentBytes(), 0);
             UNIT_ASSERT_VALUES_EQUAL(cache->RetainedBytes(), 0);
         }
@@ -18321,7 +18413,8 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->InMemoryOwnedBytes(), bytes);
         UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->RetainedBytes(), 0);
         UNIT_ASSERT_VALUES_EQUAL(
-            TCacheTestAccess::CollectionValue(*fixture.Cache, collection.Index())->ReadyPageBytes(),
+            TCacheTestAccess::CollectionValue(*fixture.Cache, collection.Index())
+                ->InMemoryEligibleReadyBytes(),
             bytes);
     }
     Y_UNIT_TEST(StaleHotWordDoesNotReclassifyColdPage) {

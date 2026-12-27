@@ -279,15 +279,11 @@ bool TCacheEviction<TTraits>::TryReclaimPage(
         return false;
     }
     TOperationItemRef<TTraits> owner(spaceOp);
-    if (!Cache_.Table_.TryBeginErase(spaceOp, page, state, owner.Get())) {
+    TCollection* pageCollection = nullptr;
+    if (!Cache_.Table_.TryBeginErase(spaceOp, page, state, owner.Get(), &pageCollection)) {
         return false;
     }
-    if (cold) {
-        const ui64 bytes = TCacheItems<TTraits>::PageBytes(handle);
-        Cache_.UpdateColdReclaimable(
-            bytes, state, state.IncrementRefs().WithState(EHandleState::Tombstone));
-    }
-    FinishPageErase(spaceOp, page);
+    FinishPageErase(spaceOp, page, pageCollection);
     return true;
 }
 
