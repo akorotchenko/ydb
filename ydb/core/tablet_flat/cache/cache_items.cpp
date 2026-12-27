@@ -59,8 +59,7 @@ template <class TTraits>
 TCacheItemRefImpl<TTraits> TCacheItems<TTraits>::TryAcquireHotItemRef(
     TSpaceOperation& spaceOp,
     TCacheItem cacheItem,
-    ECacheTier expectedTier,
-    THandleState* taken) noexcept
+    ECacheTier expectedTier) noexcept
 {
     if (!spaceOp.Contains(cacheItem) || cacheItem.IsFrozen()) {
         return {};
@@ -76,16 +75,10 @@ TCacheItemRefImpl<TTraits> TCacheItems<TTraits>::TryAcquireHotItemRef(
         {
             return {};
         }
-        auto desired = expected.IncrementRefs();
-        if (taken) {
-            desired = desired.WithFrequency(0);
-        }
+        const auto desired = expected.IncrementRefs();
         if (handle.State.compare_exchange_weak(
                 expectedRaw, desired.Raw(), std::memory_order_acquire, std::memory_order_relaxed))
         {
-            if (taken) {
-                *taken = expected;
-            }
             return TCacheItemRefImpl<TTraits>(cacheItem);
         }
     }
@@ -557,9 +550,13 @@ TCollection* TCacheItems<TTraits>::RetirePayload(
         TCacheItem::Make(source.Version(), static_cast<ui32>(&handle - spaceOp.Handles())));
     // The successful erase owner pins payload and collection through this accounting handoff
     const ui64 bytes = PayloadBytes(handle, source.Kind());
-    auto& usage = Cache_.Memory_.Residency.ResidentCategory(source.State());
-    usage.TransferBytesTo(Cache_.Memory_.Residency.Retired(), bytes);
-    usage.TransferPageTo(Cache_.Memory_.Residency.Retired(), source.Kind());
+    auto& residency = Cache_.Memory_.Residency;
+    if (source.State() != EHandleState::Cold) {
+        auto& usage = residency.ResidentCategory(source.State());
+        usage.TransferBytesTo(residency.Cold(), bytes);
+        usage.TransferPageTo(residency.Cold(), source.Kind());
+    }
+    residency.AddRetiredBytes(static_cast<i64>(bytes));
     if (IsRetained(source.State())) {
         Cache_.Memory_.ReleaseRetainedBytes(bytes);
     }
@@ -621,6 +618,9 @@ void TCacheItems<TTraits>::DeletePayload(
     }
     if (hasPayload) {
         const i64 estimatedBytes = static_cast<i64>(bytes);
+        if (state == EHandleState::Tombstone) {
+            Cache_.Memory_.Residency.AddRetiredBytes(-estimatedBytes);
+        }
         auto& usage = Cache_.Memory_.Residency.ResidentCategory(state);
         usage.RemoveBytes(estimatedBytes);
         usage.RemovePage(kind);

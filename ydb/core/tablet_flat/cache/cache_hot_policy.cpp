@@ -47,8 +47,7 @@ Y_FORCE_INLINE bool TCacheHotPolicy<TTraits>::TakeHotFrequency(
         const THandleState desired = expected.WithFrequency(0);
         if (!expected.Frequency()
             || handle.State.compare_exchange_weak(
-                    expectedRaw, desired.Raw(), std::memory_order_acquire, std::memory_order_relaxed))
-        {
+                expectedRaw, desired.Raw(), std::memory_order_acquire, std::memory_order_relaxed)) {
             state = desired;
             frequency = expected.Frequency();
             return true;
@@ -64,43 +63,54 @@ void TCacheHotPolicy<TTraits>::ProcessHot(
     TCacheItem cacheItem) noexcept
 {
     for (;;) {
-        const bool ageOnAcquire =
-            tier.Id == ECacheTier::Regular && !Cache_.Eviction_.HasInMemoryWork();
-        THandleState taken;
-        TOperationItemRef<TTraits> evictionRef(
-            spaceOp, Cache_.Items_.BindOperation(spaceOp).TryAcquireHotItemRef(
-                cacheItem, tier.Id, ageOnAcquire ? &taken : nullptr));
-        if (!evictionRef) {
-            return;
-        }
-        const bool changed = Cache_.Eviction_.ReconcilePage(spaceOp, evictionRef.Get());
-        if (evictionRef.CacheItem() != cacheItem) {
-            const auto current =
-                THandleState::FromRaw(spaceOp.Handles()[evictionRef.CacheItem().Index()].State.load(
-                    std::memory_order_acquire));
-            if (changed && current.IsHot()) {
-                Cache_.Eviction_.RouteOwnedHot(spaceOp, evictionRef.Get(), level);
-            }
+        if (!spaceOp.Contains(cacheItem) || cacheItem.IsFrozen()) {
             return;
         }
         THandle& handle = spaceOp.Handles()[cacheItem.Index()];
-        const auto reconciled = THandleState::FromRaw(handle.State.load(std::memory_order_acquire));
-        if (reconciled.IsHot() && reconciled.Tier() != tier.Id) {
-            Cache_.Eviction_.RouteOwnedHot(spaceOp, evictionRef.Get(), level);
-            return;
-        }
-
         THandleState state;
         ui8 frequency;
-        if (ageOnAcquire) {
-            if (!cacheItem.Matches(reconciled) || !reconciled.IsHot() || !reconciled.IsStickyNoneField()) {
+        const bool regular = tier.Id == ECacheTier::Regular
+            && !Cache_.Eviction_.HasInMemoryWork()
+            && !Cache_.InMemoryEligibleReadyBytes();
+        if (regular && !TakeHotFrequency(handle, cacheItem, tier.Id, state, frequency)) {
+            return;
+        }
+        TOperationItemRef<TTraits> evictionRef(spaceOp);
+        if (!regular || (!frequency && level == EHotLevel::L0)) {
+            evictionRef.Get() =
+                Cache_.Items_.BindOperation(spaceOp).TryAcquireHotItemRef(cacheItem, tier.Id);
+            if (!evictionRef) {
                 return;
             }
-            // Hits after the acquisition belong to the next aging pass
-            frequency = taken.Frequency();
-            state = taken.IncrementRefs().WithFrequency(0);
-        } else if (!TakeHotFrequency(handle, cacheItem, tier.Id, state, frequency)) {
-            return;
+            const bool changed = Cache_.Eviction_.ReconcilePage(spaceOp, evictionRef.Get());
+            if (evictionRef.CacheItem() != cacheItem) {
+                const auto current = THandleState::FromRaw(
+                    spaceOp.Handles()[evictionRef.CacheItem().Index()].State.load(
+                        std::memory_order_acquire));
+                if (changed && current.IsHot()) {
+                    Cache_.Eviction_.RouteOwnedHot(spaceOp, evictionRef.Get(), level);
+                }
+                return;
+            }
+            const auto reconciled =
+                THandleState::FromRaw(handle.State.load(std::memory_order_acquire));
+            if (reconciled.IsHot() && reconciled.Tier() != tier.Id) {
+                Cache_.Eviction_.RouteOwnedHot(spaceOp, evictionRef.Get(), level);
+                return;
+            }
+
+            if (regular) {
+                if (!cacheItem.Matches(reconciled)
+                    || !reconciled.IsHot()
+                    || !reconciled.IsStickyNoneField())
+                {
+                    return;
+                }
+                // A later hit invalidates the demotion CAS and keeps its frequency
+                state = state.IncrementRefs();
+            } else if (!TakeHotFrequency(handle, cacheItem, tier.Id, state, frequency)) {
+                return;
+            }
         }
 
         if (frequency == 0) {

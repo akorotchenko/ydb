@@ -109,22 +109,19 @@ public:
         return Sticky_;
     }
 
-    TCacheCategoryUsage& Retired() noexcept {
-        return Retired_;
+    void AddRetiredBytes(i64 bytes) noexcept {
+        RetiredBytes_.fetch_add(bytes, std::memory_order_relaxed);
     }
 
-    const TCacheCategoryUsage& Retired() const noexcept {
-        return Retired_;
+    i64 RetiredBytes() const noexcept {
+        return RetiredBytes_.load(std::memory_order_relaxed);
     }
 
     TCacheCategoryUsage& ResidentCategory(EHandleState state) noexcept;
 
     ui64 ReadyBytes(ECacheTier tier) const noexcept {
-        return Hot(tier).Bytes() + Cold(tier).Bytes();
-    }
-
-    ui64 ReadyPages(ECacheTier tier) const noexcept {
-        return Hot(tier).Pages() + Cold(tier).Pages();
+        const i64 retired = tier == ECacheTier::Regular ? RetiredBytes() : 0;
+        return Hot(tier).Bytes() + Max<i64>(Cold(tier).BytesEstimate() - retired, 0);
     }
 
     ui64 ColdReclaimableBytes(ECacheTier tier, EItemKind kind = EItemKind::Page) const noexcept {
@@ -154,8 +151,8 @@ public:
 private:
     std::array<TCacheTierUsage, CacheTierCount> Tiers_;
     TCacheCategoryUsage Sticky_;
-    // Retired items lose their source tier and stay charged while owners hold them
-    TCacheCategoryUsage Retired_;
+    // Regular Cold includes retired items until their last reference is released
+    std::atomic<i64> RetiredBytes_{ 0 };
 };
 
 inline bool TCacheResidency::UpdateColdReclaimable(

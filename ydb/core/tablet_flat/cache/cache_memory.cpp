@@ -91,6 +91,7 @@ TCacheCategoryUsage& TCacheResidency::ResidentCategory(EHandleState state) noexc
         case EHandleState::Hot:
             return Hot(ECacheTier::Regular);
         case EHandleState::Cold:
+        case EHandleState::Tombstone:
             return Cold(ECacheTier::Regular);
         case EHandleState::InMemoryHot:
             return Hot(ECacheTier::InMemory);
@@ -98,8 +99,6 @@ TCacheCategoryUsage& TCacheResidency::ResidentCategory(EHandleState state) noexc
             return Cold(ECacheTier::InMemory);
         case EHandleState::Sticky:
             return Sticky();
-        case EHandleState::Tombstone:
-            return Retired();
         default:
             Y_ABORT("Invalid resident payload category");
     }

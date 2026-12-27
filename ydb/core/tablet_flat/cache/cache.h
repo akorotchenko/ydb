@@ -510,8 +510,7 @@ public:
 
     ui64 ColdPages() const noexcept {
         return Memory_.Residency.Cold(ECacheTier::Regular).Pages()
-            + Memory_.Residency.Cold(ECacheTier::InMemory).Pages()
-            + Memory_.Residency.Retired().Pages();
+            + Memory_.Residency.Cold(ECacheTier::InMemory).Pages();
     }
 
     ui64 ColdRingEntries() const noexcept {
@@ -532,8 +531,7 @@ public:
 
     ui64 ColdBytes() const noexcept {
         return Memory_.Residency.Cold(ECacheTier::Regular).Bytes()
-            + Memory_.Residency.Cold(ECacheTier::InMemory).Bytes()
-            + Memory_.Residency.Retired().Bytes();
+            + Memory_.Residency.Cold(ECacheTier::InMemory).Bytes();
     }
 
     ui64 ColdReclaimableBytes(EItemKind kind = EItemKind::Page) const noexcept {
@@ -634,7 +632,7 @@ public:
     }
 
     ui64 RetiredBytes() const noexcept {
-        return Memory_.Residency.Retired().Bytes();
+        return static_cast<ui64>(Max<i64>(Memory_.Residency.RetiredBytes(), 0));
     }
 
     ui64 InMemoryPendingBytes() const noexcept {

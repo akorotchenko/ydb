@@ -97,8 +97,7 @@ private:
     TCacheItemRefImpl<TTraits> TryAcquireHotItemRef(
         TSpaceOperation& spaceOp,
         TCacheItem item,
-        ECacheTier expectedTier,
-        THandleState* taken = nullptr) noexcept;
+        ECacheTier expectedTier) noexcept;
     Y_FORCE_INLINE TCacheItemRefImpl<TTraits> AcquireMorePageRef(TCacheItem item) noexcept;
     Y_FORCE_INLINE TCacheItemRefImpl<TTraits> AcquireMoreCollectionRef(TCacheItem item) noexcept;
 
@@ -227,10 +226,9 @@ public:
 
     Y_FORCE_INLINE TCacheItemRefImpl<TTraits> TryAcquireHotItemRef(
         TCacheItem item,
-        ECacheTier expectedTier,
-        THandleState* taken = nullptr) noexcept
+        ECacheTier expectedTier) noexcept
     {
-        return Cache_.Items_.TryAcquireHotItemRef(SpaceOp_, item, expectedTier, taken);
+        return Cache_.Items_.TryAcquireHotItemRef(SpaceOp_, item, expectedTier);
     }
 
     Y_FORCE_INLINE TCacheItemRefImpl<TTraits> AcquireMoreCollectionRef(TCacheItem item) noexcept {
