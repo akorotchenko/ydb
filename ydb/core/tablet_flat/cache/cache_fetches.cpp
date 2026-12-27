@@ -3,8 +3,6 @@
 #include "cache.h"
 #include "cache_collections.h"
 
-#include <util/generic/vector.h>
-
 #include <new>
 
 namespace NKikimr::NSharedCache {
@@ -306,7 +304,7 @@ bool TCachePageFetches<TTraits>::TryReserveBatch(
     TArrayRef<TPageFetchImpl<TTraits>> pages,
     bool readAhead) noexcept
 {
-    TVector<TCacheItem> waiting;
+    ui64 waiting = 0;
     ui64 bytes = 0;
     for (auto& page : pages) {
         const TCacheItem item = page.CacheItem().CacheItem();
@@ -316,23 +314,30 @@ bool TCachePageFetches<TTraits>::TryReserveBatch(
         Y_DEBUG_ABORT_UNLESS(!page.FetchState_ || handle.Payload.PendingPage.Fetch == page.FetchState_.Get());
         if (state.IsWaitingForMemory()) {
             bytes += TCacheItems<TTraits>::PendingPayloadBytes(handle, EItemKind::Page);
-            waiting.push_back(item);
+            ++waiting;
         }
     }
     // Reserve the missing batch as a whole; two non-transactional requests must not each
     // hold a partial batch while waiting for the other one's bytes.
     if (readAhead) {
-        Cache_.Memory_.AccountPageReservation(bytes, waiting.size());
-    } else if (!Cache_.TryReserve(spaceOp, bytes, waiting.size())) {
+        Cache_.Memory_.AccountPageReservation(bytes, waiting);
+    } else if (!Cache_.TryReserve(spaceOp, bytes, waiting)) {
         return false;
     }
-    for (const auto item : waiting) {
+    // Only the fetch owner can reserve or complete these pages
+    for (const auto& page : pages) {
+        if (!waiting) {
+            break;
+        }
+        const auto item = page.CacheItem().CacheItem();
         THandle& handle = spaceOp.Handles()[item.Index()];
         ui64 raw = handle.State.load(std::memory_order_relaxed);
         for (;;) {
             const auto state = THandleState::FromRaw(raw);
-            Y_ABORT_UNLESS(
-                item.Matches(state) && state.IsPageKind() && state.IsWaitingForMemory());
+            Y_ABORT_UNLESS(item.Matches(state) && state.IsPageKind() && state.IsPending());
+            if (!state.IsWaitingForMemory()) {
+                break;
+            }
             if (handle.State.compare_exchange_weak(
                     raw, state.WithState(EHandleState::Begin).Raw(), std::memory_order_release,
                     std::memory_order_relaxed))
@@ -340,44 +345,12 @@ bool TCachePageFetches<TTraits>::TryReserveBatch(
                 if (auto* fetch = handle.Payload.PendingPage.Fetch.load(std::memory_order_acquire)) {
                     fetch->InMemoryReservation_.MarkPending();
                 }
+                --waiting;
                 break;
             }
         }
     }
     return true;
-}
-
-template <class TTraits>
-bool TCachePageFetches<TTraits>::Dispatch(
-    TSpaceOperation& spaceOp,
-    TCacheItem cacheItem,
-    TPageFetchState* fetch) noexcept
-{
-    Y_DEBUG_ABORT_UNLESS(spaceOp.Contains(cacheItem));
-    THandle& handle = spaceOp.Handles()[cacheItem.Index()];
-    ui64 expectedRaw = handle.State.load(std::memory_order_relaxed);
-    for (;;) {
-        const THandleState expected = THandleState::FromRaw(expectedRaw);
-        if (!cacheItem.Matches(expected) || !expected.IsPageKind() || !expected.IsPending()
-            || (fetch && handle.Payload.PendingPage.Fetch != fetch))
-        {
-            return false;
-        }
-        if (expected.IsRequested() || expected.IsQueuedRequested()) {
-            return true;
-        }
-        if (!expected.IsBegin() && !expected.IsQueued()) {
-            return false;
-        }
-        const EHandleState requested =
-            expected.IsQueued() ? EHandleState::QueuedRequested : EHandleState::Requested;
-        const THandleState desired = expected.WithState(requested);
-        if (handle.State.compare_exchange_weak(
-                expectedRaw, desired.Raw(), std::memory_order_release, std::memory_order_relaxed))
-        {
-            return true;
-        }
-    }
 }
 
 template class TCachePageFetches<TProdTraits>;

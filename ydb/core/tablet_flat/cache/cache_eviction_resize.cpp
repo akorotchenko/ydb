@@ -272,7 +272,7 @@ bool TCacheEviction<TTraits>::TryReclaimPage(
         }
     }
     const auto page = TCacheItem::Make(state.Version(), token.Index());
-    if (TryReTier(spaceOp, page, state)) {
+    if (CanReTier(state) && TryReTier(spaceOp, page, state)) {
         return true;
     }
     if (source == ECacheTier::InMemory && (!trimInMemory || !NeedsInMemoryTrim())) {

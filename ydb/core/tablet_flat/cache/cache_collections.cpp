@@ -19,13 +19,21 @@ template <class TTraits>
 void TCacheCollections<TTraits>::PublishInMemoryEligibleBytes(TCollection& owner) noexcept {
     constexpr ui32 Publishing = 1;
     constexpr ui32 Changed = 2;
-    if (owner.InMemoryAccountingState_.fetch_or(Publishing | Changed, std::memory_order_acq_rel)
-        & Publishing)
-    {
-        return; // The active publisher will pick up this update; other cache operations do not wait.
+    auto& state = owner.InMemoryAccountingState_;
+    ui32 prior = 0;
+    for (;;) {
+        // Even when already dirty, publish this update to the active publisher
+        const ui32 desired = prior ? Publishing | Changed : Publishing;
+        if (state.compare_exchange_weak(
+                prior, desired, std::memory_order_acq_rel, std::memory_order_relaxed))
+        {
+            break;
+        }
+    }
+    if (prior) {
+        return;
     }
     for (;;) {
-        owner.InMemoryAccountingState_.fetch_and(~Changed, std::memory_order_acquire);
         Cache_.InvokeHook(
             ECacheHookPoint::BeforeInMemoryEligibleBytesPublished, owner.CacheItem.CacheItem());
         const bool inMemory = owner.GetCacheMode() == ECacheMode::TryKeepInMemory;
@@ -38,12 +46,13 @@ void TCacheCollections<TTraits>::PublishInMemoryEligibleBytes(TCollection& owner
         owner.ReportedInMemoryEligibleResidentBytes_ = resident;
         owner.ReportedInMemoryEligibleReadyBytes_ = active;
         ui32 expected = Publishing;
-        if (owner.InMemoryAccountingState_.compare_exchange_strong(
+        if (state.compare_exchange_strong(
                 expected, 0, std::memory_order_release, std::memory_order_relaxed))
         {
             return;
         }
-        // An update raced with this snapshot. Clearing Changed and resampling prevents a lost delta.
+        // Acquire all racing updates before taking the next snapshot
+        state.fetch_and(~Changed, std::memory_order_acquire);
     }
 }
 

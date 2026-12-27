@@ -1185,14 +1185,6 @@ NTable::NPage::TPageLocation MakePageLocation(
     return NTable::NPage::TPageLocation::FromByteOffset(offset, size, type, crc32);
 }
 
-bool DispatchFetch(TTestPageFetch& fetch) {
-    if (!fetch) {
-        return false;
-    }
-    auto cacheOp = TTestCache::Get().BeginOperation();
-    return fetch.Dispatch(cacheOp);
-}
-
 bool MakeFetchReady(
     TTestPageFetch& fetch,
     NActors::TSharedData&& data,
@@ -2017,7 +2009,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         UNIT_ASSERT_VALUES_EQUAL(page.size(), 4096);
     }
 
-    Y_UNIT_TEST(FetchBatchSharesDispatchAndCompletionOperations) {
+    Y_UNIT_TEST(FetchBatchSharesCompletionOperation) {
         TFixture fixture;
         auto& cache = *fixture.Cache;
         const auto collection = CreateModeCollection(
@@ -2034,12 +2026,8 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         UNIT_ASSERT(requests[1].Status() == ECacheResultStatus::Pending);
         UNIT_ASSERT(requests[2].Status() == ECacheResultStatus::Inserted);
 
-        {
-            auto cacheOp = cache.BeginOperation();
-            for (ui32 index : { 0u, 2u }) {
-                UNIT_ASSERT(requests[index].Fetch().Dispatch(cacheOp));
-            }
-            UNIT_ASSERT_VALUES_EQUAL(SpaceHazardActiveCount(CurrentThreadHazard().State.load()), 1);
+        for (ui32 index : { 0u, 2u }) {
+            UNIT_ASSERT_VALUES_EQUAL(requests[index].Fetch().ReservedSize().value(), 4096);
         }
         UNIT_ASSERT(!SpaceHazardIsActive(CurrentThreadHazard().State.load()));
 
@@ -2084,7 +2072,6 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
             auto cacheOp = cache.BeginOperation();
             for (auto& request : requests) {
                 auto& fetch = request.Fetch();
-                UNIT_ASSERT(fetch.Dispatch(cacheOp));
                 UNIT_ASSERT(fetch.FailReady(cacheOp));
                 UNIT_ASSERT(!fetch);
                 UNIT_ASSERT(!fetch.FailReady(cacheOp));
@@ -4447,40 +4434,35 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
     }
 
     Y_UNIT_TEST(ReviewR12UnboundFetchDestructionAbandonsWaiters) {
-        for (bool dispatched : { false, true }) {
-            std::atomic<ui32> completed = 0;
-            std::atomic<ui32> ready = 0;
-            std::atomic<ui64> completedItem = 0;
-            auto first = MakeIntrusive<TTestPageFetchWaiter>(completed, ready, completedItem);
-            auto second = MakeIntrusive<TTestPageFetchWaiter>(completed, ready, completedItem);
-            TFixture fixture;
-            const auto collection = MakeCollectionCacheItem(63, 64);
-            const auto location = MakePageLocation(9);
-            {
-                TTestCachePageRef hit;
-                TTestPageFetch fetch;
-                TTestPageFetch duplicate;
-                UNIT_ASSERT(
-                    TCacheTestAccess::FindOrInsert(
-                        *fixture.Cache, collection, location, EStickyState::None, first, hit, fetch)
-                    == ECacheResultStatus::Inserted);
-                UNIT_ASSERT(
-                    TCacheTestAccess::FindOrInsert(
-                        *fixture.Cache, collection, location, EStickyState::None, second, hit,
-                        duplicate)
-                    == ECacheResultStatus::Pending);
-                if (dispatched) {
-                    UNIT_ASSERT(DispatchFetch(fetch));
-                }
-                TCacheThreadTestAccess::ClearTestCache();
-                UNIT_ASSERT(!TTestCache::TryGet());
-            }
-            UNIT_ASSERT_VALUES_EQUAL(completed.load(), 0);
-            UNIT_ASSERT_VALUES_EQUAL(first->RefCount(), 1);
-            UNIT_ASSERT_VALUES_EQUAL(second->RefCount(), 1);
-            fixture.Cache.Drop();
-            UNIT_ASSERT_VALUES_EQUAL(completed.load(), 0);
+        std::atomic<ui32> completed = 0;
+        std::atomic<ui32> ready = 0;
+        std::atomic<ui64> completedItem = 0;
+        auto first = MakeIntrusive<TTestPageFetchWaiter>(completed, ready, completedItem);
+        auto second = MakeIntrusive<TTestPageFetchWaiter>(completed, ready, completedItem);
+        TFixture fixture;
+        const auto collection = MakeCollectionCacheItem(63, 64);
+        const auto location = MakePageLocation(9);
+        {
+            TTestCachePageRef hit;
+            TTestPageFetch fetch;
+            TTestPageFetch duplicate;
+            UNIT_ASSERT(
+                TCacheTestAccess::FindOrInsert(
+                    *fixture.Cache, collection, location, EStickyState::None, first, hit, fetch)
+                == ECacheResultStatus::Inserted);
+            UNIT_ASSERT(
+                TCacheTestAccess::FindOrInsert(
+                    *fixture.Cache, collection, location, EStickyState::None, second, hit,
+                    duplicate)
+                == ECacheResultStatus::Pending);
+            TCacheThreadTestAccess::ClearTestCache();
+            UNIT_ASSERT(!TTestCache::TryGet());
         }
+        UNIT_ASSERT_VALUES_EQUAL(completed.load(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(first->RefCount(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(second->RefCount(), 1);
+        fixture.Cache.Drop();
+        UNIT_ASSERT_VALUES_EQUAL(completed.load(), 0);
     }
 
     Y_UNIT_TEST(ReviewR12UnboundFetchMoveAssignmentAbandonsPreviousWaiters) {
@@ -4880,8 +4862,11 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         UNIT_ASSERT(!hit);
         UNIT_ASSERT(fetch.Location() == location);
         const TPageCacheItem page = fetch.CacheItem();
-        UNIT_ASSERT(DispatchFetch(fetch));
-        UNIT_ASSERT(TCacheTestAccess::HandleState(*fixture.Cache, page.Index()).IsRequested());
+        const auto before = TCacheTestAccess::HandleState(*fixture.Cache, page.Index());
+        UNIT_ASSERT_VALUES_EQUAL(fetch.ReservedSize().value(), location.Size);
+        UNIT_ASSERT_VALUES_EQUAL(fetch.ReservedSize().value(), location.Size);
+        UNIT_ASSERT(TCacheTestAccess::HandleState(*fixture.Cache, page.Index()) == before);
+        UNIT_ASSERT(!SpaceHazardIsActive(CurrentThreadHazard().State.load()));
 
         TTestPageFetch duplicateFetch;
         TIntrusivePtr<TPageFetchWaiter> second =
@@ -7175,7 +7160,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
             TCacheTestAccess::HandleState(*fixture.Cache, fetch.CacheItem().Index())
                 .IsStickyField());
         UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->StickyOwnedBytes(), bytes);
-        UNIT_ASSERT(!DispatchFetch(fetch));
+        UNIT_ASSERT(!fetch.ReservedSize());
         const ui64 generation = fixture.Cache->AdmissionGeneration();
         fixture.Cache->ArmResourceWait();
         UNIT_ASSERT(!TTestCache::Get().TryReserveFetchBatch({ &fetch, 1 }));
@@ -7185,7 +7170,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->ReservedBytes(), bytes);
         UNIT_ASSERT(TTestCache::Get().TryReserveFetchBatch({ &fetch, 1 }));
         UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->ReservedBytes(), bytes);
-        UNIT_ASSERT(DispatchFetch(fetch));
+        UNIT_ASSERT(fetch.ReservedSize());
         UNIT_ASSERT(MakeFetchReady(fetch, MakePageData(fetch.CacheItem().Index())));
         UNIT_ASSERT(TCacheTestAccess::HandleState(*fixture.Cache, page.Index()).IsSticky());
         UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->StickyOwnedBytes(), bytes);
@@ -7220,6 +7205,42 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         TCacheTestAccess::ReleaseReservation(*fixture.Cache, bytes);
     }
 
+    Y_UNIT_TEST(MixedFetchBatchOnlyReservesWaitingPagesOnce) {
+        TFixture fixture;
+        auto& cache = *fixture.Cache;
+        const auto collection = CreateModeCollection(
+            cache, fixture.Registry, TLogoBlobID(83, 84, 193), ECacheMode::Regular);
+        const ui64 bytes = 4096 + NActors::TSharedData::OverheadSize;
+        TVector<TTestPageFetch> pages;
+        for (ui32 i = 0; i < 3; ++i) {
+            TTestCachePageRequest request(MakePageLocation(i), MakeIntrusive<TPageFetchWaiter>());
+            if (i == 1) {
+                UNIT_ASSERT(cache.FindOrInsertDemandBatch(collection, { &request, 1 }));
+            } else {
+                UNIT_ASSERT(cache.FindOrInsertBatch(collection, { &request, 1 }));
+            }
+            UNIT_ASSERT(request.Status() == ECacheResultStatus::Inserted);
+            pages.push_back(std::move(request.Fetch()));
+            UNIT_ASSERT(!request.Fetch().ReservedSize());
+        }
+        UNIT_ASSERT(pages[0].ReservedSize() && !pages[1].ReservedSize() && pages[2].ReservedSize());
+        UNIT_ASSERT_VALUES_EQUAL(cache.ReservedBytes(), 2 * bytes);
+        UNIT_ASSERT_VALUES_EQUAL(cache.ReservedPages(), 2);
+        for (ui32 pass = 0; pass < 2; ++pass) {
+            UNIT_ASSERT(cache.TryReserveFetchBatch(pages));
+            UNIT_ASSERT_VALUES_EQUAL(cache.ReservedBytes(), 3 * bytes);
+            UNIT_ASSERT_VALUES_EQUAL(cache.ReservedPages(), 3);
+            for (const auto& page : pages) {
+                UNIT_ASSERT_VALUES_EQUAL(page.ReservedSize().value(), 4096);
+            }
+        }
+        for (auto& page : pages) {
+            UNIT_ASSERT(FailFetch(page));
+        }
+        UNIT_ASSERT_VALUES_EQUAL(cache.ReservedBytes(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(cache.ReservedPages(), 0);
+    }
+
     Y_UNIT_TEST(ReadAheadBatchAccountsPagesAboveTheCacheByteLimit) {
         TFixture fixture;
         auto& cache = *fixture.Cache;
@@ -7241,7 +7262,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         for (auto& request : requests) {
             UNIT_ASSERT(request.Status() == ECacheResultStatus::Inserted);
             auto& fetch = request.Fetch();
-            UNIT_ASSERT(DispatchFetch(fetch));
+            UNIT_ASSERT(fetch.ReservedSize());
             UNIT_ASSERT(MakeFetchReady(fetch, MakePageData(fetch.CacheItem().Index())));
         }
         UNIT_ASSERT(held[0] && held[1]);
@@ -7270,14 +7291,14 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         TVector<TTestPageFetch> fetches;
         fetches.push_back(std::move(original.Fetch()));
         UNIT_ASSERT(!cache.TryReserveFetchBatch(fetches));
-        UNIT_ASSERT(!DispatchFetch(fetches[0]));
+        UNIT_ASSERT(!fetches[0].ReservedSize());
         cache.ReserveReadAheadBatch(fetches);
         UNIT_ASSERT_VALUES_EQUAL(cache.ReservedBytes(), 2 * bytes);
         UNIT_ASSERT_VALUES_EQUAL(cache.ReservedPages(), 1);
         cache.ReserveReadAheadBatch(fetches);
         UNIT_ASSERT_VALUES_EQUAL(cache.ReservedBytes(), 2 * bytes);
         UNIT_ASSERT_VALUES_EQUAL(cache.ReservedPages(), 1);
-        UNIT_ASSERT(DispatchFetch(fetches[0]));
+        UNIT_ASSERT(fetches[0].ReservedSize());
         UNIT_ASSERT(MakeFetchReady(fetches[0], MakePageData(fetches[0].CacheItem().Index())));
         UNIT_ASSERT_VALUES_EQUAL(completed.load(), 2);
         UNIT_ASSERT_VALUES_EQUAL(ready.load(), 2);
@@ -7324,7 +7345,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         UNIT_ASSERT_VALUES_EQUAL(cache.ReservedPages(), 0);
     }
 
-    Y_UNIT_TEST(MemoryWaitingBatchReservesAllPagesBeforeDispatch) {
+    Y_UNIT_TEST(MemoryWaitingBatchReservesAllPagesTogether) {
         TFixture fixture;
         const TLogoBlobID id(83, 84, 97);
         const auto collection = AllocateCollection(*fixture.Cache, TCacheKey::Collection(id));
@@ -7352,13 +7373,13 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         UNIT_ASSERT(!fixture.Cache->TryReserveFetchBatch(fetches));
         UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->ReservedBytes(), bytes);
         for (auto& fetch : fetches) {
-            UNIT_ASSERT(!DispatchFetch(fetch));
+            UNIT_ASSERT(!fetch.ReservedSize());
         }
         TCacheTestAccess::ReleaseReservation(*fixture.Cache, bytes);
         UNIT_ASSERT(fixture.Cache->TryReserveFetchBatch(fetches));
         UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->ReservedBytes(), 2 * bytes);
         for (auto& fetch : fetches) {
-            UNIT_ASSERT(DispatchFetch(fetch));
+            UNIT_ASSERT(fetch.ReservedSize());
             UNIT_ASSERT(MakeFetchReady(fetch, MakePageData(fetch.CacheItem().Index())));
         }
         UNIT_ASSERT_VALUES_EQUAL(completed.load(), 2);
@@ -7875,7 +7896,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
             UNIT_ASSERT(requests[i + 2].Status() == ECacheResultStatus::Pending);
             auto& fetch = requests[i].Fetch();
             UNIT_ASSERT(fetch.Location() == requests[i].Location);
-            UNIT_ASSERT(DispatchFetch(fetch));
+            UNIT_ASSERT(fetch.ReservedSize());
             UNIT_ASSERT(MakeFetchReady(fetch, MakePageData(fetch.CacheItem().Index())));
             UNIT_ASSERT_VALUES_EQUAL(completed.load(), 2 * (i + 1));
             UNIT_ASSERT_VALUES_EQUAL(ready.load(), 2 * (i + 1));
@@ -7919,7 +7940,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         UNIT_ASSERT_VALUES_EQUAL(inserted, 1);
         UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->ReservedBytes(), pageBytes);
         const TPageCacheItem page = requests[owner].Fetch().CacheItem();
-        UNIT_ASSERT(DispatchFetch(requests[owner].Fetch()));
+        UNIT_ASSERT(requests[owner].Fetch().ReservedSize());
         UNIT_ASSERT(MakeFetchReady(requests[owner].Fetch(), MakePageData(page.Index())));
         UNIT_ASSERT_VALUES_EQUAL(completed.load(std::memory_order_acquire), 2);
         UNIT_ASSERT_VALUES_EQUAL(ready.load(std::memory_order_relaxed), 2);
@@ -8246,7 +8267,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         }
         const auto page = fetch.CacheItem();
         UNIT_ASSERT(cache.TryReserveFetchBatch({ &fetch, 1 }));
-        UNIT_ASSERT(DispatchFetch(fetch));
+        UNIT_ASSERT(fetch.ReservedSize());
         {
             auto op = cache.BeginOperation();
             const auto& payload = op.Handles()[page.Index()].Payload.PendingPage;

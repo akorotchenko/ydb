@@ -52,10 +52,7 @@ enum class EStickyState : ui8 {
 enum class EHandleState : ui8 {
     Free = 0,
     Begin,
-    Queued,
-    Requested,
-    QueuedRequested,
-    Completing,
+    Completing = 5,
     Sticky,
     Hot,
     InMemoryCold,
@@ -74,8 +71,7 @@ static_assert(static_cast<ui8>(EHandleState::WaitingForMemory) <= 0xF);
 static_assert(static_cast<ui8>(EHandleState::InMemoryHot) <= 0xF);
 
 constexpr bool IsPending(EHandleState state) noexcept {
-    return (state >= EHandleState::Begin && state <= EHandleState::QueuedRequested)
-        || state == EHandleState::WaitingForMemory;
+    return state == EHandleState::Begin || state == EHandleState::WaitingForMemory;
 }
 
 constexpr bool IsReady(EHandleState state) noexcept {
@@ -296,18 +292,6 @@ public:
         return State() == EHandleState::Begin;
     }
 
-    constexpr bool IsQueued() const noexcept {
-        return State() == EHandleState::Queued;
-    }
-
-    constexpr bool IsRequested() const noexcept {
-        return State() == EHandleState::Requested;
-    }
-
-    constexpr bool IsQueuedRequested() const noexcept {
-        return State() == EHandleState::QueuedRequested;
-    }
-
     constexpr bool IsCompleting() const noexcept {
         return State() == EHandleState::Completing;
     }
@@ -400,10 +384,6 @@ public:
 
     constexpr bool IsWaitingForMemory() const noexcept {
         return State() == EHandleState::WaitingForMemory;
-    }
-
-    constexpr bool IsInFlight() const noexcept {
-        return State() >= EHandleState::Queued && State() <= EHandleState::QueuedRequested;
     }
 
     constexpr bool IsReady() const noexcept {

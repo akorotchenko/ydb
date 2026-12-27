@@ -2551,10 +2551,7 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
         cache.SubscribePending(std::move(pending), new TRequestPageWaiter(completion, 0));
         owner.Adopt(completion->Slot(1));
         UNIT_ASSERT(cache.TryReserveFetchBatch({ &owner, 1 }));
-        {
-            auto op = cache.BeginOperation();
-            UNIT_ASSERT(owner.Dispatch(op));
-        }
+        UNIT_ASSERT(owner.ReservedSize());
         {
             auto op = cache.BeginOperation();
             UNIT_ASSERT(owner.MakeReady(op, TSharedData::Copy(TString(10, 'x'))));

@@ -8,6 +8,7 @@
 #include <util/generic/noncopyable.h>
 #include <util/generic/ptr.h>
 
+#include <optional>
 #include <utility>
 
 namespace NKikimr::NSharedCache {
@@ -96,7 +97,6 @@ private:
         TSpaceOperation& spaceOp,
         TArrayRef<TPageFetchImpl<TTraits>> pages,
         bool readAhead = false) noexcept;
-    bool Dispatch(TSpaceOperation& spaceOp, TCacheItem cacheItem, TPageFetchState* fetch) noexcept;
 
 private:
     TCacheImpl<TTraits>& Cache_;
@@ -135,10 +135,6 @@ public:
         bool readAhead = false) noexcept
     {
         return Cache_.Fetches_.TryReserveBatch(SpaceOp_, pages, readAhead);
-    }
-
-    Y_FORCE_INLINE bool Dispatch(TCacheItem item, TPageFetchState* fetch) noexcept {
-        return Cache_.Fetches_.Dispatch(SpaceOp_, item, fetch);
     }
 
 private:
@@ -232,7 +228,7 @@ public:
         }
     }
 
-    Y_FORCE_INLINE bool Dispatch(TCacheOperationView<TTraits>& cacheOp) noexcept;
+    Y_FORCE_INLINE std::optional<ui64> ReservedSize() const noexcept;
 
     Y_FORCE_INLINE bool MakeReady(
         TCacheOperationView<TTraits>& cacheOp,
@@ -324,10 +320,19 @@ Y_FORCE_INLINE NTable::NPage::TPageLocation TPageFetchImpl<TTraits>::Location() 
 }
 
 template <class TTraits>
-Y_FORCE_INLINE bool TPageFetchImpl<TTraits>::Dispatch(
-    TCacheOperationView<TTraits>& cacheOp) noexcept
-{
-    return Page_ && cacheOp.Fetches().Dispatch(Page_.CacheItem(), FetchState_.Get());
+Y_FORCE_INLINE std::optional<ui64> TPageFetchImpl<TTraits>::ReservedSize() const noexcept {
+    if (!Page_) {
+        return std::nullopt;
+    }
+    const auto item = Page_.CacheItem();
+    const auto& handle = TCacheImpl<TTraits>::Get().Space_->OwnedHandle(item);
+    const auto state = THandleState::FromRaw(handle.State.load(std::memory_order_acquire));
+    if (!Page_.Matches(state) || !state.IsBegin()
+        || (FetchState_ && handle.Payload.PendingPage.Fetch != FetchState_.Get()))
+    {
+        return std::nullopt;
+    }
+    return handle.Payload.PendingPage.Size.load(std::memory_order_relaxed);
 }
 
 template <class TTraits>

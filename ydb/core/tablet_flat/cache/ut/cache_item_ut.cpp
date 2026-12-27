@@ -258,7 +258,7 @@ Y_UNIT_TEST_SUITE(TCacheItemTest) {
             return THandleState::Make(7, state, EItemKind::Page, 0, sticky, 1);
         };
         constexpr THandleState ready = make(EHandleState::Hot);
-        constexpr THandleState pending = make(EHandleState::Queued);
+        constexpr THandleState pending = make(EHandleState::Begin);
 
         static_assert(cacheItem.Matches(ready));
         static_assert(!TCacheItem::Make(8, 42).Matches(ready));
@@ -270,9 +270,6 @@ Y_UNIT_TEST_SUITE(TCacheItemTest) {
         static_assert(pending.IsPending());
         static_assert(make(EHandleState::Free).IsFree());
         static_assert(make(EHandleState::Begin).IsBegin());
-        static_assert(make(EHandleState::Queued).IsQueued());
-        static_assert(make(EHandleState::Requested).IsRequested());
-        static_assert(make(EHandleState::QueuedRequested).IsQueuedRequested());
         static_assert(make(EHandleState::Completing).IsCompleting());
         static_assert(make(EHandleState::Hot).IsHot());
         static_assert(make(EHandleState::Cold).IsCold());

@@ -128,7 +128,33 @@ struct TQueuedRequest {
 
     NBlockIO::EPriority Priority;
     NWilson::TTraceId TraceId;
-    TDeque<TPageFetch> Pages;
+    TVector<TPageFetch> Pages;
+    size_t FirstPage = 0;
+
+    TArrayRef<TPageFetch> ActivePages() noexcept {
+        return MakeArrayRef(Pages).Slice(FirstPage);
+    }
+
+    TVector<TPageFetch> TakePrefix(size_t count) {
+        if (!FirstPage && count == Pages.size()) {
+            return std::move(Pages);
+        }
+        auto first = Pages.begin() + FirstPage;
+        FirstPage += count;
+        return TVector<TPageFetch>(
+            std::make_move_iterator(first), std::make_move_iterator(first + count));
+    }
+
+    void CancelUnusedPages() {
+        for (auto& page : ActivePages()) {
+            page.CancelIfUnused();
+        }
+        EraseIf(Pages, [](const TPageFetch& page) {
+            return !page;
+        });
+        FirstPage = 0;
+    }
+
     TCollectionCacheItem CollectionItem;
     TVector<ui32> AdmissionIndices;
     bool Retry = false;
@@ -1548,9 +1574,7 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
         request->Priority = priority;
         request->TraceId = std::move(traceId);
         request->ReadAhead = readAhead;
-        for (auto& page : pages) {
-            request->Pages.push_back(std::move(page));
-        }
+        request->Pages = std::move(pages);
 
         if (queue) {
             queue->Requests[sender].push_back(std::move(request));
@@ -1559,13 +1583,7 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
         }
 
         if (RestartBlockedWalk(*request)) {
-            for (auto page = request->Pages.begin(); page != request->Pages.end();) {
-                if (!page->CancelIfUnused()) {
-                    ++page;
-                } else {
-                    page = request->Pages.erase(page);
-                }
-            }
+            request->CancelUnusedPages();
         }
         if (request->Pages) {
             ResourceWaits.push_back(std::move(request));
@@ -1742,23 +1760,17 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
                 }
                 continue;
             }
-            TVector<TPageFetch> pages;
-            while (waiting->Pages) {
-                auto page = std::move(waiting->Pages.front());
-                waiting->Pages.pop_front();
-                if (!page.CancelIfUnused()) {
-                    pages.push_back(std::move(page));
-                }
-            }
+            waiting->CancelUnusedPages();
+            auto pages = std::move(waiting->Pages);
             if (pages) {
                 const size_t before = ResourceWaits.size();
                 QueueFetch(
                     std::move(pages), waiting->Priority, waiting->Sender,
                     std::move(waiting->TraceId), waiting->Completion, waiting->ReadAhead);
                 if (ResourceWaits.size() > before) {
-                    const auto& blocked = *ResourceWaits.back();
+                    auto& blocked = *ResourceWaits.back();
                     THashSet<const NPageCollection::TPagesWaitPad*> checked;
-                    for (const auto& page : blocked.Pages) {
+                    for (const auto& page : blocked.ActivePages()) {
                         page.ForEachActiveWaiter([&](const TPageFetchWaiter& waiter) {
                             const auto* requestWaiter =
                                 dynamic_cast<const TRequestPageWaiter*>(&waiter);
@@ -2251,15 +2263,15 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
                     if (request.PageCollection()->Label() != collectionId) {
                         continue;
                     }
-                    for (auto pageIt = request.Pages.begin(); pageIt != request.Pages.end();
-                         ++pageIt)
+                    for (auto pageIt = request.Pages.begin() + request.FirstPage;
+                         pageIt != request.Pages.end(); ++pageIt)
                     {
                         if (pageIt->Location().Offset != offset) {
                             continue;
                         }
                         TPageFetch page = std::move(*pageIt);
                         request.Pages.erase(pageIt);
-                        if (request.Pages.empty()) {
+                        if (request.FirstPage == request.Pages.size()) {
                             requests.erase(requestIt);
                             if (requests.empty()) {
                                 queue->Requests.erase(ownerIt);
@@ -2277,13 +2289,15 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
             if (request.PageCollection()->Label() != collectionId) {
                 continue;
             }
-            for (auto pageIt = request.Pages.begin(); pageIt != request.Pages.end(); ++pageIt) {
+            for (auto pageIt = request.Pages.begin() + request.FirstPage;
+                 pageIt != request.Pages.end(); ++pageIt)
+            {
                 if (pageIt->Location().Offset != offset) {
                     continue;
                 }
                 TPageFetch page = std::move(*pageIt);
                 request.Pages.erase(pageIt);
-                if (request.Pages.empty()
+                if (request.FirstPage == request.Pages.size()
                     && request.AdmissionIndices.empty()
                     && !request.WaitingTransaction)
                 {
@@ -2329,7 +2343,7 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
             TQueuedRequest& request = *it->second.front();
             ui64 bytes = 0;
             ui32 count = 0;
-            for (const TPageFetch& page : request.Pages) {
+            for (const TPageFetch& page : request.ActivePages()) {
                 const ui64 pageBytes = page.Size();
                 Y_ENSURE(
                     bytes <= Max<ui64>() - pageBytes
@@ -2341,18 +2355,13 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
                 }
             }
             Y_ENSURE(count != 0);
-            TVector<TPageFetch> batch;
-            batch.reserve(count);
-            for (ui32 index = 0; index < count; ++index) {
-                batch.push_back(std::move(request.Pages.front()));
-                request.Pages.pop_front();
-            }
+            auto batch = request.TakePrefix(count);
             Y_ENSURE(queue.InFly <= Max<ui64>() - bytes);
             queue.InFly += bytes;
             StartFetch(
                 request.Completion->PageCollection(), std::move(batch), request.Priority,
                 request.Sender, NWilson::TTraceId(request.TraceId), queue.Cookie);
-            if (request.Pages.empty()) {
+            if (request.FirstPage == request.Pages.size()) {
                 it->second.pop_front();
                 if (it->second.empty()) {
                     it = queue.Requests.erase(it);
@@ -2378,13 +2387,7 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
                 auto& requests = it->second;
                 for (auto requestIt = requests.begin(); requestIt != requests.end();) {
                     auto& queued = **requestIt;
-                    for (auto pageIt = queued.Pages.begin(); pageIt != queued.Pages.end();) {
-                        if (!pageIt->CancelIfUnused()) {
-                            ++pageIt;
-                        } else {
-                            pageIt = queued.Pages.erase(pageIt);
-                        }
-                    }
+                    queued.CancelUnusedPages();
                     if (queued.Pages.empty()) {
                         requestIt = requests.erase(requestIt);
                     } else {
@@ -2601,9 +2604,10 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
         Y_ENSURE(pages);
         Y_DEBUG_ABORT_UNLESS(pageCollection);
         ui64 bytes = 0;
-        for (auto cacheOp = Cache->BeginOperation(); TPageFetch& page : pages) {
-            bytes += page.Size();
-            Y_ENSURE(page.Dispatch(cacheOp));
+        for (const auto& page : pages) {
+            const auto size = page.ReservedSize();
+            Y_ENSURE(size);
+            bytes += *size;
         }
         const TLogoBlobID collectionId = pageCollection->Label();
         const ui32 pageCount = pages.size();
@@ -2641,19 +2645,21 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
             auto cacheOp = Cache->BeginOperation();
             for (ui32 index = 0; index < pages.size(); ++index) {
                 TPageFetch& page = pages[index];
-                if (valid
-                    && data.Pages[index].Offset == page.Location().Offset
-                    && data.Pages[index].Data.size() == page.Size())
-                {
-                    if (!page.MakeReady(
-                            cacheOp, std::move(data.Pages[index].Data), &data.PendingBuffers))
+                if (valid) {
+                    const auto location = page.Location();
+                    if (data.Pages[index].Offset == location.Offset
+                        && data.Pages[index].Data.size() == location.Size)
                     {
-                        failed = true;
+                        if (!page.MakeReady(
+                                cacheOp, std::move(data.Pages[index].Data), &data.PendingBuffers))
+                        {
+                            failed = true;
+                        }
+                        continue;
                     }
-                } else {
-                    failed = true;
-                    page.FailReady(cacheOp);
                 }
+                failed = true;
+                page.FailReady(cacheOp);
             }
         }
 

@@ -108,6 +108,13 @@ private:
         TSpaceOperation& spaceOp,
         TCacheItemRefImpl<TTraits>& owner,
         bool demoteHot = true) noexcept;
+
+    Y_FORCE_INLINE bool CanReTier(THandleState source) const noexcept {
+        return source.IsPageKind()
+            && (source.Tier() != ECacheTier::Regular
+                || (HasInMemoryWork() && Cache_.Memory_.CanReserveInMemory(1, 1, InMemoryLimit())));
+    }
+
     bool TryReTier(TSpaceOperation& spaceOp, TCacheItem item, THandleState source) noexcept;
     void PutInInMemory(
         TSpaceOperation& spaceOp,

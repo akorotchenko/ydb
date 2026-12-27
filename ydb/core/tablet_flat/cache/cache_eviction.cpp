@@ -192,12 +192,6 @@ bool TCacheEviction<TTraits>::TryReTier(
     TCacheItem item,
     THandleState source) noexcept
 {
-    if (!source.IsPageKind()
-        || (source.Tier() == ECacheTier::Regular
-            && (!HasInMemoryWork() || !Cache_.Memory_.CanReserveInMemory(1, 1, InMemoryLimit()))))
-    {
-        return false;
-    }
     auto op = Cache_.BindOperation(spaceOp);
     TOperationItemRef<TTraits> owner(spaceOp, op.TryAcquireStructural(item));
     if (!owner) {
@@ -207,7 +201,6 @@ bool TCacheEviction<TTraits>::TryReTier(
     const auto before = THandleState::FromRaw(handle.State.load(std::memory_order_acquire));
     if (!item.Matches(before)
         || before.State() != source.State()
-        || (source.Tier() == ECacheTier::InMemory) == WantsInMemoryPage(spaceOp, handle)
         || !ApplyPageCacheMode<false, true>(spaceOp, owner.Get(), false))
     {
         return false;
@@ -473,6 +466,7 @@ bool TCacheEviction<TTraits>::EraseCold(
     THandleState expected = THandleState::FromRaw(handle.State.load(std::memory_order_relaxed));
     if (expected.IsColdInTier(expectedTier)
         && expected.IsStickyNoneField()
+        && CanReTier(expected)
         && (handle.ColdVersion.load(std::memory_order_acquire) & MaxItemVersion)
             == coldItem.ColdVersion())
     {
