@@ -283,7 +283,8 @@ bool TCacheEviction<TTraits>::TryReclaimPage(
     if (!Cache_.Table_.TryBeginErase(spaceOp, page, state, owner.Get(), &pageCollection)) {
         return false;
     }
-    FinishPageErase(spaceOp, page, pageCollection);
+    Cache_.InvokeHook(ECacheHookPoint::AfterTombstoneOwnerClaim, page);
+    FinishErase(spaceOp, page, EItemKind::Page, pageCollection);
     return true;
 }
 

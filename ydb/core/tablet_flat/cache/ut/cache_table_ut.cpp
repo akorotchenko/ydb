@@ -10714,7 +10714,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         UNIT_ASSERT_VALUES_EQUAL(
             TCacheTestAccess::CollectionValue(*fixture.Cache, inserted.Index()), nullptr);
     }
-    Y_UNIT_TEST(CollectionOwnerDropPinsMetadataDuringReclaim) {
+    Y_UNIT_TEST(CompletedPageDecrementDoesNotPinCollectionDuringReclaim) {
         for (bool lastOwner : { false, true }) {
             TFixture fixture;
             const TLogoBlobID id(15, 16, 18);
@@ -10744,9 +10744,6 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
                 TCacheTestAccess::CollectionReferences(*fixture.Cache, collection), pageCount);
             UNIT_ASSERT_VALUES_EQUAL(
                 TCacheTestAccess::HandleState(*fixture.Cache, collection.Index()).Refs(), 0);
-            const TCollection* metadata =
-                TCacheTestAccess::CollectionValue(*fixture.Cache, collection.Index());
-
             TCacheGate gate;
             gate.Slots[0].Arm(
                 lastOwner ? ECacheHookPoint::BeforeCollectionHotPublished
@@ -10766,30 +10763,21 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
             });
             gate.Slots[0].Wait();
 
-            if (lastOwner) {
-                UNIT_ASSERT(cache->EraseCollection(collection));
-                // Final release already ended ownership; the delayed weak Hot publication must not pin metadata
-                UNIT_ASSERT(TCacheTestAccess::HandleState(*cache, collection.Index()).IsFree());
-                UNIT_ASSERT_VALUES_EQUAL(
-                    TCacheTestAccess::CollectionValue(*cache, collection.Index()), nullptr);
-                UNIT_ASSERT_VALUES_EQUAL(cache->Collections(), 0);
-            } else {
+            if (!lastOwner) {
                 UNIT_ASSERT_VALUES_EQUAL(
                     TCacheTestAccess::CollectionReferences(*cache, collection), 1);
                 UNIT_ASSERT(
                     TCacheTestAccess::EraseCold(*cache, MakeColdItem(*cache, pages[1].Index())));
-                UNIT_ASSERT(TCacheTestAccess::HandleState(*cache, collection.Index()).IsSticky());
-                UNIT_ASSERT(cache->EraseCollection(collection));
-
-                const THandleState retired =
-                    TCacheTestAccess::HandleState(*cache, collection.Index());
-                UNIT_ASSERT(retired.IsTombstone());
-                UNIT_ASSERT_VALUES_EQUAL(retired.Refs(), 1);
-                UNIT_ASSERT_VALUES_EQUAL(cache->Collections(), 1);
-                UNIT_ASSERT_VALUES_EQUAL(
-                    TCacheTestAccess::CollectionValue(*cache, collection.Index()), metadata);
-                UNIT_ASSERT_VALUES_EQUAL(metadata->Id(), id);
+                const auto state = TCacheTestAccess::HandleState(*cache, collection.Index());
+                UNIT_ASSERT(state.IsHot() && !state.HasPageAttachment());
+                UNIT_ASSERT_VALUES_EQUAL(state.Refs(), 0);
             }
+            // Neither delayed Hot publication nor a completed non-last decrement may pin metadata
+            UNIT_ASSERT(cache->EraseCollection(collection));
+            UNIT_ASSERT(TCacheTestAccess::HandleState(*cache, collection.Index()).IsFree());
+            UNIT_ASSERT_VALUES_EQUAL(
+                TCacheTestAccess::CollectionValue(*cache, collection.Index()), nullptr);
+            UNIT_ASSERT_VALUES_EQUAL(cache->Collections(), 0);
             TTestCacheCollectionRef missing;
             UNIT_ASSERT(cache->Find(id, missing) == ECacheResultStatus::Miss);
 

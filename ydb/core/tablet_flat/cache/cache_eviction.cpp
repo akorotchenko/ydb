@@ -267,7 +267,7 @@ void TCacheEviction<TTraits>::PutInInMemory(
         // A full destination makes the moving page the eviction candidate
         while (stillMoved()) {
             if (Cache_.Table_.TryBeginErase(spaceOp, owner, current)) {
-                FinishPageErase(spaceOp, item);
+                BindOperation(spaceOp).FinishPageErase(item);
                 return;
             }
         }
@@ -436,17 +436,15 @@ bool TCacheEviction<TTraits>::PromoteCold(
 }
 
 template <class TTraits>
-void TCacheEviction<TTraits>::FinishPageErase(
+void TCacheEviction<TTraits>::FinishErase(
     TSpaceOperation& spaceOp,
     TCacheItem cacheItem,
+    EItemKind kind,
     TCollection* owner) noexcept
 {
     auto cacheOp = Cache_.BindOperation(spaceOp);
     THandle& handle = spaceOp.Handles()[cacheItem.Index()];
-    Cache_.InvokeHook(ECacheHookPoint::AfterTombstoneOwnerClaim, cacheItem);
-    if (!owner) {
-        owner = cacheOp.Collections().PageCollection(handle);
-    }
+    const auto key = LoadCacheKey(handle, kind);
     if (owner
         && owner->GetCacheMode() == ECacheMode::TryKeepInMemory
         && owner->IsInMemoryEligiblePage(handle.Metadata.Type))
@@ -454,11 +452,11 @@ void TCacheEviction<TTraits>::FinishPageErase(
         Cache_.NotifyInMemoryPageEviction(
             owner->Id(), owner->CacheItem, owner->InMemoryGeneration(),
             NTable::NPage::TPageLocation(
-                NTable::NPage::TPageOffset::FromRaw(handle.Key1.load(std::memory_order_relaxed)),
-                handle.Payload.Page.size(), handle.Metadata.Type, handle.Metadata.Crc32));
+                NTable::NPage::TPageOffset::FromRaw(key.Word(1)), handle.Payload.Page.size(),
+                handle.Metadata.Type, handle.Metadata.Crc32));
     }
     Cache_.AdvanceColdMembership(handle);
-    cacheOp.FinishErase(cacheItem, LoadCacheKey(handle, EItemKind::Page));
+    cacheOp.FinishErase(cacheItem, key);
 }
 
 template <class TTraits>
@@ -547,21 +545,7 @@ bool TCacheEviction<TTraits>::EraseCold(
             !handle.Payload.Collection.Value
             || Cache_.Collections_.IsUnregisteredAndUnreferenced(*handle.Payload.Collection.Value));
     }
-    const TCacheItem cacheItem = ownerRef.CacheItem();
-    const TCacheKey key = LoadCacheKey(handle, coldState.Kind());
-    if (coldState.IsPageKind()
-        && pageCollection
-        && pageCollection->GetCacheMode() == ECacheMode::TryKeepInMemory
-        && pageCollection->IsInMemoryEligiblePage(handle.Metadata.Type))
-    {
-        Cache_.NotifyInMemoryPageEviction(
-            pageCollection->Id(), pageCollection->CacheItem, pageCollection->InMemoryGeneration(),
-            NTable::NPage::TPageLocation(
-                NTable::NPage::TPageOffset::FromRaw(key.Word(1)), handle.Payload.Page.size(),
-                handle.Metadata.Type, handle.Metadata.Crc32));
-    }
-    Cache_.AdvanceColdMembership(handle);
-    Cache_.Table_.FinishErase(spaceOp, cacheItem, key);
+    FinishErase(spaceOp, ownerRef.CacheItem(), coldState.Kind(), pageCollection);
     return true;
 }
 

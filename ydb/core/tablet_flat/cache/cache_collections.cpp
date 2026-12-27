@@ -310,9 +310,8 @@ void TCacheCollections<TTraits>::DropPageReference(
     TSpaceOperation& spaceOp,
     TCollection& owner) noexcept
 {
-    // A page already owns metadata, including metadata explicitly unlinked while admission was in flight
-    TOperationItemRef<TTraits> collectionRef(
-        spaceOp, Items(spaceOp).AcquireMoreCollectionRef(owner.CacheItem.CacheItem()));
+    const auto item = owner.CacheItem.CacheItem();
+    TOperationItemRef<TTraits> collectionRef(spaceOp);
     ui64 references = owner.PageReferences.load(std::memory_order_acquire);
     for (;;) {
         Y_DEBUG_ABORT_UNLESS(references != 0);
@@ -325,6 +324,9 @@ void TCacheCollections<TTraits>::DropPageReference(
             }
             continue;
         }
+        if (!collectionRef) {
+            collectionRef.Get() = Items(spaceOp).AcquireMoreCollectionRef(item);
+        }
         // Withdraw before zero becomes visible; the reference guard retains metadata through the handoff
         SetPageAttachment(spaceOp, owner, false);
         if (owner.PageReferences.compare_exchange_strong(
@@ -335,8 +337,8 @@ void TCacheCollections<TTraits>::DropPageReference(
         // A new page joined before the last-page CAS; restore its attachment before releasing the guard
         SetPageAttachment(spaceOp, owner, true);
     }
-    Cache_.InvokeHook(
-        ECacheHookPoint::AfterCollectionOwnerReferenceDropped, collectionRef.CacheItem());
+    // A concurrent final release may have reclaimed the owner after a non-last decrement
+    Cache_.InvokeHook(ECacheHookPoint::AfterCollectionOwnerReferenceDropped, item);
     if (references == 1) {
         Cache_.NotifyCollectionReleased(owner.Id(), owner.CacheItem);
     }

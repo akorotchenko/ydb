@@ -172,10 +172,11 @@ private:
     }
 
     // Cold routing and reclamation
-    void FinishPageErase(
+    void FinishErase(
         TSpaceOperation& spaceOp,
         TCacheItem item,
-        TCollection* owner = nullptr) noexcept;
+        EItemKind kind,
+        TCollection* owner) noexcept;
     bool EraseCold(TSpaceOperation& spaceOp, TColdCacheItem item, ECacheTier expectedTier) noexcept;
 
     Y_FORCE_INLINE void
@@ -326,7 +327,10 @@ public:
 
     // Cold routing and reclamation
     Y_FORCE_INLINE void FinishPageErase(TCacheItem item) noexcept {
-        Cache_.Eviction_.FinishPageErase(SpaceOp_, item);
+        Cache_.InvokeHook(ECacheHookPoint::AfterTombstoneOwnerClaim, item);
+        auto& handle = SpaceOp_.Handles()[item.Index()];
+        auto* owner = Cache_.Collections_.BindOperation(SpaceOp_).PageCollection(handle);
+        Cache_.Eviction_.FinishErase(SpaceOp_, item, EItemKind::Page, owner);
     }
 
     Y_FORCE_INLINE bool EraseCold(TColdCacheItem item, ECacheTier expectedTier) noexcept {
