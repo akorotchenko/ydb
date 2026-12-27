@@ -80,7 +80,7 @@ private:
 #endif
 };
 
-void Measure(benchmark::State& state, bool fill, ui32 readers) {
+void Measure(benchmark::State& state, bool fill, ui32 readers, bool noPrefetch = false) {
     const bool lf = state.range(0);
     const ui32 pages = state.range(1);
     const ui32 collections = state.range(2);
@@ -113,7 +113,7 @@ void Measure(benchmark::State& state, bool fill, ui32 readers) {
     std::vector<std::thread> threads;
     for (ui32 worker = 0; worker < readers; ++worker) {
         threads.emplace_back([&, worker] {
-            fixture->Read(worker, stop, ready, reads[worker]);
+            fixture->Read(worker, stop, ready, reads[worker], noPrefetch);
         });
     }
     while (ready.load() < readers) {
@@ -206,8 +206,14 @@ void Measure(benchmark::State& state, bool fill, ui32 readers) {
     counters["batch_max_ns"] = latency.back();
     if (readers) {
         counters["reads"] = hits;
-        // The fixture checks every hot read and aborts on a miss
+        // Reads count data pages. Payload counts the ten projected values without the key
         counters["reads_per_s"] = hits / seconds;
+        const ui64 scans = hits / HotPages;
+        counters["scans"] = scans;
+        const ui64 rows = scans * RowsPerScan;
+        counters["scans_per_s"] = scans / seconds;
+        counters["rows_per_s"] = rows / seconds;
+        counters["payload_bytes_per_s"] = rows * PayloadBytesPerRow / seconds;
     }
     if (lf) {
         counters["static_bytes"] = after.StaticBytes;
@@ -227,6 +233,10 @@ void PageCacheChurn(benchmark::State& state) {
 
 void PageCacheReadWhileLoading(benchmark::State& state) {
     Measure(state, false, state.range(4));
+}
+
+void PageCacheReadWhileLoadingNoPrefetch(benchmark::State& state) {
+    Measure(state, false, state.range(4), true);
 }
 
 void Cases(benchmark::Benchmark* bench, bool concurrent = false) {
@@ -267,9 +277,19 @@ void ReaderCases(benchmark::Benchmark* bench) {
     Cases(bench, true);
 }
 
+void NoPrefetchCases(benchmark::Benchmark* bench) {
+    bench->ArgNames({ "lf", "pages", "collections", "batch", "readers" });
+    bench->Args({ 1, 1024, 1, 64, 1 });
+    for (int readers : { 1, 4, 16 }) {
+        bench->Args({ 1, 65536, 1, 64, readers });
+    }
+    bench->Iterations(1)->UseManualTime();
+}
+
 BENCHMARK(PageCacheFill)->Apply(LoaderCases);
 BENCHMARK(PageCacheChurn)->Apply(LoaderCases);
 BENCHMARK(PageCacheReadWhileLoading)->Apply(ReaderCases);
+BENCHMARK(PageCacheReadWhileLoadingNoPrefetch)->Apply(NoPrefetchCases);
 
 } // namespace
 } // namespace NKikimr::NTabletFlatExecutor::NPageCacheBench

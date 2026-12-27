@@ -1,4 +1,7 @@
 #include "page_cache_fixture.h"
+#include <benchmark/benchmark.h>
+
+#include <ydb/core/tablet_flat/flat_part_iter.h>
 
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/base/memory_controller_iface.h>
@@ -18,6 +21,7 @@
 #include <ydb/core/tablet_flat/test/libs/table/test_writer.h>
 #include <ydb/library/actors/testlib/test_runtime.h>
 
+#include <array>
 #include <thread>
 
 namespace NKikimr::NTabletFlatExecutor::NPageCacheBench {
@@ -27,7 +31,6 @@ using namespace NActors;
 using namespace NTable;
 using namespace NSharedCache;
 
-constexpr ui32 HotPages = 64;
 constexpr ui32 ExpectedPageBytes = PageBytes / 4;
 
 class TBenchmarkCollection final : public NPageCollection::IPageCollection {
@@ -85,18 +88,133 @@ private:
     const ui32 Count;
 };
 
-ui64 MemoryLimit(bool lf, ui64 resident, ui32 descriptors) {
+TString UserKey(ui32 id) {
+    const auto digits = ToString(id);
+    return TString("user") + TString(19 - digits.size(), '0') + digits;
+}
+
+TString FieldValue(ui32 id, ui32 tag) {
+    return TString(FieldBytes, 'a' + (id + tag) % 26);
+}
+
+// Keep one LF operation per scan but hide its batch from the iterator.
+// This disables both handle/bucket lookahead and reuse of the prefetched hash
+struct TNoPrefetchReadEnv : TPageCollectionReadEnv {
+    using TPageCollectionReadEnv::TPageCollectionReadEnv;
+
+protected:
+    bool DoBeginOpBatch() noexcept override {
+        return Cache.BeginOpBatch();
+    }
+};
+
+struct TReaderParts {
+    explicit TReaderParts(ui32 readers) {
+        if (!readers) {
+            return;
+        }
+        NTest::TLayoutCook layout;
+        layout.Col(0, 0, NScheme::NTypeIds::Utf8);
+        for (ui32 tag = 1; tag <= FieldsPerRow; ++tag) {
+            layout.Col(0, tag, NScheme::NTypeIds::String);
+        }
+        layout.Key({ 0 });
+        Keys = layout.RowScheme()->Keys;
+        NPage::TConf conf;
+        conf.Group(0).PageRows = RowsPerPage;
+        conf.Group(0).PageSize = 16 * 1024;
+        conf.WriteBTreeIndexV1 = false;
+        conf.WriteBTreeIndexV2 = true;
+        conf.WriteFlatIndex = false;
+        for (ui32 i = 0; i < readers; ++i) {
+            NTest::TPartCook cook(layout, conf);
+            for (ui32 id = 0; id < RowsPerScan; ++id) {
+                NTest::TRow row;
+                row.Do(0, UserKey(id), NScheme::NTypeIds::Utf8);
+                for (ui32 tag = 1; tag <= FieldsPerRow; ++tag) {
+                    row.Do(tag, FieldValue(id, tag));
+                }
+                cook.Add(row);
+            }
+            auto source = cook.Finish().Lone();
+            Y_ENSURE(source->DataSlot({}) == 0 && source->IndexSlot({}) == 0);
+            auto& locations = Locations.emplace_back();
+            ui32 data = 0;
+            const auto& descriptor = source->PageColls.front();
+            Metadata += descriptor->GetMetadataMemoryUsage();
+            for (ui32 id = 0; id < descriptor->Total(); ++id) {
+                const auto type = source->Store->GetPageType(0, id);
+                if (type == NPage::EPage::DataPage) {
+                    ++data;
+                } else if (type != NPage::EPage::BTreeIndexV2) {
+                    continue;
+                }
+                const auto location = descriptor->GetLocation(id);
+                locations.push_back(location);
+                Bytes += location.Size;
+            }
+            Y_ENSURE(data == HotPages && locations.size() > data);
+            Pages += locations.size();
+            Parts.push_back(std::move(source));
+        }
+    }
+
+    void Scan(const TPart& part, IPages& env, TOwnedCellVecBatch& result) const {
+        auto scope = env.BeginOpBatch();
+        TPartIter iter(&part, Tags, Keys, &env);
+        const TCell lower("user", 4);
+        TRowState row(FieldsPerRow + 1);
+        auto ready = iter.Seek({ &lower, 1 }, ESeek::Lower);
+        while (ready == EReady::Data) {
+            row.Init(FieldsPerRow + 1);
+            row.Set(0, ECellOp::Set, iter.GetKey().Columns[0]);
+            iter.Apply(row, nullptr, nullptr);
+            result.Append(*row);
+            ready = iter.Next();
+        }
+        Y_ENSURE(ready == EReady::Gone && result.Size() == RowsPerScan);
+        benchmark::DoNotOptimize(&result);
+        benchmark::ClobberMemory();
+    }
+
+    static void CheckScan(const TOwnedCellVecBatch& result) {
+        Y_ENSURE(result.Size() == RowsPerScan);
+        for (ui32 id = 0; id < RowsPerScan; ++id) {
+            const auto cells = result[id];
+            Y_ENSURE(cells.size() == FieldsPerRow + 1);
+            Y_ENSURE(TStringBuf(cells[0].Data(), cells[0].Size()) == UserKey(id));
+            for (ui32 tag = 1; tag <= FieldsPerRow; ++tag) {
+                Y_ENSURE(TStringBuf(cells[tag].Data(), cells[tag].Size()) == FieldValue(id, tag));
+            }
+        }
+    }
+
+    TIntrusiveConstPtr<TKeyCellDefaults> Keys;
+    const std::array<ui32, FieldsPerRow + 1> Tags{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 };
+    TVector<TIntrusiveConstPtr<NTest::TPartStore>> Parts;
+    TVector<TVector<NPage::TPageLocation>> Locations;
+    ui64 Pages = 0;
+    ui64 Bytes = 0;
+    ui64 Metadata = 0;
+};
+
+ui64 MemoryLimit(bool lf, ui64 resident, ui32 descriptors, const TReaderParts& hot) {
+    const ui64 bytes = resident * PageBytes + hot.Bytes;
+    resident += hot.Pages;
+
     if (!lf) {
-        return resident * (PageBytes + sizeof(NSharedCache::NLegacy::TPage))
-            + descriptors * sizeof(TBenchmarkCollection);
+        return bytes
+            + resident * sizeof(NSharedCache::NLegacy::TPage)
+            + descriptors * sizeof(TBenchmarkCollection)
+            + hot.Metadata;
     }
 
     // Allow room for collection handles and pages in flight during replacement
-    const ui64 payload = resident * (PageBytes + TSharedData::OverheadSize);
+    const ui64 payload = bytes + resident * TSharedData::OverheadSize;
     TCacheCapacityConfig capacity;
     Y_ENSURE(
         TryCalculateCacheCapacity(payload, ExpectedPageBytes, 0, NActors::MaxWorkers, capacity));
-    Y_ENSURE(capacity.HandleCount() > resident + descriptors + 2);
+    Y_ENSURE(capacity.HandleCount() > resident + descriptors + hot.Parts.size() + 2);
     return payload;
 }
 
@@ -136,6 +254,7 @@ private:
 class TTransaction final : public ITransaction {
 public:
     const TPartStore* Part = nullptr;
+    TConstArrayRef<NPage::TPageLocation> WarmPages;
     ui32 First = 0;
     ui32 Count = 0;
     ui32 Misses = 0;
@@ -144,6 +263,19 @@ public:
         const auto& descriptor = Part->GetPageCollectionRef(0);
         auto& env = *tx.DB.GetPagesEnv();
         Misses = 0;
+        if (!WarmPages.empty()) {
+            for (const auto& location : WarmPages) {
+                const auto* page = NPage::IsIndexPage(location.Type)
+                    ? env.TryGetIndexPage(Part, location, {})
+                    : env.TryGetPage(Part, location, {});
+                if (page) {
+                    Y_ENSURE(page->size() == location.Size);
+                } else {
+                    ++Misses;
+                }
+            }
+            return !Misses;
+        }
         for (ui32 i = 0; i < Count; ++i) {
             const auto* page = env.TryGetPage(Part, descriptor->GetLocation(First + i), {});
             if (page) {
@@ -315,16 +447,14 @@ class TFixture final : public IFixture {
 public:
     TFixture(bool lf, ui32 collections, ui32 pages, ui32 readers)
         : LockFree(lf)
-        , Limit(MemoryLimit(
-              lf,
-              ui64(collections) * pages + readers * HotPages,
-              collections + readers))
+        , Hot(readers)
+        , Limit(MemoryLimit(lf, ui64(collections) * pages, collections, Hot))
         , Runtime(lf, Limit)
         , Readers(readers) {
         // Reuse a ring of prepared backing buffers across successive sweeps
         const TString bytes(PageBytes, 'x');
-        Buffers.reserve(ui64(collections) * pages * 2 + readers * HotPages);
-        for (ui64 i = 0; i < ui64(collections) * pages * 2 + readers * HotPages; ++i) {
+        Buffers.reserve(ui64(collections) * pages * 2);
+        for (ui64 i = 0; i < ui64(collections) * pages * 2; ++i) {
             Buffers.push_back(TSharedData::Copy(bytes));
         }
         TSharedCacheConfig config;
@@ -358,7 +488,7 @@ public:
         InitClient(Loader);
         Loader.CheckNoPending = Readers.empty();
         for (ui32 i = 0; i < collections; ++i) {
-            AddPart(Loader, *source, i + 1, 4 * pages);
+            AddPart(Loader, *source, MakeIntrusive<TBenchmarkCollection>(i + 1, 4 * pages));
         }
         Send(Loader, new NMemory::TEvConsumerLimit(Limit));
         TDispatchOptions limit;
@@ -367,12 +497,18 @@ public:
         for (ui32 i = 0; i < readers; ++i) {
             auto& client = Readers[i];
             InitClient(client);
-            AddPart(client, *source, collections + i + 1, HotPages);
+            const auto& part = *Hot.Parts[i];
+            AddPart(client, part, part.PageColls.front());
+            WarmStore = part.Store.Get();
+            client.Transaction().WarmPages = Hot.Locations[i];
             client.RetainPins = true;
-            Request(client, 0, 0, HotPages);
+            Request(client, 0, 0, Hot.Locations[i].size());
+            Y_ENSURE(client.FirstPassMisses == Hot.Locations[i].size());
+            WarmStore = nullptr;
             client.Pins = std::move(client.Seat);
             client.Seat = client.Backend->MakeSeat(2, TAutoPtr<ITransaction>(new TTransaction));
         }
+        Y_ENSURE(Loaded == Hot.Pages);
         Loaded = 0;
         FirstLoadBuffer = BufferIndex;
     }
@@ -402,7 +538,7 @@ public:
             stats.Resident = cache.HotPages() + cache.ColdPages() + cache.StickyPages();
             stats.StaticBytes = cache.StaticBytes();
         }
-        const ui64 admitted = Loaded + Readers.size() * HotPages;
+        const ui64 admitted = Loaded + Hot.Pages;
         Y_ENSURE(admitted >= stats.Resident);
         stats.Evicted = admitted - stats.Resident;
         stats.GrowingRequests = GrowingRequests;
@@ -412,8 +548,12 @@ public:
         return stats;
     }
 
-    void Read(ui32 worker, const std::atomic<bool>& stop, std::atomic<ui32>& ready, ui64& reads)
-        override
+    void Read(
+        ui32 worker,
+        const std::atomic<bool>& stop,
+        std::atomic<ui32>& ready,
+        ui64& reads,
+        bool noPrefetch) override
     {
         std::optional<TCacheTestThreadContext> context;
         if (LockFree) {
@@ -422,22 +562,36 @@ public:
         auto& client = Readers.at(worker);
         TDatabase database;
         auto& part = client.Parts.front();
+        TOwnedCellVecBatch result;
         ui64 hits = 0;
-        client.Backend->WithTransactionPages(
-            database, *client.Seat, [&](ITransactionPages& env, TTransactionEnv&) {
-                ready.fetch_add(1);
-                while (ready.load() < Readers.size() + 1 && !stop.load()) {
-                    std::this_thread::yield();
-                }
-                while (!stop.load(std::memory_order_relaxed)) {
-                    const auto location =
-                        part->GetPageCollectionRef(0)->GetLocation(hits % HotPages);
-                    const auto* page = env.TryGetPage(part.Get(), location, {});
-                    Y_ENSURE(page);
-                    client.Backend->ReleasePins(*client.Seat);
-                    ++hits;
-                }
-            });
+        auto run = [&](ITransactionPages& env, TTransactionEnv&) {
+            if (LockFree) {
+                auto scope = env.BeginOpBatch();
+                Y_ENSURE(bool(env.GetOpBatch()) == !noPrefetch);
+            }
+            ready.fetch_add(1);
+            while (ready.load() < Readers.size() + 1 && !stop.load()) {
+                std::this_thread::yield();
+            }
+            while (!stop.load(std::memory_order_relaxed)) {
+                result = TOwnedCellVecBatch();
+                Hot.Scan(*part, env, result);
+                Y_ENSURE(env.GetStats().ToLoadPages == 0);
+                client.Backend->ReleasePins(*client.Seat);
+                hits += HotPages;
+            }
+        };
+        if (noPrefetch) {
+            Y_ENSURE(LockFree);
+            TPageCollectionTxEnvImpl<TNoPrefetchReadEnv> frame(
+                database, *CheckedCast<TCacheSeat*>(client.Seat.get()));
+            run(frame, frame);
+        } else {
+            client.Backend->WithTransactionPages(database, *client.Seat, run);
+        }
+        if (hits) {
+            Hot.CheckScan(result);
+        }
         reads = hits;
     }
 
@@ -456,8 +610,11 @@ private:
         client.Backend->PrepareRegistration();
     }
 
-    void AddPart(TClient& client, const NTest::TPartStore& source, ui32 id, ui32 pages) {
-        auto descriptor = MakeIntrusive<TBenchmarkCollection>(id, pages);
+    void AddPart(
+        TClient& client,
+        const NTest::TPartStore& source,
+        TIntrusiveConstPtr<NPageCollection::IPageCollection> descriptor)
+    {
         if (LockFree) {
             auto part = MakeIntrusive<TCachePartStore>(
                 descriptor->Label(), PartParams(source), source.Stat);
@@ -493,6 +650,13 @@ private:
         return Buffers[BufferIndex++];
     }
 
+    const TSharedData& FetchBody(NPage::TPageOffset offset) {
+        if (WarmStore) {
+            return *WarmStore->GetPage(0, offset);
+        }
+        return NextBuffer();
+    }
+
     void Respond(IEventHandle& event) {
         auto& fetch = *event.Get<NBlockIO::TEvFetch>();
         auto reply =
@@ -503,13 +667,14 @@ private:
             reply->PendingBuffers = cache.TrackPendingBuffers();
             reply->PendingPages = std::move(fetch.PendingPages);
             for (const auto& page : reply->PendingPages) {
-                const auto& buffer = NextBuffer();
-                reply->Pages.emplace_back(page.Location().Offset, buffer);
+                const auto offset = page.Location().Offset;
+                const auto& buffer = FetchBody(offset);
+                reply->Pages.emplace_back(offset, buffer);
                 reply->PendingBuffers.AccountBuffer(cache.Accounting(), buffer);
             }
         } else {
             for (const auto& page : fetch.Pages) {
-                reply->Pages.emplace_back(page.Offset, NextBuffer());
+                reply->Pages.emplace_back(page.Offset, FetchBody(page.Offset));
             }
         }
         Loaded += reply->Pages.size();
@@ -537,6 +702,8 @@ private:
     }
 
     const bool LockFree;
+    const TReaderParts Hot;
+    const NTest::TStore* WarmStore = nullptr;
     const ui64 Limit;
     TRuntime Runtime;
     TActorSystem* System;
