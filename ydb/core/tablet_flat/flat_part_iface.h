@@ -133,7 +133,7 @@ struct TPageRef;
             const TPart* part,
             const NPage::TPageRef& ref,
             TGroupId groupId,
-            ui32 hash);
+            const NSharedCache::TPageHint& hint);
 
         /**
          * Returns an index page (flat or b-tree) of the column group, or an empty reference if it is not loaded yet

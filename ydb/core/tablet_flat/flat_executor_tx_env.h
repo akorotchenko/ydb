@@ -78,7 +78,7 @@ namespace NTabletFlatExecutor {
             TPageCollection* pageCollection,
             TEnv& env,
             TResolveLocation&& resolveLocation,
-            std::optional<ui32> hash = std::nullopt)
+            const NSharedCache::TPageHint* hint = nullptr)
         {
             const auto item = pageCollection->CacheItem;
             auto& pinnedPages = Seat.GetPinnedCollection(item);
@@ -101,10 +101,9 @@ namespace NTabletFlatExecutor {
                 }
             }
             auto readScope = env.BeginOpBatch();
-            const ui32 pageHash = hash ? *hash : HashPageKey(item, static_cast<ui64>(offset));
             auto sharedBody = OpBatch_->ProcessPage([&](auto& cacheOp) {
                 NSharedCache::TCachePageRef page;
-                if (hash && OpBatch_->TryGetPrefetchedPage(*pageCollection, offset, page)) {
+                if (hint && OpBatch_->TryGetPrefetchedPage(*hint, *pageCollection, offset, page)) {
                     return page;
                 }
                 NSharedCache::TPageFetch fetch;
@@ -116,6 +115,10 @@ namespace NTabletFlatExecutor {
                     }
                     return *resolved;
                 };
+                Y_DEBUG_ABORT_UNLESS(
+                    !hint || hint->Hash() == HashPageKey(item, static_cast<ui64>(offset)));
+                const ui32 pageHash =
+                    hint ? hint->Hash() : HashPageKey(item, static_cast<ui64>(offset));
                 const auto status = cacheOp.FindOrInsertPage(
                     *pageCollection, offset, pageHash, resolve, page, fetch, pending);
                 if (status != NSharedCache::ECacheResultStatus::Hit) {
@@ -381,15 +384,15 @@ namespace NTabletFlatExecutor {
             const TPart* part,
             const NTable::NPage::TPageRef& ref,
             TGroupId groupId,
-            ui32 hash) override
+            const NSharedCache::TPageHint& hint) override
         {
             const auto* partStore = CheckedCast<const NTable::TPartStore*>(part);
             auto* collection = Cache.GetPageCollection(partStore, part->DataSlot(groupId));
             if (const auto* location = std::get_if<TPageLocation>(&ref)) {
                 CheckPageKind(*location, false);
-                return TryGetPage(*location, collection, hash);
+                return TryGetPage(*location, collection, &hint);
             }
-            return TryGetPageById(std::get<TPageId>(ref), collection, false, hash);
+            return TryGetPageById(std::get<TPageId>(ref), collection, false, &hint);
         }
 
         bool DoBeginOpBatch() noexcept override {

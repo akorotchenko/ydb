@@ -117,9 +117,9 @@ namespace {
                 const TPart* part,
                 const NPage::TPageRef& ref,
                 TGroupId groupId,
-                ui32 hash) override
+                const NSharedCache::TPageHint& hint) override
         {
-            return IPages::TryGetPrefetchedPage(part, ref, groupId, hash);
+            return IPages::TryGetPrefetchedPage(part, ref, groupId, hint);
         }
 
         const TSharedData* TryGetPageById(

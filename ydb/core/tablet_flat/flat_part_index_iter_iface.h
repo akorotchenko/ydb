@@ -24,10 +24,10 @@ namespace NKikimr::NTable {
 
         struct TStoredPageRef {
             const NPage::TPageRef* Ref = nullptr;
-            std::optional<ui32> Hash;
+            const NSharedCache::TPageHint* Hint = nullptr;
         };
 
-        // A stored reference remains valid until the iterator changes position or is destroyed
+        // Both pointers remain valid until the iterator changes position or is destroyed
         virtual TStoredPageRef GetStoredPageRef() const {
             return {};
         }

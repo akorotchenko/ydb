@@ -82,21 +82,21 @@ namespace NTable {
     protected:
         bool LoadPage() {
             const auto baseRow = Index.GetRowId();
-            if (const auto [ref, hash] = Index.GetStoredPageRef(); ref) {
-                return LoadPage(*ref, baseRow, hash);
+            if (const auto [ref, hint] = Index.GetStoredPageRef(); ref) {
+                return LoadPage(*ref, baseRow, hint);
             }
             return LoadPage(Index.GetLocation(), baseRow);
         }
 
-        bool LoadPage(const TPageRef& ref, TRowId baseRow, std::optional<ui32> hash = {}) {
+        bool LoadPage(const TPageRef& ref, TRowId baseRow, const NSharedCache::TPageHint* hint = nullptr) {
             const auto* location = std::get_if<TPageLocation>(&ref);
             const TPageId pageId = location ? Max<TPageId>() : std::get<TPageId>(ref);
             const auto pageKey = location ? location->Offset : TPageOffset::FromPageIndex(pageId);
             if (CurrentPageKey != pageKey) {
                 Data = { };
                 const TSharedData* page;
-                if (hash) {
-                    page = Env->TryGetPrefetchedPage(Part, ref, GroupId, *hash);
+                if (hint) {
+                    page = Env->TryGetPrefetchedPage(Part, ref, GroupId, *hint);
                 } else if (location) {
                     page = Env->TryGetPage(Part, *location, GroupId);
                 } else {

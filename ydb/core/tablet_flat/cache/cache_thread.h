@@ -38,6 +38,7 @@ struct alignas(64) TSpaceHazard {
     std::atomic<ui64> State{ 0 }; // {generation:32, drain-waiter:1, active-count:31}
     std::atomic<ui64> SpareItem{ 0 };
     const TCacheSpace* Space = nullptr;
+    ui64 BatchSerial = 0; // Written only by the thread holding this hazard slot
 };
 
 static_assert(sizeof(TSpaceHazard) == 64);

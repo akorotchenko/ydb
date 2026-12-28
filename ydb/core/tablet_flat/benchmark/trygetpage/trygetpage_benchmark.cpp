@@ -305,7 +305,32 @@ TRowId ReadRange(
     return iter.GetRowId();
 }
 
-template <ui32 PageCount, bool LockFree = false>
+bool ReadInterleavedScan(
+        const TPart& first,
+        const TPart& second,
+        IPages& env,
+        const TKeyCellDefaults* keyDefaults,
+        ui32 firstRow)
+{
+    auto readScope = env.BeginOpBatch();
+    TPartGroupKeyIter left(&first, &env, {});
+    TPartGroupKeyIter right(&second, &env, {});
+    const auto key = TCell::Make(firstRow);
+    if (left.Seek({ &key, 1 }, ESeek::Lower, first.Scheme->Groups[0], keyDefaults) != EReady::Data
+        || right.Seek({ &key, 1 }, ESeek::Lower, second.Scheme->Groups[0], keyDefaults)
+            != EReady::Data) {
+        return false;
+    }
+    for (ui32 row = 1; row < ScanPages; ++row) {
+        if (left.Next() != EReady::Data || right.Next() != EReady::Data) {
+            return false;
+        }
+    }
+    const auto lastRow = firstRow + ScanPages - 1;
+    return left.GetRowId() == lastRow && right.GetRowId() == lastRow;
+}
+
+template <ui32 PageCount, bool LockFree = false, bool Interleaved = false>
 void MeasureBTreeReads(benchmark::State& state, bool v2) {
     const ui32 partCount = state.range(0);
     const ui32 cachedData = state.range(1);
@@ -361,7 +386,12 @@ void MeasureBTreeReads(benchmark::State& state, bool v2) {
         }
     }
     Y_ENSURE(rows.size() == cachedData / PageCount);
-    std::vector<ui32> trace(partCount * rows.size());
+    constexpr ui32 PartsPerRange = Interleaved ? 2 : 1;
+    if constexpr (Interleaved) {
+        static_assert(LockFree && PageCount == ScanPages);
+        Y_ENSURE(partCount == 2 && cachedData == DataPages);
+    }
+    std::vector<ui32> trace(partCount / PartsPerRange * rows.size());
     std::iota(trace.begin(), trace.end(), 0);
     std::mt19937 random(42);
     std::shuffle(trace.begin(), trace.end(), random);
@@ -377,12 +407,17 @@ void MeasureBTreeReads(benchmark::State& state, bool v2) {
         }
         Y_ENSURE(env.GetStats().ToLoadPages == 0);
         bool invalidRange = false;
-        while (state.KeepRunningBatch(trace.size() * IterationsPerRange)) {
+        while (state.KeepRunningBatch(trace.size() * IterationsPerRange * PartsPerRange)) {
             for (ui32 ordinal : trace) {
-                const auto& part = *parts[ordinal / rows.size()];
                 const auto row = rows[ordinal % rows.size()];
-                invalidRange |=
-                    ReadRange<PageCount>(part, env, keyDefaults, row) != row + PageCount - 1;
+                if constexpr (Interleaved) {
+                    invalidRange |=
+                        !ReadInterleavedScan(*parts[0], *parts[1], env, keyDefaults, row);
+                } else {
+                    const auto& part = *parts[ordinal / rows.size()];
+                    invalidRange |=
+                        ReadRange<PageCount>(part, env, keyDefaults, row) != row + PageCount - 1;
+                }
                 backend.ReleasePins(*seat);
             }
         }
@@ -439,6 +474,21 @@ BENCHMARK(CacheBTreeV1RangeStartLF)->Apply(Cases);
 BENCHMARK(CacheBTreeV1ScanLF)->Apply(Cases);
 BENCHMARK(CacheBTreeV2RangeStartLF)->Apply(Cases);
 BENCHMARK(CacheBTreeV2ScanLF)->Apply(Cases);
+
+void CacheBTreeV1InterleavedScanLF(benchmark::State& state) {
+    MeasureBTreeReads<ScanPages, true, true>(state, false);
+}
+
+void CacheBTreeV2InterleavedScanLF(benchmark::State& state) {
+    MeasureBTreeReads<ScanPages, true, true>(state, true);
+}
+
+BENCHMARK(CacheBTreeV1InterleavedScanLF)
+    ->Args({ 2, DataPages })
+    ->ArgNames({ "collections", "cached_data_pages" });
+BENCHMARK(CacheBTreeV2InterleavedScanLF)
+    ->Args({ 2, DataPages })
+    ->ArgNames({ "collections", "cached_data_pages" });
 
 } // namespace
 } // namespace NKikimr::NTabletFlatExecutor

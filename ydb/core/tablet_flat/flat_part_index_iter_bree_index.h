@@ -206,8 +206,8 @@ public:
             if (const auto* batch = Env->GetOpBatch();
                 batch && State.size() == Meta.LevelCount())
             {
-                CurrentHash = NextHandleHash;
-                NextHandleHash = Next2Hash;
+                CurrentHint = NextHint;
+                const auto handleHash = Next2Hash;
                 Next2Hash = NextBucketHash;
                 NextBucketHash.reset();
                 const auto& node = *State.back().Node;
@@ -224,9 +224,9 @@ public:
                             batch->PageHashById(collection, node.GetChildV1PageId(lookahead));
                     }
                 }
-                batch->PrefetchHandleAndBucket(NextHandleHash, NextBucketHash);
+                NextHint = batch->PrefetchHandleAndBucket(handleHash, NextBucketHash);
             } else {
-                ResetPrefetchedHashes();
+                ResetPrefetchedHints();
             }
             PushNextState(next);
         }
@@ -247,7 +247,7 @@ public:
 
     EReady Prev() override {
         Y_ENSURE(!IsExhausted());
-        ResetPrefetchedHashes();
+        ResetPrefetchedHints();
 
         if (Meta.LevelCount() == 0) {
             return Exhaust();
@@ -293,7 +293,7 @@ public:
 
     TStoredPageRef GetStoredPageRef() const override {
         Y_ENSURE(IsLeaf());
-        return { &State.back().Ref, CurrentHash };
+        return { &State.back().Ref, CurrentHint ? &*CurrentHint : nullptr };
     }
 
     TRowId GetRowId() const override {
@@ -329,16 +329,16 @@ public:
     }
 
 private:
-    void ResetPrefetchedHashes() noexcept {
-        CurrentHash.reset();
-        NextHandleHash.reset();
+    void ResetPrefetchedHints() noexcept {
+        CurrentHint.reset();
+        NextHint.reset();
         Next2Hash.reset();
         NextBucketHash.reset();
     }
 
     template<typename TSeek>
     EReady DoSeek(TSeek seek) {
-        ResetPrefetchedHashes();
+        ResetPrefetchedHints();
         while (State.size() > 1 && !seek.BelongsTo(State.back())) {
             State.pop_back();
         }
@@ -382,7 +382,7 @@ private:
     }
 
     EReady Exhaust() {
-        ResetPrefetchedHashes();
+        ResetPrefetchedHints();
         while (State.size() > 1) {
             State.pop_back();
         }
@@ -428,8 +428,8 @@ private:
     const TPartScheme::TGroupInfo& GroupInfo;
     const TBtreeIndexMeta Meta;
     TVector<TNodeState> State;
-    std::optional<ui32> CurrentHash;
-    std::optional<ui32> NextHandleHash;
+    std::optional<NSharedCache::TPageHint> CurrentHint;
+    std::optional<NSharedCache::TPageHint> NextHint;
     std::optional<ui32> Next2Hash;
     std::optional<ui32> NextBucketHash;
 };

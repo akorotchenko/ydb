@@ -1704,6 +1704,23 @@ private:
     {}
 };
 
+class TPageHint {
+public:
+    ui32 Hash() const noexcept {
+        return Hash_;
+    }
+
+private:
+    template <class>
+    friend class TCacheOpBatch;
+
+    // The slot and its owner-local serial identify one protected operation, even after in-place reconstruction
+    const TSpaceHazard* Hazard_ = nullptr;
+    ui64 Serial_ = 0;
+    TCacheItem Item_;
+    ui32 Hash_ = 0;
+};
+
 template <class TTraits>
 class TCacheOpBatch final {
 public:
@@ -1719,7 +1736,7 @@ public:
     template <class TAction>
     Y_FORCE_INLINE auto ProcessPage(TAction&& action);
 
-    Y_FORCE_INLINE void PrefetchHandleAndBucket(
+    Y_FORCE_INLINE std::optional<TPageHint> PrefetchHandleAndBucket(
         std::optional<ui32> handleHash,
         std::optional<ui32> bucketHash) const noexcept
     {
@@ -1728,25 +1745,32 @@ public:
         if (bucketHash) {
             Y_PREFETCH_READ(buckets + (*bucketHash & mask), 3);
         }
-        // The iterator advances lookahead to the next page before demanding the current one
-        Previous_ = Latest_;
-        Latest_ = {};
-        if (handleHash) {
-            Latest_ =
-                TCacheItem::FromRaw(buckets[*handleHash & mask].load(std::memory_order_acquire));
-            if (Operation_->Contains(Latest_)) {
-                Y_PREFETCH_READ(Operation_->Handles() + Latest_.Index(), 3);
-            }
+        if (!handleHash) {
+            return std::nullopt;
         }
+        TPageHint hint;
+        hint.Hash_ = *handleHash;
+        hint.Hazard_ = &Operation_->Hazard();
+        hint.Serial_ = Serial_;
+        hint.Item_ =
+            TCacheItem::FromRaw(buckets[*handleHash & mask].load(std::memory_order_acquire));
+        if (Operation_->Contains(hint.Item_)) {
+            Y_PREFETCH_READ(Operation_->Handles() + hint.Item_.Index(), 3);
+        }
+        return hint;
     }
 
     Y_FORCE_INLINE bool TryGetPrefetchedPage(
+        const TPageHint& hint,
         TCollection& collection,
         NTable::NPage::TPageOffset offset,
         TCachePageRefImpl<TTraits>& hit) noexcept
     {
-        const auto item = Previous_;
         auto& op = *Operation_;
+        if (hint.Serial_ != Serial_ || hint.Hazard_ != &op.Hazard()) {
+            return false;
+        }
+        const auto item = hint.Item_;
         if (!op.Contains(item) || item.IsFrozen() || item.IsResizeMarker()) {
             return false;
         }
@@ -1801,8 +1825,7 @@ private:
 
     TCacheImpl<TTraits>& Cache_;
     std::optional<TOperation> Operation_;
-    mutable TCacheItem Previous_;
-    mutable TCacheItem Latest_;
+    ui64 Serial_;
     ui32 OpPageCount_ = 0;
 };
 
@@ -1810,6 +1833,7 @@ template <class TTraits>
 Y_FORCE_INLINE TCacheOpBatch<TTraits>::TCacheOpBatch(TCacheOpBatch&& other) noexcept
     : Cache_(other.Cache_)
     , Operation_(std::move(other.Operation_))
+    , Serial_(other.Serial_)
     , OpPageCount_(other.OpPageCount_)
 {}
 
@@ -1817,6 +1841,7 @@ template <class TTraits>
 Y_FORCE_INLINE TCacheOpBatch<TTraits>::TCacheOpBatch(TCacheImpl<TTraits>& cache) noexcept
     : Cache_(cache)
     , Operation_(cache.BeginOperation())
+    , Serial_(++Operation_->Hazard().BatchSerial)
 {}
 
 template <class TTraits>
@@ -1837,11 +1862,10 @@ Y_FORCE_INLINE auto TCacheOpBatch<TTraits>::ProcessPage(TAction&& action) {
 
 template <class TTraits>
 Y_FORCE_INLINE void TCacheOpBatch<TTraits>::Restart() noexcept {
-    Previous_ = {};
-    Latest_ = {};
     Operation_.reset();
     OpPageCount_ = 0;
     Operation_.emplace(Cache_.BeginOperation());
+    Serial_ = ++Operation_->Hazard().BatchSerial;
 }
 
 template <class TTraits>

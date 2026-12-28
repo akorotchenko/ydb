@@ -21,7 +21,7 @@ const TSharedData* IPages::TryGetPrefetchedPage(
     const TPart* part,
     const NPage::TPageRef& ref,
     TGroupId groupId,
-    ui32)
+    const NSharedCache::TPageHint&)
 {
     if (const auto* location = std::get_if<TPageLocation>(&ref)) {
         return TryGetPage(part, *location, groupId);
