@@ -1545,7 +1545,6 @@ bool TCache::TryReserve(TSpaceOperation& spaceOp, ui64 bytes, ui64 pages, bool p
     }
 
     ui64 usage = Memory_.PayloadUsage();
-    ui32 reclamationAttempts = 0;
     for (;;) {
         const ui64 currentLimit = preload ? PreloadPayloadLimit() : CurrentLimit();
         // Reclamation cannot make a reservation larger than the whole budget fit
@@ -1557,18 +1556,15 @@ bool TCache::TryReserve(TSpaceOperation& spaceOp, ui64 bytes, ui64 pages, bool p
                 return false;
             }
             Eviction_.MarkSoftLimitPressure();
-            // Aging/resizing can make progress without freeing bytes. Bound cooperative work so
-            // concurrent activity cannot keep a requester here instead of putting it on the wait path.
-            if (reclamationAttempts == CacheTransitionWorkBatch) {
-                NotifyResourcesAvailable();
-                return false;
+            const bool reclaimed = cacheOp.Eviction().Reclaim(bytes);
+            if (reclaimed) {
+                InvokeHook(ECacheHookPoint::AfterAdmissionReclaimStep, TCacheItem{});
             }
-            if (!cacheOp.Eviction().Reclaim(bytes)) {
-                return false;
-            }
-            ++reclamationAttempts;
-            InvokeHook(ECacheHookPoint::AfterAdmissionReclaimStep, TCacheItem{});
+            // Another requester may have freed enough space while we looked for a victim
             usage = Memory_.PayloadUsage();
+            if (!reclaimed && ExceedsLimit(usage, CurrentLimit(), bytes)) {
+                return false;
+            }
             continue;
         }
         if (Memory_.TryReserve(usage, bytes, pages)) {

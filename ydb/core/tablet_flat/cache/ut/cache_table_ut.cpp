@@ -13586,49 +13586,28 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->PayloadUsage(), 0);
         UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->OverallUsage(), fixture.Cache->StaticBytes());
     }
-    Y_UNIT_TEST(AdmissionReclaimBudgetNotifiesWaiterArmedAtYield) {
-        struct TProgress {
-            TTestCache* Cache = nullptr;
-            ui32 Steps = 0;
-            ui32 Notifications = 0;
-        } progress;
-
+    Y_UNIT_TEST(AdmissionReclaimsLargeBatchInOneAttempt) {
+        constexpr ui32 pages = 257;
         TFixture fixture(10);
         const auto collection = MakeCollectionCacheItem(571, 572);
         const ui32 bucketMask = static_cast<ui32>(CurrentBucketCount(*fixture.Space) - 1);
-        for (ui32 bucket = 0; bucket <= CacheTransitionWorkBatch; ++bucket) {
+        for (ui32 bucket = 0; bucket < pages; ++bucket) {
             const auto key = ReviewKeyForBucket(collection, bucketMask, bucket, 10000);
             const auto page = InsertReadyPage(*fixture.Cache, key);
             UNIT_ASSERT(TCacheTestAccess::EvictFromHot(*fixture.Cache, page));
         }
         const ui64 pageBytes = 4096 + NActors::TSharedData::OverheadSize;
-        const ui64 bytes = (CacheTransitionWorkBatch + 1) * pageBytes;
+        const ui64 bytes = pages * pageBytes;
         UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->PayloadUsage(), bytes);
-        UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->ColdPages(), CacheTransitionWorkBatch + 1);
+        UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->ColdPages(), pages);
         UNIT_ASSERT(fixture.Cache->UpdateCurrentLimit(bytes));
-        progress.Cache = fixture.Cache.Get();
-        TTestTraits hooks{
-            &progress,
-            [](void* context, ECacheHookPoint point, TCacheItem) noexcept {
-                auto& progress = *static_cast<TProgress*>(context);
-                if (point == ECacheHookPoint::AfterAdmissionReclaimStep) {
-                    if (++progress.Steps == CacheTransitionWorkBatch) {
-                        progress.Cache->ArmResourceWait();
-                    }
-                } else if (point == ECacheHookPoint::ResourcesAvailable) {
-                    ++progress.Notifications;
-                }
-            },
-        };
-        TCacheTestAccess::InstallHooks(*fixture.Cache, &hooks);
-        UNIT_ASSERT(!TCacheTestAccess::TryReserve(*fixture.Cache, bytes));
-        UNIT_ASSERT_VALUES_EQUAL(progress.Steps, CacheTransitionWorkBatch);
-        UNIT_ASSERT_VALUES_EQUAL(progress.Notifications, 1);
-        UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->PayloadUsage(), pageBytes);
+        UNIT_ASSERT(TCacheTestAccess::TryReserve(*fixture.Cache, bytes, pages));
+        UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->ColdPages(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->ReservedBytes(), bytes);
+        UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->ReservedPages(), pages);
+        TCacheTestAccess::ReleaseReservation(*fixture.Cache, bytes, pages);
+        UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->ReservedPages(), 0);
         UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->ReservedBytes(), 0);
-        TCacheTestAccess::InstallHooks(*fixture.Cache, nullptr);
-        UNIT_ASSERT(TCacheTestAccess::TryReserve(*fixture.Cache, bytes));
-        TCacheTestAccess::ReleaseReservation(*fixture.Cache, bytes);
     }
 
     Y_UNIT_TEST(AdmissionWithoutReclaimProgressRemainsQuiet) {
