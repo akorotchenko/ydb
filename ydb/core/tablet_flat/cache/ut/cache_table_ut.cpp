@@ -18433,7 +18433,9 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
                     *fixture.Cache, fixture.Registry, collection, MakeCollection(id)));
             UNIT_ASSERT(fixture.Cache->SetCollectionPagesCacheMode(collection, mode));
             const ui64 pageBytes = 4096 + NActors::TSharedData::OverheadSize;
-            UNIT_ASSERT(fixture.Cache->UpdateInMemoryLimit(2 * pageBytes));
+            if (mode == ECacheMode::TryKeepInMemory) {
+                UNIT_ASSERT(fixture.Cache->UpdateInMemoryLimit(2 * pageBytes));
+            }
             const auto page = InsertReadyPage(*fixture.Cache, TCacheKey::Page(collection, 1));
             AssertPageUnreferenced(*fixture.Cache, page);
             UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->HotPages(), 1);
@@ -18452,7 +18454,12 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
                 Y_DEFER {
                     NSharedCache::TCacheThreadTestAccess::ClearTestCache();
                 };
-                evicted = TCacheTestAccess::EvictFromHot(*cache, page);
+                if (mode == ECacheMode::Regular) {
+                    TCacheTestAccess::ProcessHotToken(*cache, page);
+                    evicted = true;
+                } else {
+                    evicted = TCacheTestAccess::EvictFromHot(*cache, page);
+                }
             });
             gate.Slots[0].Wait();
             const bool keep = mode == ECacheMode::TryKeepInMemory;
@@ -18460,6 +18467,9 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
                 TCacheTestAccess::HandleState(*cache, page.Index()).State()
                 == (keep ? EHandleState::InMemoryCold : EHandleState::Cold));
 
+            if (!keep) {
+                AssertPageUnreferenced(*cache, page);
+            }
             TTestCachePageRef held;
             UNIT_ASSERT(cache->Find(collection, 1, held) == ECacheResultStatus::Hit);
             UNIT_ASSERT(held.CacheItem() == page);

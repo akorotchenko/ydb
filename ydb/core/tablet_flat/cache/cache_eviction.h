@@ -141,6 +141,8 @@ private:
         TSpaceOperation& spaceOp,
         TCacheItemRefImpl<TTraits>& owner,
         bool preload) noexcept;
+    void AccountHotDemotion(THandleState before, ui64 bytes) noexcept;
+
     // The caller keeps its owner while Hot retention is removed
     bool TryEvictHot(
         THandle& handle,

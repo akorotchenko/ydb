@@ -320,12 +320,17 @@ bool TCacheEviction<TTraits>::TryEvictHot(
     Cache_.InvokeHook(ECacheHookPoint::AfterHotEvictionPublished, owner.CacheItem());
     const ui64 bytes = TCacheItems<TTraits>::PayloadBytes(handle, before.Kind());
     Cache_.AdvanceColdMembership(handle);
+    AccountHotDemotion(before, bytes);
+    return true;
+}
+
+template <class TTraits>
+void TCacheEviction<TTraits>::AccountHotDemotion(THandleState before, ui64 bytes) noexcept {
     Cache_.Memory_.Residency.Hot(before.Tier())
         .TransferBytesTo(Cache_.Memory_.Residency.Cold(before.Tier()), bytes);
     Cache_.Memory_.Residency.Hot(before.Tier())
         .TransferPageTo(Cache_.Memory_.Residency.Cold(before.Tier()), before.Kind());
     Cache_.Memory_.ReleaseRetainedBytes(bytes);
-    return true;
 }
 
 template <class TTraits>

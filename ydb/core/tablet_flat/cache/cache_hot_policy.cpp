@@ -76,7 +76,33 @@ void TCacheHotPolicy<TTraits>::ProcessHot(
             return;
         }
         TOperationItemRef<TTraits> evictionRef(spaceOp);
-        if (!regular || (!frequency && level == EHotLevel::L0)) {
+        const bool idlePage = regular
+            && !frequency
+            && level == EHotLevel::L0
+            && state.IsPageKind()
+            && !state.Refs()
+            && state.Sticky() == EStickyState::None
+            && Cache_.SoftLimit()
+            && !(handle.ColdVersion.load(std::memory_order_relaxed) & ColdTicketOwnedMask);
+        if (idlePage) {
+            // Pair with Hot publication. The exact CAS validates the speculative size;
+            // after it succeeds another thread may immediately reuse the slot
+            std::atomic_thread_fence(std::memory_order_acquire);
+            const ui64 size = handle.Payload.LoadPageSize(std::memory_order_acquire);
+            const auto cold = state.WithState(THandleState::ColdState(tier.Id));
+            ui64 raw = state.Raw();
+            if (handle.State.compare_exchange_strong(
+                    raw, cold.Raw(), std::memory_order_acq_rel, std::memory_order_relaxed)) {
+                Cache_.InvokeHook(ECacheHookPoint::AfterHotEvictionPublished, cacheItem);
+                const ui64 bytes = TCacheItems<TTraits>::AccountedPageBytes(size);
+                Cache_.Eviction_.AccountHotDemotion(state, bytes);
+                Cache_.Memory_.Residency.UpdateColdReclaimable(bytes, state, cold);
+                // Promotion advances membership. Publish only the still-current Cold ticket
+                Cache_.Eviction_.PublishCold(spaceOp, cacheItem, tier.Id);
+                Cache_.NotifyResourcesAvailable();
+                return;
+            }
+        } else if (!regular || (!frequency && level == EHotLevel::L0)) {
             evictionRef.Get() =
                 Cache_.Items_.BindOperation(spaceOp).TryAcquireHotItemRef(cacheItem, tier.Id);
             if (!evictionRef) {
@@ -117,7 +143,8 @@ void TCacheHotPolicy<TTraits>::ProcessHot(
             if (level != EHotLevel::L0) {
                 level = EHotLevel::L0;
             } else {
-                if (Cache_.Eviction_.TryEvictHot(handle, state, evictionRef)) {
+                // A failed idle CAS requeues the token without consuming a concurrent hit
+                if (!idlePage && Cache_.Eviction_.TryEvictHot(handle, state, evictionRef)) {
                     return;
                 }
 

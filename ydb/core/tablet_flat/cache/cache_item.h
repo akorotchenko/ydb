@@ -14,6 +14,7 @@
 #include <util/generic/set.h>
 
 #include <atomic>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <new>
@@ -754,9 +755,9 @@ private:
 
 // Payload words remain observable during reuse; publishers use release stores without adding ownership
 // State validation decides whether a speculative key word belongs to the incoming link
-// Page size occupies the second word in both Pending and Page
+// Word 1 uses size_t storage even when the slot is reused for a collection
 
-template <class T>
+template <class T, class TStorage = T>
 class TCachePayloadWord {
 public:
     explicit TCachePayloadWord(T value = {}) noexcept {
@@ -767,14 +768,15 @@ public:
     TCachePayloadWord& operator=(const TCachePayloadWord&) = delete;
 
     Y_FORCE_INLINE T load(std::memory_order order = std::memory_order_relaxed) const noexcept {
-        return std::atomic_ref<T>(const_cast<T&>(Value_)).load(order);
+        const auto raw = std::atomic_ref<TStorage>(const_cast<TStorage&>(Value_)).load(order);
+        return std::bit_cast<T>(raw);
     }
 
     Y_FORCE_INLINE void store(
         T value,
         std::memory_order order = std::memory_order_release) noexcept
     {
-        std::atomic_ref<T>(Value_).store(value, order);
+        std::atomic_ref<TStorage>(Value_).store(std::bit_cast<TStorage>(value), order);
     }
 
     operator T() const noexcept {
@@ -787,7 +789,9 @@ public:
         return load();
     }
 
-    bool PublishIfEmpty(T& expected, T value) noexcept {
+    bool PublishIfEmpty(T& expected, T value) noexcept
+        requires std::is_same_v<T, TStorage>
+    {
         return std::atomic_ref<T>(Value_).compare_exchange_strong(
             expected, value, std::memory_order_acq_rel, std::memory_order_acquire);
     }
@@ -798,7 +802,7 @@ public:
     }
 
 private:
-    T Value_;
+    TStorage Value_;
 };
 
 struct alignas(64) THandle {
@@ -809,7 +813,7 @@ struct alignas(64) THandle {
 
     struct TPendingPayload {
         TCachePayloadWord<TPageFetchState*> Fetch;
-        TCachePayloadWord<ui64> Size;
+        TCachePayloadWord<size_t> Size;
 
         explicit TPendingPayload(ui64 size = 0) noexcept
             : Fetch(nullptr)
@@ -819,7 +823,7 @@ struct alignas(64) THandle {
 
     struct TCollectionPayload {
         TCachePayloadWord<ui64> Key2;
-        TCachePayloadWord<TCollection*> Value;
+        TCachePayloadWord<TCollection*, size_t> Value;
 
         explicit TCollectionPayload(ui64 key2 = 0) noexcept
             : Key2(key2)
@@ -849,8 +853,12 @@ struct alignas(64) THandle {
             return words[index].load(order);
         }
 
-        Y_FORCE_INLINE ui64 LoadPageSize() const noexcept {
-            return LoadWord(1, std::memory_order_relaxed);
+        Y_FORCE_INLINE ui64
+        LoadPageSize(std::memory_order order = std::memory_order_relaxed) const noexcept {
+            // Pending size, shared data size and collection value share this numeric word
+            const auto* word = reinterpret_cast<const size_t*>(
+                reinterpret_cast<const std::byte*>(this) + offsetof(TPendingPayload, Size));
+            return std::atomic_ref<size_t>(*const_cast<size_t*>(word)).load(order);
         }
 
         void ResetPending(ui64 size = 0) noexcept {
@@ -882,6 +890,9 @@ static_assert(std::atomic_ref<ui64>::is_always_lock_free);
 static_assert(std::atomic_ref<char*>::is_always_lock_free);
 static_assert(sizeof(TCachePayloadWord<ui64>) == sizeof(ui64));
 static_assert(offsetof(THandle::TPendingPayload, Size) == sizeof(ui64));
+static_assert(offsetof(THandle::TCollectionPayload, Value) == sizeof(ui64));
+static_assert(sizeof(size_t) == sizeof(ui64));
+static_assert(std::atomic_ref<size_t>::is_always_lock_free);
 
 static_assert(std::atomic<ui64>::is_always_lock_free);
 static_assert(sizeof(std::atomic<ui64>) == sizeof(ui64));
