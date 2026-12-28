@@ -36,6 +36,10 @@ using namespace NTabletFlatExecutor;
 using namespace NPageCollection;
 
 struct TPageRequestCompletionTestAccess {
+    static ui32 Remaining(const TPageRequestCompletion& completion) {
+        return completion.RemainingPages_.load();
+    }
+
     template <class TCallback>
     static void AfterPublish(
         TPageRequestCompletion& completion,
@@ -752,7 +756,7 @@ struct TSharedPageCacheMock {
     std::deque<NSharedCache::TEvResult::TPtr> Results;
     std::deque<NSharedCache::TEvResult::TPtr> StickyResults;
     THashMap<TLogoBlobID, THashMap<TPageOffset, TActorId>> FetchActors;
-    THashMap<TActorId, TVector<TPageFetch>> PendingPageHolds;
+    THashMap<TActorId, TPageFetchBatch> PendingPageHolds;
 
     TActorId Sender1;
     TActorId Sender2;
@@ -2528,6 +2532,44 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
             hit, fetch, pending);
     }
 
+    Y_UNIT_TEST(ImmediateBatchSharesOneOwnerAndDropsOnlyUnconsumedPages) {
+        TSharedPageCacheMock sharedCache;
+        auto& cache = TCache::Get();
+        auto collection = NTable::NTest::AdmitCollection(cache, sharedCache.Collection1);
+        auto completion = MakeIntrusive<TPageRequestCompletion>(TPageRequestCompletionParams{
+            .ActorSystem = sharedCache.Runtime.GetActorSystem(0),
+            .ReplyTo = sharedCache.Sender1,
+            .PageCollection = sharedCache.Collection1,
+            .Pages = { _P(0), _P(1) },
+            .Cookie = 1,
+        });
+        TVector<TPageFetch> pages(2);
+        TCacheItemRef pending;
+        for (ui32 i = 0; i < 2; ++i) {
+            UNIT_ASSERT(
+                AdmitTransactionPage(collection, _P(i), pages[i], pending)
+                == ECacheResultStatus::Inserted);
+        }
+        UNIT_ASSERT(cache.TryReserveFetchBatch(pages));
+        TPageFetchBatch batch(std::move(pages), &completion->Slot(0));
+        UNIT_ASSERT_VALUES_EQUAL(completion.RefCount(), 2);
+        {
+            auto op = cache.BeginOperation();
+            UNIT_ASSERT(batch.MakeReady(op, 0, TSharedData::Copy(TString(10, 'x'))));
+        }
+        UNIT_ASSERT_VALUES_EQUAL(completion.RefCount(), 2);
+        TPageFetch follower;
+        UNIT_ASSERT(
+            AdmitTransactionPage(collection, _P(1), follower, pending)
+            == ECacheResultStatus::Pending);
+        completion->Cancel();
+        completion.Drop();
+        batch = {};
+        sharedCache.CheckResults({});
+        pending.Drop();
+        sharedCache.CheckResults({ TFetch{ 1, sharedCache.Collection1, {} } }, NKikimrProto::RACE);
+    }
+
     Y_UNIT_TEST(PrimarySlotCompletesWithFollowerSubscribedBeforeAdoption) {
         TSharedPageCacheMock sharedCache;
         auto collection = NTable::NTest::AdmitCollection(TCache::Get(), sharedCache.Collection1);
@@ -3618,6 +3660,126 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
         });
         sharedCache.CheckResults({ TFetch{ 100, sharedCache.Collection1, {} } });
         sharedCache.CheckResults({});
+    }
+
+    Y_UNIT_TEST(RequestCompletionBatchedPublicationWithDelayedCallback) {
+        TSharedPageCacheMock sharedCache;
+        auto page = NTable::NTest::AdmitPage(
+            TCache::Get(), sharedCache.Collection1, _P(0), TSharedData::Copy(TString(10, 'x')));
+
+        enum EOrder {
+            FlushFirst,
+            CallbackFirst,
+            CancelBeforeFlush,
+            FailBeforeFlush
+        };
+
+        for (auto scenario : { FlushFirst, CallbackFirst, CancelBeforeFlush, FailBeforeFlush }) {
+            auto completion = MakeIntrusive<TPageRequestCompletion>(TPageRequestCompletionParams{
+                .ActorSystem = sharedCache.Runtime.GetActorSystem(0),
+                .ReplyTo = sharedCache.Sender1,
+                .PageCollection = sharedCache.Collection1,
+                .Pages = { _P(0), _P(0), _P(0) },
+            });
+            ui32 published = 0;
+            completion->Complete(0, page.Acquire(), EPageFetchCompletion::Ready, &published);
+            completion->Complete(2, page.Acquire(), EPageFetchCompletion::Ready, &published);
+            UNIT_ASSERT_VALUES_EQUAL(published, 2);
+            UNIT_ASSERT_VALUES_EQUAL(TPageRequestCompletionTestAccess::Remaining(*completion), 3);
+            auto& slot = completion->Slot(0);
+            slot.FinishPublished(0);
+            if (scenario == FlushFirst) {
+                slot.FinishPublished(published);
+                sharedCache.CheckResults({});
+                completion->Complete(1, page.Acquire(), EPageFetchCompletion::Ready);
+            } else {
+                if (scenario == CancelBeforeFlush) {
+                    completion->Cancel();
+                }
+                if (scenario == FailBeforeFlush) {
+                    completion->Complete(1, {}, EPageFetchCompletion::Failed, &published);
+                    UNIT_ASSERT_VALUES_EQUAL(published, 2);
+                    sharedCache.CheckResults(
+                        { TFetch{ 0, sharedCache.Collection1, {} } }, NKikimrProto::ERROR);
+                } else {
+                    completion->Complete(1, page.Acquire(), EPageFetchCompletion::Ready);
+                }
+                sharedCache.CheckResults({});
+                slot.FinishPublished(published);
+            }
+            UNIT_ASSERT_VALUES_EQUAL(TPageRequestCompletionTestAccess::Remaining(*completion), 0);
+            if (scenario == CancelBeforeFlush) {
+                sharedCache.CheckResults(
+                    { TFetch{ 0, sharedCache.Collection1, {} } }, NKikimrProto::RACE);
+            } else if (scenario != FailBeforeFlush) {
+                sharedCache.Runtime.WaitFor(
+                    "batch reply",
+                    [&] {
+                        return !sharedCache.Results.empty();
+                    },
+                    TDuration::Seconds(5));
+                auto& result = *sharedCache.Results.front()->Get();
+                UNIT_ASSERT_VALUES_EQUAL(result.Status, NKikimrProto::OK);
+                UNIT_ASSERT_VALUES_EQUAL(result.PageCount(), 3);
+                sharedCache.Results.clear();
+            }
+            sharedCache.CheckResults({});
+        }
+    }
+
+    void CheckPreparedResultOwnership(ui32 consumed) {
+        TSharedPageCacheMock sharedCache;
+        auto& cache = TCache::Get();
+        UNIT_ASSERT(cache.UpdateSoftLimitOverride(0));
+        const ui64 before = cache.BufferBytes();
+        auto pad = MakeIntrusive<TPagesWaitPad>();
+        auto& locations = pad->WorkingSetPages[sharedCache.Collection1->Label()];
+        locations = { _P(0), _P(1), _P(1) };
+        const auto* suffix = locations.data() + 1;
+        auto completion = MakeIntrusive<TPageRequestCompletion>(TPageRequestCompletionParams{
+            .ActorSystem = sharedCache.Runtime.GetActorSystem(0),
+            .ReplyTo = sharedCache.Sender1,
+            .PageCollection = sharedCache.Collection1,
+            .PreparedLocations = MakeConstArrayRef(locations).Slice(1),
+            .WaitPad = std::move(pad),
+            .CoreRoute = true,
+        });
+        auto page = NTable::NTest::AdmitPage(
+            cache, sharedCache.Collection1, _P(1), TSharedData::Copy(TString(10, 'x')));
+        UNIT_ASSERT(page);
+        completion->Complete(0, page.Acquire(), EPageFetchCompletion::Ready);
+        completion->Complete(1, std::move(page), EPageFetchCompletion::Ready);
+        sharedCache.Runtime.WaitFor(
+            "prepared transaction result",
+            [&] {
+                return !sharedCache.Results.empty();
+            },
+            TDuration::Seconds(5));
+        auto& result = *sharedCache.Results.front()->Get();
+        UNIT_ASSERT(result.Pages.empty());
+        UNIT_ASSERT_VALUES_EQUAL(result.PageCount(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(result.Bytes(), 20);
+        UNIT_ASSERT(completion->Locations().data() == suffix);
+        TVector<TCachePageRef> held;
+        for (ui32 i = 0; i < consumed; ++i) {
+            auto loaded = result.TakeNextPage();
+            UNIT_ASSERT(loaded.Page && loaded.Offset == _P(1).Offset);
+            held.push_back(std::move(loaded.Page));
+        }
+        sharedCache.Results.clear();
+        if (consumed) {
+            UNIT_ASSERT(cache.BufferBytes() > before);
+        }
+        held.clear();
+        UNIT_ASSERT_VALUES_EQUAL(cache.BufferBytes(), before);
+        completion.Drop();
+        UNIT_ASSERT_VALUES_EQUAL(cache.BufferBytes(), before);
+    }
+
+    Y_UNIT_TEST(PreparedResultReleasesOnlyUnconsumedSlots) {
+        for (ui32 consumed : { 0u, 1u, 2u }) {
+            CheckPreparedResultOwnership(consumed);
+        }
     }
 
     Y_UNIT_TEST(RequestCompletionDestructionReleasesPagesWithoutReply) {

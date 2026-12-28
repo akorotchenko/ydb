@@ -37,7 +37,7 @@ namespace NBlockIO {
         TActorId Sender;
         EPriority Priority;
         TIntrusiveConstPtr<NPageCollection::IPageCollection> PageCollection;
-        TVector<NSharedCache::TPageFetch> PendingPages;
+        NSharedCache::TPageFetchBatch PendingPages;
         TVector<TPageLocation> Pages;
         NWilson::TTraceId TraceId;
         ui64 RequestCookie;

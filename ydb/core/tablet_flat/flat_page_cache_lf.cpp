@@ -233,18 +233,22 @@ public:
         auto& cacheSeat = *CheckedCast<TCacheSeat*>(&seat);
         if (event) {
             auto& result = *CheckedCast<NSharedCache::TEvResult*>(event);
-            if (result.Pages.empty()) {
+            const auto count = result.PageCount();
+            if (!count) {
                 return cacheSeat.HasPins();
             }
-            auto current = result.Pages.front().Page.GetCollectionItem();
-            auto* pinned = &cacheSeat.GetPinnedCollection(current);
-            pinned->reserve(pinned->size() + result.Pages.size());
-            for (auto& loaded : result.Pages) {
+            NSharedCache::TCollectionCacheItem current;
+            TCacheSeat::TPinnedPageMap* pinned = nullptr;
+            for (size_t i = 0; i < count; ++i) {
+                auto loaded = result.TakeNextPage();
                 Y_DEBUG_ABORT_UNLESS(loaded.Offset == loaded.Page.GetOffset());
                 const auto item = loaded.Page.GetCollectionItem();
-                if (item != current) {
+                if (!pinned || item != current) {
                     current = item;
                     pinned = &cacheSeat.GetPinnedCollection(current);
+                    if (!i) {
+                        pinned->reserve(pinned->size() + count);
+                    }
                 }
                 pinned->emplace(loaded.Offset, std::move(loaded.Page));
             }
@@ -471,7 +475,7 @@ TPageCacheResult TLFPageCacheProtocol::ReadResult(NActors::IEventBase& event) co
         .PageCollection = result.PageCollection.Get(),
         .WaitPad = result.WaitPad,
         .Cookie = result.Cookie,
-        .PageCount = result.Pages.size(),
+        .PageCount = result.PageCount(),
         .Kind = kind,
     };
 }

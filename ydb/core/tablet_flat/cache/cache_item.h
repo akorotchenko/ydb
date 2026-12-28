@@ -641,6 +641,8 @@ private:
 class TPageRequestCompletion;
 
 // The slot lives in its completion's fixed array. Only an adopted fetch pins the owner
+struct TPagePublication;
+
 struct TPageRequestSlot {
     std::atomic<ui64> Ready;
     TPageRequestCompletion* Owner;
@@ -649,8 +651,12 @@ struct TPageRequestSlot {
     void UnRef() const noexcept;
     bool IsActive() const noexcept;
     void Visit(TFunctionRef<void(const TPageFetchWaiter&)> visitor) const noexcept;
-    void Complete(TSpaceOperation* spaceOp, TPageCacheItem page, EPageFetchCompletion status)
-        const noexcept;
+    void Complete(
+        TSpaceOperation* spaceOp,
+        TPageCacheItem page,
+        EPageFetchCompletion status,
+        TPagePublication* publication = nullptr) const noexcept;
+    void FinishPublished(ui32 count) const noexcept;
 };
 
 static_assert(sizeof(TPageRequestSlot) == 16);

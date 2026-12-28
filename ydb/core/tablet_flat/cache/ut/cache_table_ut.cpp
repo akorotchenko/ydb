@@ -7194,9 +7194,11 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         UNIT_ASSERT(!TTestCache::Get().TryReserveFetchBatch({ &fetch, 1 }));
         TCacheTestAccess::ReleaseReservation(*fixture.Cache, bytes);
         UNIT_ASSERT(fixture.Cache->AdmissionGeneration() > generation);
-        UNIT_ASSERT(TTestCache::Get().TryReserveFetchBatch({ &fetch, 1 }));
+        UNIT_ASSERT_VALUES_EQUAL(
+            TTestCache::Get().TryReserveFetchBatch({ &fetch, 1 }).value(), location.Size);
         UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->ReservedBytes(), bytes);
-        UNIT_ASSERT(TTestCache::Get().TryReserveFetchBatch({ &fetch, 1 }));
+        UNIT_ASSERT_VALUES_EQUAL(
+            TTestCache::Get().TryReserveFetchBatch({ &fetch, 1 }).value(), location.Size);
         UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->ReservedBytes(), bytes);
         UNIT_ASSERT(fetch.ReservedSize());
         UNIT_ASSERT(MakeFetchReady(fetch, MakePageData(fetch.CacheItem().Index())));
@@ -7255,7 +7257,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         UNIT_ASSERT_VALUES_EQUAL(cache.ReservedBytes(), 2 * bytes);
         UNIT_ASSERT_VALUES_EQUAL(cache.ReservedPages(), 2);
         for (ui32 pass = 0; pass < 2; ++pass) {
-            UNIT_ASSERT(cache.TryReserveFetchBatch(pages));
+            UNIT_ASSERT_VALUES_EQUAL(cache.TryReserveFetchBatch(pages).value(), 3 * 4096);
             UNIT_ASSERT_VALUES_EQUAL(cache.ReservedBytes(), 3 * bytes);
             UNIT_ASSERT_VALUES_EQUAL(cache.ReservedPages(), 3);
             for (const auto& page : pages) {
@@ -7320,10 +7322,10 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         fetches.push_back(std::move(original.Fetch()));
         UNIT_ASSERT(!cache.TryReserveFetchBatch(fetches));
         UNIT_ASSERT(!fetches[0].ReservedSize());
-        cache.ReserveReadAheadBatch(fetches);
+        UNIT_ASSERT_VALUES_EQUAL(cache.TryReserveFetchBatch(fetches, true).value(), 4096);
         UNIT_ASSERT_VALUES_EQUAL(cache.ReservedBytes(), 2 * bytes);
         UNIT_ASSERT_VALUES_EQUAL(cache.ReservedPages(), 1);
-        cache.ReserveReadAheadBatch(fetches);
+        UNIT_ASSERT_VALUES_EQUAL(cache.TryReserveFetchBatch(fetches, true).value(), 4096);
         UNIT_ASSERT_VALUES_EQUAL(cache.ReservedBytes(), 2 * bytes);
         UNIT_ASSERT_VALUES_EQUAL(cache.ReservedPages(), 1);
         UNIT_ASSERT(fetches[0].ReservedSize());

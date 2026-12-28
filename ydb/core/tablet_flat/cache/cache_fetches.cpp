@@ -7,6 +7,49 @@
 
 namespace NKikimr::NSharedCache {
 
+void TPageFetchBatch::AdoptRange(TArrayRef<TPageFetch> pages, TPageRequestSlot* first) noexcept {
+    for (size_t i = 0; i < pages.size(); ++i) {
+        if (pages[i]) {
+            pages[i].Adopt(first[i]);
+        }
+    }
+}
+
+TPageFetchBatch::~TPageFetchBatch() {
+    if (First_ && TCache::TryGet()) {
+        AdoptRange(Pages_, First_.Get());
+    }
+}
+
+TPageFetchBatch& TPageFetchBatch::operator=(TPageFetchBatch&& other) noexcept {
+    if (this != &other) {
+        TPageFetchBatch previous(std::move(*this));
+        Pages_ = std::move(other.Pages_);
+        First_ = std::move(other.First_);
+    }
+    return *this;
+}
+
+bool TPageFetchBatch::MakeReady(
+        TCacheOperationView<TProdTraits>& op,
+        size_t index,
+        NActors::TSharedData&& data,
+        TCachePendingBuffers* pendingBuffers,
+        ui32* published) noexcept
+{
+    TPagePublication publication{ op, published };
+    return Pages_[index].MakeReady(
+        op, std::move(data), pendingBuffers, First_ ? First_.Get() + index : nullptr,
+        First_ ? &publication : nullptr);
+}
+
+bool TPageFetchBatch::FailReady(TCacheOperationView<TProdTraits>& op, size_t index) noexcept {
+    if (First_ && Pages_[index]) {
+        Pages_[index].Adopt(First_.Get()[index]);
+    }
+    return Pages_[index].FailReady(op);
+}
+
 template <class TTraits>
 TPageFetchState* TCachePageFetches<TTraits>::EnsureState(THandle& handle, TCacheItem item) noexcept {
     auto& word = handle.Payload.PendingPage.Fetch;
@@ -76,10 +119,11 @@ bool TCachePageFetches<TTraits>::Complete(
 
 template <class TTraits>
 bool TCachePageFetches<TTraits>::CompleteLazy(
-        TOperationItemRef<TTraits>& owner,
-        TIntrusivePtr<TPageRequestSlot> primary,
-        NActors::TSharedData&& data,
-        TCachePendingBuffers* pendingBuffers) noexcept
+    TOperationItemRef<TTraits>& owner,
+    TPageRequestSlot* primary,
+    TPagePublication* publication,
+    NActors::TSharedData&& data,
+    TCachePendingBuffers* pendingBuffers) noexcept
 {
     Y_DEBUG_ABORT_UNLESS(data);
     auto& spaceOp = owner.SpaceOperation();
@@ -97,7 +141,7 @@ bool TCachePageFetches<TTraits>::CompleteLazy(
             handle.Payload.PendingPage.Size.load(std::memory_order_relaxed) == data.size());
         if (state.Refs() != 1) {
             auto* fetch = EnsureState(handle, item);
-            fetch->Primary_ = std::move(primary);
+            fetch->Primary_ = primary;
             return Complete(owner, *fetch, std::move(data), pendingBuffers);
         }
         Cache_.InvokeHook(ECacheHookPoint::BeforePendingFetchRefRelease, item);
@@ -119,11 +163,12 @@ bool TCachePageFetches<TTraits>::CompleteLazy(
         pending.AccountBuffer(Cache_.Accounting(), data);
     }
     if (fetch) {
-        fetch->Primary_ = std::move(primary);
+        fetch->Primary_ = primary;
         fetch->SetReady(std::move(data), std::move(pending));
         Finish(owner, *fetch, true);
     } else {
-        FinishReady(owner, {}, false, std::move(primary), nullptr, std::move(data), std::move(pending));
+        FinishReady(
+            owner, {}, false, primary, publication, nullptr, std::move(data), std::move(pending));
     }
     return true;
 }
@@ -257,19 +302,20 @@ void TCachePageFetches<TTraits>::Finish(
     const bool preload = fetch.Preload_.load(std::memory_order_relaxed);
     auto primary = std::move(fetch.Primary_);
     FinishReady(
-        finalizerRef, std::move(fetch.InMemoryReservation_), preload, std::move(primary), waiters, fetch.TakeData(),
-        std::move(fetch.PendingBuffers_));
+        finalizerRef, std::move(fetch.InMemoryReservation_), preload, primary.Get(), nullptr,
+        waiters, fetch.TakeData(), std::move(fetch.PendingBuffers_));
 }
 
 template <class TTraits>
 void TCachePageFetches<TTraits>::FinishReady(
-        TOperationItemRef<TTraits>& finalizerRef,
-        TInMemoryReservation inMemory,
-        bool preload,
-        TIntrusivePtr<TPageRequestSlot> primary,
-        TPageFetchWaiter* waiters,
-        NActors::TSharedData&& data,
-        TCachePendingBuffers pending) noexcept
+    TOperationItemRef<TTraits>& finalizerRef,
+    TInMemoryReservation inMemory,
+    bool preload,
+    TPageRequestSlot* primary,
+    TPagePublication* publication,
+    TPageFetchWaiter* waiters,
+    NActors::TSharedData&& data,
+    TCachePendingBuffers pending) noexcept
 {
     auto& spaceOp = finalizerRef.SpaceOperation();
     const auto page = finalizerRef.CacheItem();
@@ -285,7 +331,8 @@ void TCachePageFetches<TTraits>::FinishReady(
     Cache_.InvokeHook(ECacheHookPoint::BeforeReadyWaiters, page);
     if (primary) {
         primary->Complete(
-            &spaceOp, TPageCacheItem::FromValidated(page), EPageFetchCompletion::Ready);
+            &spaceOp, TPageCacheItem::FromValidated(page), EPageFetchCompletion::Ready,
+            publication);
     }
     TPageFetchState::DrainWaiters(
         waiters, [&spaceOp, page](TIntrusivePtr<TPageFetchWaiter> waiter) {
@@ -299,30 +346,34 @@ void TCachePageFetches<TTraits>::FinishReady(
 }
 
 template <class TTraits>
-bool TCachePageFetches<TTraits>::TryReserveBatch(
+std::optional<ui64> TCachePageFetches<TTraits>::TryReserveBatch(
     TSpaceOperation& spaceOp,
     TArrayRef<TPageFetchImpl<TTraits>> pages,
     bool readAhead) noexcept
 {
     ui64 waiting = 0;
-    ui64 bytes = 0;
+    ui64 payloadBytes = 0;
+    ui64 reservationBytes = 0;
     for (auto& page : pages) {
         const TCacheItem item = page.CacheItem().CacheItem();
         THandle& handle = spaceOp.Handles()[item.Index()];
         const auto state = THandleState::FromRaw(handle.State.load(std::memory_order_acquire));
         Y_ABORT_UNLESS(item.Matches(state) && state.IsPageKind() && state.IsPending());
-        Y_DEBUG_ABORT_UNLESS(!page.FetchState_ || handle.Payload.PendingPage.Fetch == page.FetchState_.Get());
+        Y_ABORT_UNLESS(
+            !page.FetchState_ || handle.Payload.PendingPage.Fetch == page.FetchState_.Get());
+        const ui64 size = handle.Payload.PendingPage.Size.load(std::memory_order_relaxed);
+        payloadBytes += size;
         if (state.IsWaitingForMemory()) {
-            bytes += TCacheItems<TTraits>::PendingPayloadBytes(handle, EItemKind::Page);
+            reservationBytes += TCacheItems<TTraits>::AccountedPageBytes(size);
             ++waiting;
         }
     }
     // Reserve the missing batch as a whole; two non-transactional requests must not each
     // hold a partial batch while waiting for the other one's bytes.
     if (readAhead) {
-        Cache_.Memory_.AccountPageReservation(bytes, waiting);
-    } else if (!Cache_.TryReserve(spaceOp, bytes, waiting)) {
-        return false;
+        Cache_.Memory_.AccountPageReservation(reservationBytes, waiting);
+    } else if (!Cache_.TryReserve(spaceOp, reservationBytes, waiting)) {
+        return std::nullopt;
     }
     // Only the fetch owner can reserve or complete these pages
     for (const auto& page : pages) {
@@ -350,7 +401,8 @@ bool TCachePageFetches<TTraits>::TryReserveBatch(
             }
         }
     }
-    return true;
+    Y_ABORT_UNLESS(!waiting);
+    return payloadBytes;
 }
 
 template class TCachePageFetches<TProdTraits>;

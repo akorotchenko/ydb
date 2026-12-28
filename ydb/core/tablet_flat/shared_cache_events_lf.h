@@ -312,9 +312,14 @@ struct TEvResult : public TEventLocal<TEvResult, EvResult> {
         , CoreRoute(options.CoreRoute)
     {}
 
+    ~TEvResult() override;
+
+    size_t PageCount() const noexcept;
+    TLoaded TakeNextPage() noexcept;
+
     void Describe(IOutputStream& out) const {
         out
-            << "TEvResult{" << Pages.size()
+            << "TEvResult{" << PageCount()
             << " pages"
             << " " << PageCollection->Label()
             << " " << (Status == NKikimrProto::OK ? "ok" : "fail")
@@ -337,6 +342,13 @@ struct TEvResult : public TEventLocal<TEvResult, EvResult> {
     const ui64 ExecutorGeneration;
     const ui64 RequestId;
     const bool CoreRoute;
+
+private:
+    friend class TPageRequestCompletion;
+
+    // The result owns every unconsumed slot even if callbacks still retain the completion
+    TIntrusivePtr<TPageRequestCompletion> Prepared_;
+    size_t Consumed_ = 0;
 };
 
 struct TPageRequestCompletionParams {
@@ -382,7 +394,11 @@ public:
 
     // Cache actor only; bind once before publishing any page waiter
     bool BindCollection(TCacheCollectionConstRef collection) noexcept;
-    void Complete(ui32 index, TCachePageRef page, EPageFetchCompletion completion) noexcept;
+    void Complete(
+        ui32 index,
+        TCachePageRef page,
+        EPageFetchCompletion completion,
+        ui32* published = nullptr) noexcept;
     void Fail() noexcept;
     void Cancel(EReplyMode replyMode = EReplyMode::AfterPages) noexcept;
     void PostponeForResources() noexcept;
@@ -424,6 +440,9 @@ public:
 
 private:
     friend struct TPageRequestCompletionTestAccess;
+    friend struct TEvResult;
+
+    TEvResult::TLoaded AdoptSlot(ui32 index) noexcept;
 
     struct TAction {
         ui64 Reply = 0;
@@ -444,7 +463,7 @@ private:
 
     bool PublishPage(ui32 index, TCachePageRef& page) noexcept;
     TAction Update(EAction action, EReplyMode replyMode) noexcept;
-    TAction FinishPage(TAction action) noexcept;
+    TAction FinishPage(TAction action, ui32 count = 1) noexcept;
     void Apply(TAction action) noexcept;
     void ReleasePages() noexcept;
     THolder<TEvResult> TakeResult(ui64 reply) noexcept;
@@ -461,7 +480,7 @@ private:
     TCollectionCacheItem CollectionItem_;
     TVector<TPageLocation> OwnedLocations_;
     TArrayRef<const TPageLocation> Locations_;
-    // Slots own owned page words until taken or permanently closed; callbacks keep the array alive
+    // Each published slot owns one page until failure closes it or the OK reply adopts it
     friend struct TPageRequestSlot;
     TArrayHolder<TPageRequestSlot> Slots_;
     TIntrusivePtr<NPageCollection::TPagesWaitPad> WaitPad_;
@@ -589,7 +608,8 @@ private:
         ui32 index,
         TSpaceOperation* spaceOp,
         TPageCacheItem page,
-        EPageFetchCompletion completion) noexcept;
+        EPageFetchCompletion completion,
+        TPagePublication* publication = nullptr) noexcept;
 
     TIntrusivePtr<TPageRequestCompletion> Completion_;
     const ui32 Index_;
@@ -597,7 +617,18 @@ private:
 
 // Inline implementations
 
+inline size_t TEvResult::PageCount() const noexcept {
+    return Prepared_ ? Prepared_->Locations().size() : Pages.size();
+}
+
 inline ui64 TEvResult::Bytes() const {
+    if (Prepared_) {
+        ui64 bytes = 0;
+        for (const auto& location : Prepared_->Locations()) {
+            bytes += location.Size;
+        }
+        return bytes;
+    }
     return std::accumulate(
         Pages.begin(), Pages.end(), ui64(0), [](ui64 bytes, const TLoaded& loaded) {
             return bytes + loaded.Size;

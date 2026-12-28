@@ -430,14 +430,13 @@ public:
         Memory_.ArmResourceWait();
     }
 
-    Y_FORCE_INLINE bool TryReserveFetchBatch(TArrayRef<TPageFetchImpl<TTraits>> pages) noexcept {
+    // Returns the I/O payload size, excluding the cache's per-page allocation overhead
+    Y_FORCE_INLINE std::optional<ui64> TryReserveFetchBatch(
+            TArrayRef<TPageFetchImpl<TTraits>> pages,
+            bool readAhead = false) noexcept
+    {
         auto cacheOp = BeginOperation();
-        return cacheOp.Fetches().TryReserveBatch(pages);
-    }
-
-    Y_FORCE_INLINE void ReserveReadAheadBatch(TArrayRef<TPageFetchImpl<TTraits>> pages) noexcept {
-        auto cacheOp = BeginOperation();
-        cacheOp.Fetches().TryReserveBatch(pages, true);
+        return cacheOp.Fetches().TryReserveBatch(pages, readAhead);
     }
 
     // Advisory read-only snapshots; actual admission must still acquire its resources

@@ -4,6 +4,7 @@
 #include "flat_sausage_fetch.h"
 #include "flat_sausage_gut.h"
 #include "cache/cache_ref.h"
+#include "cache/cache_fetches.h"
 #include <ydb/core/protos/base.pb.h>
 #include <ydb/core/base/events.h>
 #include <ydb/library/actors/core/event_local.h>
@@ -41,7 +42,7 @@ namespace NBlockIO {
         TEvFetch(
                 EPriority priority,
                 TIntrusiveConstPtr<NPageCollection::IPageCollection> pageCollection,
-                TVector<NSharedCache::TPageFetch> pendingPages,
+                NSharedCache::TPageFetchBatch pendingPages,
                 ui64 cookie,
                 NWilson::TTraceId traceId = {})
             : Priority(priority)
@@ -61,7 +62,7 @@ namespace NBlockIO {
         NWilson::TTraceId TraceId;
         const ui64 Cookie;
         bool AccountMetadata = false;
-        TVector<NSharedCache::TPageFetch> PendingPages;
+        NSharedCache::TPageFetchBatch PendingPages;
     };
 
     struct TEvData: public TEventLocal<TEvData, ui32(EEv::Data)> {
@@ -74,7 +75,7 @@ namespace NBlockIO {
                 TIntrusiveConstPtr<NPageCollection::IPageCollection> pageCollection,
                 ui64 cookie,
                 TVector<NPageCollection::TLoadedPageData> pages = {},
-                TVector<NSharedCache::TPageFetch> pendingPages = {},
+                NSharedCache::TPageFetchBatch pendingPages = {},
                 NSharedCache::TCachePendingBuffers pendingBuffers = {})
             : Status(status)
             , PageCollection(std::move(pageCollection))
@@ -95,7 +96,7 @@ namespace NBlockIO {
 
         const EStatus Status;
         TIntrusiveConstPtr<NPageCollection::IPageCollection> PageCollection;
-        TVector<NSharedCache::TPageFetch> PendingPages;
+        NSharedCache::TPageFetchBatch PendingPages;
         TVector<NPageCollection::TLoadedPageData> Pages;
         NSharedCache::TCachePendingBuffers PendingBuffers;
         const ui64 Cookie;

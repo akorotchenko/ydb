@@ -92,7 +92,7 @@ TPageRequestCompletion::TPageRequestCompletion(TPageRequestCompletionParams&& pa
 }
 
 TPageRequestCompletion::~TPageRequestCompletion() {
-    // TakeResult closes every slot on success, but callbacks may still reference the array
+    // The exclusive OK reply already transferred every page to the result
     const ui64 control = Control_.load(std::memory_order_relaxed);
     if (!(control & ReplyClaimedMask) || Status(control) != NKikimrProto::OK) {
         ReleasePages();
@@ -122,7 +122,8 @@ void TPageRequestCompletion::Fail() noexcept {
 void TPageRequestCompletion::Complete(
     ui32 index,
     TCachePageRef page,
-    EPageFetchCompletion completion) noexcept
+    EPageFetchCompletion completion,
+    ui32* published) noexcept
 {
     Y_DEBUG_ABORT_UNLESS(index < Locations_.size());
     Y_DEBUG_ABORT_UNLESS(completion != EPageFetchCompletion::Pending);
@@ -134,6 +135,9 @@ void TPageRequestCompletion::Complete(
     TAction action;
     if (completion != EPageFetchCompletion::Ready || !IsActive() || !PublishPage(index, page)) {
         action = Update(EAction::Fail, EReplyMode::Now);
+    } else if (published) {
+        ++*published;
+        return;
     }
     // A rejected local owner survives countdown and sending, including destructor reentry
     Apply(FinishPage(action));
@@ -211,10 +215,14 @@ TPageRequestCompletion::TAction TPageRequestCompletion::Update(
     }
 }
 
-TPageRequestCompletion::TAction TPageRequestCompletion::FinishPage(TAction action) noexcept {
-    const ui32 remaining = RemainingPages_.fetch_sub(1, std::memory_order_acq_rel);
-    Y_DEBUG_ABORT_UNLESS(remaining != 0);
-    if (remaining == 1) {
+TPageRequestCompletion::TAction TPageRequestCompletion::FinishPage(
+    TAction action,
+    ui32 count) noexcept
+{
+    Y_ABORT_UNLESS(count > 0);
+    const ui32 remaining = RemainingPages_.fetch_sub(count, std::memory_order_acq_rel);
+    Y_ABORT_UNLESS(remaining >= count);
+    if (remaining == count) {
         const TAction last = Update(EAction::Finish, EReplyMode::Now);
         if (last.Reply) {
             Y_DEBUG_ABORT_UNLESS(!action.Reply);
@@ -271,6 +279,26 @@ void TPageRequestCompletion::NotifyWorkingSetTooLarge() noexcept {
     ActorSystem_->Send(ReplyTo_, result, 0, EventCookie_);
 }
 
+TEvResult::~TEvResult() {
+    // Drop the suffix immediately even when the completion outlives this event
+    while (Prepared_ && Consumed_ < PageCount()) {
+        TakeNextPage();
+    }
+}
+
+TEvResult::TLoaded TEvResult::TakeNextPage() noexcept {
+    Y_ABORT_UNLESS(Consumed_ < PageCount());
+    const size_t index = Consumed_++;
+    return Prepared_ ? Prepared_->AdoptSlot(static_cast<ui32>(index)) : std::move(Pages[index]);
+}
+
+TEvResult::TLoaded TPageRequestCompletion::AdoptSlot(ui32 index) noexcept {
+    const auto& location = Locations_[index];
+    const auto item = TCacheItem::FromRaw(Slots_[index].Ready.load(std::memory_order_relaxed));
+    Y_DEBUG_ABORT_UNLESS(!item.IsNull());
+    return { location.Offset, location.Size, TCachePageRef::AdoptItemRef(item) };
+}
+
 THolder<TEvResult> TPageRequestCompletion::TakeResult(ui64 reply) noexcept {
     const TEvResult::EStatus status = Status(reply);
     auto result = MakeHolder<TEvResult>(
@@ -283,14 +311,15 @@ THolder<TEvResult> TPageRequestCompletion::TakeResult(ui64 reply) noexcept {
             .CoreRoute = CoreRoute_,
         });
     if (status == NKikimrProto::OK) {
-        result->Pages.reserve(Locations_.size());
-        for (ui32 index = 0; index < Locations_.size(); ++index) {
-            const NTable::NPage::TPageLocation& location = Locations_[index];
-            const TCacheItem item = TCacheItem::FromRaw(
-                Slots_[index].Ready.exchange(ClosedPageSlot, std::memory_order_acq_rel));
-            Y_DEBUG_ABORT_UNLESS(!item.IsNull());
-            result->Pages.emplace_back(
-                location.Offset, location.Size, TCachePageRef::AdoptItemRef(item));
+        // The final acq_rel countdown observes every publication. The exclusive OK claim
+        // transfers ownership to the result. Consumed slots contain only inert bits
+        if (CoreRoute_ && WaitPad_ && OwnedLocations_.empty() && !Locations_.empty()) {
+            result->Prepared_ = this;
+        } else {
+            result->Pages.reserve(Locations_.size());
+            for (ui32 index = 0; index < Locations_.size(); ++index) {
+                result->Pages.push_back(AdoptSlot(index));
+            }
         }
     }
     return result;
@@ -324,36 +353,47 @@ void TPageRequestSlot::Visit(TFunctionRef<void(const TPageFetchWaiter&)> visitor
 }
 
 void TRequestPageWaiter::CompleteRequestPage(
-        TPageRequestCompletion& request,
-        ui32 index,
-        TSpaceOperation* spaceOp,
-        TPageCacheItem page,
-        EPageFetchCompletion completion) noexcept
+    TPageRequestCompletion& request,
+    ui32 index,
+    TSpaceOperation* spaceOp,
+    TPageCacheItem page,
+    EPageFetchCompletion completion,
+    TPagePublication* publication) noexcept
 {
     TCachePageRef result;
     if (completion == EPageFetchCompletion::Ready) {
-        TCachePageRef cachePage;
-        if (TCache* cache = TCache::TryGet(); cache && spaceOp) {
+        if (publication) {
+            if (!publication->Op.AcquirePage(page, result)) {
+                completion = EPageFetchCompletion::Failed;
+            }
+        } else if (TCache* cache = TCache::TryGet(); cache && spaceOp) {
             auto cacheOp = cache->BindOperation(*spaceOp);
-            if (cacheOp.AcquirePage(page, cachePage)) {
-                result = std::move(cachePage);
-            } else {
+            if (!cacheOp.AcquirePage(page, result)) {
                 completion = EPageFetchCompletion::Failed;
             }
         } else {
             completion = EPageFetchCompletion::Failed;
         }
     }
-    request.Complete(index, std::move(result), completion);
+    request.Complete(
+        index, std::move(result), completion, publication ? publication->Published : nullptr);
 }
 
 void TPageRequestSlot::Complete(
-        TSpaceOperation* spaceOp,
-        TPageCacheItem page,
-        EPageFetchCompletion completion) const noexcept
+    TSpaceOperation* spaceOp,
+    TPageCacheItem page,
+    EPageFetchCompletion completion,
+    TPagePublication* publication) const noexcept
 {
     TRequestPageWaiter::CompleteRequestPage(
-        *Owner, static_cast<ui32>(this - Owner->Slots_.Get()), spaceOp, page, completion);
+        *Owner, static_cast<ui32>(this - Owner->Slots_.Get()), spaceOp, page, completion,
+        publication);
+}
+
+void TPageRequestSlot::FinishPublished(ui32 count) const noexcept {
+    if (count) {
+        Owner->Apply(Owner->FinishPage({}, count));
+    }
 }
 
 void TRequestPageWaiter::Complete(

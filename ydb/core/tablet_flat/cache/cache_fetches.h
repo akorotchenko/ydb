@@ -4,6 +4,7 @@
 #include "cache_space.h"
 
 #include <util/generic/array_ref.h>
+#include <util/generic/vector.h>
 #include <util/generic/function_ref.h>
 #include <util/generic/noncopyable.h>
 #include <util/generic/ptr.h>
@@ -15,6 +16,12 @@ namespace NKikimr::NSharedCache {
 
 template <class TTraits>
 class TOperationItemRef;
+
+struct TPagePublication {
+    TCacheOperationView<TProdTraits>& Op;
+    ui32* Published;
+};
+
 class TCollection;
 
 template <class TTraits>
@@ -44,7 +51,8 @@ public:
     TPageFetchState* EnsureState(THandle& handle, TCacheItem item) noexcept;
     bool CompleteLazy(
         TOperationItemRef<TTraits>& owner,
-        TIntrusivePtr<TPageRequestSlot> primary,
+        TPageRequestSlot* primary,
+        TPagePublication* publication,
         NActors::TSharedData&& data,
         TCachePendingBuffers* pendingBuffers) noexcept;
 
@@ -83,7 +91,8 @@ private:
         TOperationItemRef<TTraits>& finalizerRef,
         TInMemoryReservation inMemory,
         bool preload,
-        TIntrusivePtr<TPageRequestSlot> primary,
+        TPageRequestSlot* primary,
+        TPagePublication* publication,
         TPageFetchWaiter* waiters,
         NActors::TSharedData&& data,
         TCachePendingBuffers pending) noexcept;
@@ -93,7 +102,7 @@ private:
         TPageFetchWaiter* waiters,
         bool reserved) noexcept;
 
-    bool TryReserveBatch(
+    std::optional<ui64> TryReserveBatch(
         TSpaceOperation& spaceOp,
         TArrayRef<TPageFetchImpl<TTraits>> pages,
         bool readAhead = false) noexcept;
@@ -106,6 +115,17 @@ private:
 template <class TTraits>
 class TCachePageFetchesOperation {
 public:
+    Y_FORCE_INLINE bool CompleteLazy(
+        TOperationItemRef<TTraits>& owner,
+        TPageRequestSlot* primary,
+        TPagePublication* publication,
+        NActors::TSharedData&& data,
+        TCachePendingBuffers* pendingBuffers) noexcept
+    {
+        return Cache_.Fetches_.CompleteLazy(
+            owner, primary, publication, std::move(data), pendingBuffers);
+    }
+
     Y_FORCE_INLINE bool Complete(
         TOperationItemRef<TTraits>& owner,
         TPageFetchState& fetch,
@@ -130,7 +150,7 @@ public:
         Cache_.Fetches_.Release(owner, fetch);
     }
 
-    Y_FORCE_INLINE bool TryReserveBatch(
+    Y_FORCE_INLINE std::optional<ui64> TryReserveBatch(
         TArrayRef<TPageFetchImpl<TTraits>> pages,
         bool readAhead = false) noexcept
     {
@@ -182,6 +202,7 @@ public:
 
     Y_FORCE_INLINE NTable::NPage::TPageOffset Offset() const noexcept;
     Y_FORCE_INLINE NTable::NPage::TPageLocation Location() const noexcept;
+    Y_FORCE_INLINE NTable::NPage::TPageLocation Location(const TCacheImpl<TTraits>& cache) const noexcept;
 
     Y_FORCE_INLINE ui64 Size() const noexcept {
         return Location().Size;
@@ -234,14 +255,16 @@ public:
     Y_FORCE_INLINE bool MakeReady(
         TCacheOperationView<TTraits>& cacheOp,
         NActors::TSharedData&& data,
-        TCachePendingBuffers* pendingBuffers = nullptr) noexcept;
+        TCachePendingBuffers* pendingBuffers = nullptr,
+        TPageRequestSlot* borrowed = nullptr,
+        TPagePublication* publication = nullptr) noexcept;
     Y_FORCE_INLINE bool FailReady(TCacheOperationView<TTraits>& cacheOp) noexcept;
 
 private:
     friend class TCacheImpl<TTraits>;
     friend class TCachePageFetches<TTraits>;
 
-    Y_FORCE_INLINE const THandle& PendingHandle() const noexcept;
+    Y_FORCE_INLINE const THandle& PendingHandle(const TCacheImpl<TTraits>& cache) const noexcept;
     Y_FORCE_INLINE void Drop() noexcept;
 
     Y_FORCE_INLINE explicit TPageFetchImpl(TPageFetchState* fetch) noexcept
@@ -299,9 +322,8 @@ Y_FORCE_INLINE TPageFetchImpl<TTraits>& TPageFetchImpl<TTraits>::operator=(
 }
 
 template <class TTraits>
-Y_FORCE_INLINE const THandle& TPageFetchImpl<TTraits>::PendingHandle() const noexcept {
+Y_FORCE_INLINE const THandle& TPageFetchImpl<TTraits>::PendingHandle(const TCacheImpl<TTraits>& cache) const noexcept {
     Y_DEBUG_ABORT_UNLESS(Page_);
-    TCacheImpl<TTraits>& cache = TCacheImpl<TTraits>::Get();
     const TCacheItem cacheItem = Page_.CacheItem();
     // The fetch owner retains its pending handle reference until completion or failure
     const THandle& handle = cache.Space_->OwnedHandle(cacheItem);
@@ -319,12 +341,19 @@ Y_FORCE_INLINE const THandle& TPageFetchImpl<TTraits>::PendingHandle() const noe
 template <class TTraits>
 Y_FORCE_INLINE NTable::NPage::TPageOffset TPageFetchImpl<TTraits>::Offset() const noexcept {
     return NTable::NPage::TPageOffset::FromRaw(
-        PendingHandle().Key1.load(std::memory_order_relaxed));
+        PendingHandle(TCacheImpl<TTraits>::Get()).Key1.load(std::memory_order_relaxed));
 }
 
 template <class TTraits>
 Y_FORCE_INLINE NTable::NPage::TPageLocation TPageFetchImpl<TTraits>::Location() const noexcept {
-    const auto& handle = PendingHandle();
+    return Location(TCacheImpl<TTraits>::Get());
+}
+
+template <class TTraits>
+Y_FORCE_INLINE NTable::NPage::TPageLocation TPageFetchImpl<TTraits>::Location(
+    const TCacheImpl<TTraits>& cache) const noexcept
+{
+    const auto& handle = PendingHandle(cache);
     return {
         NTable::NPage::TPageOffset::FromRaw(handle.Key1.load(std::memory_order_relaxed)),
         handle.Payload.PendingPage.Size.load(std::memory_order_relaxed),
@@ -353,16 +382,23 @@ template <class TTraits>
 Y_FORCE_INLINE bool TPageFetchImpl<TTraits>::MakeReady(
     TCacheOperationView<TTraits>& cacheOp,
     NActors::TSharedData&& data,
-    TCachePendingBuffers* pendingBuffers) noexcept
+    TCachePendingBuffers* pendingBuffers,
+    TPageRequestSlot* borrowed,
+    TPagePublication* publication) noexcept
 {
     if (!Page_) {
         return false;
     }
+    if (borrowed && FetchState_) {
+        Adopt(*borrowed);
+    }
     const auto item = std::exchange(Page_, {}).CacheItem();
     TOperationItemRef<TTraits> owner(cacheOp.SpaceOperation(), item);
     if (!FetchState_) {
-        return TCacheImpl<TTraits>::Get().Fetches_.CompleteLazy(
-            owner, std::move(Primary_), std::move(data), pendingBuffers);
+        auto primary = std::move(Primary_);
+        return cacheOp.Fetches().CompleteLazy(
+            owner, borrowed ? borrowed : primary.Get(), publication, std::move(data),
+            pendingBuffers);
     }
     const bool ready = cacheOp.Fetches().Complete(owner, *FetchState_, std::move(data), pendingBuffers);
     FetchState_.Drop();
@@ -405,5 +441,67 @@ Y_FORCE_INLINE bool TPageFetchImpl<TTraits>::FailReady(
     FetchState_.Drop();
     return failed;
 }
+
+// Immediate demand reads own a contiguous range of completion slots with one reference.
+// Any page that outlives the batch takes its own reference before the handoff.
+class TPageFetchBatch : private TMoveOnly {
+public:
+    TPageFetchBatch() = default;
+
+    TPageFetchBatch(TVector<TPageFetch>&& pages, TPageRequestSlot* first = nullptr) noexcept
+        : Pages_(std::move(pages))
+        , First_(first)
+    {}
+
+    TPageFetchBatch(TPageFetchBatch&&) noexcept = default;
+    TPageFetchBatch& operator=(TPageFetchBatch&& other) noexcept;
+    ~TPageFetchBatch();
+
+    explicit operator bool() const noexcept {
+        return !empty();
+    }
+
+    bool empty() const noexcept {
+        return Pages_.empty();
+    }
+
+    size_t size() const noexcept {
+        return Pages_.size();
+    }
+
+    auto begin() const noexcept {
+        return Pages_.begin();
+    }
+
+    auto end() const noexcept {
+        return Pages_.end();
+    }
+
+    const TPageFetch& operator[](size_t index) const noexcept {
+        return Pages_[index];
+    }
+
+    // Called after every page has been consumed, including failed pages.
+    void FinishBatch(ui32 published) noexcept {
+        if (published) {
+            First_->FinishPublished(published);
+        }
+        First_.Drop();
+    }
+
+    bool MakeReady(
+        TCacheOperationView<TProdTraits>& op,
+        size_t index,
+        NActors::TSharedData&& data,
+        TCachePendingBuffers* pendingBuffers = nullptr,
+        ui32* published = nullptr) noexcept;
+    bool FailReady(TCacheOperationView<TProdTraits>& op, size_t index) noexcept;
+
+    static void AdoptRange(TArrayRef<TPageFetch> pages, TPageRequestSlot* first) noexcept;
+
+private:
+    TVector<TPageFetch> Pages_;
+    TIntrusivePtr<TPageRequestSlot> First_;
+};
 
 } // namespace NKikimr::NSharedCache
