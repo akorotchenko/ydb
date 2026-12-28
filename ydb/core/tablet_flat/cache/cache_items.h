@@ -150,9 +150,6 @@ private:
     TCacheItem AllocateForPreload(TSpaceOperation& spaceOp) noexcept;
     TCacheItem TryAllocateReservedItem(TSpaceOperation& spaceOp, ui64 bytes, ui64 pages) noexcept;
 
-    // Spare handles
-    void RefillSpareItem(TSpaceOperation& spaceOp) noexcept;
-
     // Candidate cleanup
     void RecycleCandidate(TSpaceOperation& spaceOp, TCacheItem cacheItem, bool producerRef) noexcept;
     void DiscardCandidate(
@@ -274,11 +271,6 @@ public:
 
     Y_FORCE_INLINE TCacheItem TryAllocateReservedItem(ui64 bytes, ui64 pages) noexcept {
         return Cache_.Items_.TryAllocateReservedItem(SpaceOp_, bytes, pages);
-    }
-
-    // Spare handles
-    Y_FORCE_INLINE void RefillSpareItem() noexcept {
-        Cache_.Items_.RefillSpareItem(SpaceOp_);
     }
 
     // Candidate cleanup

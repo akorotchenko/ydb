@@ -1447,10 +1447,6 @@ public: // Cache helpers
         return Items().TryAllocateHandle();
     }
 
-    Y_FORCE_INLINE void RefillSpareItem() noexcept {
-        Items().RefillSpareItem();
-    }
-
     Y_FORCE_INLINE void RecycleCandidate(TCacheItem cacheItem, bool producerRef = false) noexcept {
         Items().RecycleCandidate(cacheItem, producerRef);
     }

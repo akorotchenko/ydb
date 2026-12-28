@@ -286,7 +286,6 @@ TPageCacheItem TCache::AllocatePage(
         const auto hashHigh16 = static_cast<ui16>(HashPageKey(collection, offset) >> 16);
         cacheOp.InitializePage(
             cacheItem, collection, offset, hashHigh16, size, type, crc32, pageSticky);
-        cacheOp.RefillSpareItem();
     }
     return TPageCacheItem::FromValidated(cacheItem);
 }
@@ -613,7 +612,6 @@ TCollectionCacheItem TCache::AllocateCollection(const TLogoBlobID& id) noexcept 
     if (!cacheItem.IsNull()) {
         cacheOp.Items().InitializeCollection(
             cacheItem, id, static_cast<ui16>(HashCollectionKey(id) >> 16));
-        cacheOp.RefillSpareItem();
     }
     return TCollectionCacheItem::FromValidated(cacheItem);
 }
@@ -1492,7 +1490,6 @@ ECacheResultStatus TCache::FindOrInsert(
                 if (candidate.ResolveLocation) {
                     // The link CAS published the producer ref together with the pending page
                     ref = TCacheItemRef(candidate.CacheItem);
-                    cacheOp.RefillSpareItem();
                     return ECacheResultStatus::Inserted;
                 }
             }
@@ -1521,7 +1518,6 @@ ECacheResultStatus TCache::FindOrInsert(
             acquireStatus == EAcquireStatus::Pending || acquireStatus == EAcquireStatus::Ready);
 
         if (inserted) {
-            cacheOp.RefillSpareItem();
             ref = acquired.Take();
             return ECacheResultStatus::Inserted;
         }

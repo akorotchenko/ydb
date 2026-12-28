@@ -191,8 +191,11 @@ TCollection* TCacheItems<TTraits>::ReleaseTombstone(
 
 template <class TTraits>
 ui32 TCacheItems<TTraits>::TakeSpareHandle(TSpaceOperation& spaceOp) noexcept {
-    const TCacheItem spare =
-        TCacheItem::FromRaw(spaceOp.Hazard().SpareItem.exchange(0, std::memory_order_relaxed));
+    auto& slot = spaceOp.Hazard().SpareItem;
+    if (!slot.load(std::memory_order_relaxed)) {
+        return 0;
+    }
+    const auto spare = TCacheItem::FromRaw(slot.exchange(0, std::memory_order_relaxed));
     if (!spare.IsNull()) {
         Y_ABORT_UNLESS(
             !spare.IsFrozen()
@@ -247,10 +250,8 @@ ui32 TCacheItems<TTraits>::TryAllocateHandle(TSpaceOperation& spaceOp) noexcept 
                 || evictionOp.ReclaimCold(ECacheTier::InMemory)
                 || progress;
         }
-        if (spaceOp.Hazard().SpareItem.load(std::memory_order_relaxed)) {
-            if (const ui32 index = TakeSpareHandle(spaceOp)) {
-                return index;
-            }
+        if (const ui32 index = TakeSpareHandle(spaceOp)) {
+            return index;
         }
         if (const ui32 index = spaceOp.TryAllocateHandle()) {
             return index;
@@ -301,25 +302,6 @@ TCacheItem TCacheItems<TTraits>::TryAllocateReservedItem(
         Cache_.ReleaseReservation(bytes, pages);
     }
     return cacheItem;
-}
-
-template <class TTraits>
-void TCacheItems<TTraits>::RefillSpareItem(TSpaceOperation& spaceOp) noexcept {
-    if (spaceOp.Hazard().SpareItem.load(std::memory_order_relaxed) != 0) {
-        return;
-    }
-    const ui32 index = spaceOp.TryAllocateHandle();
-    if (!index) {
-        return;
-    }
-    const auto cacheItem = Allocate(spaceOp, index);
-    if (spaceOp.TryStoreSpareItem(cacheItem)) {
-        Cache_.NotifyResourcesAvailable();
-    } else {
-        const auto state =
-            THandleState::FromRaw(spaceOp.Handles()[index].State.load(std::memory_order_relaxed));
-        DiscardCandidate(spaceOp, cacheItem, state.Kind(), 0);
-    }
 }
 
 template <class TTraits>

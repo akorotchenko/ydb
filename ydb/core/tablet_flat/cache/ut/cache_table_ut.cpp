@@ -4860,8 +4860,8 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         UNIT_ASSERT(!page);
         const ui64 spare = TCacheTestAccess::SpareItem(
             *fixture.Cache, TCacheTestAccess::HazardCount(*fixture.Cache) - 1);
-        UNIT_ASSERT(spare != 0);
-        UNIT_ASSERT_VALUES_EQUAL(TCacheTestAccess::FreeCount(*fixture.Cache), freeBefore - 2);
+        UNIT_ASSERT_VALUES_EQUAL(spare, 0);
+        UNIT_ASSERT_VALUES_EQUAL(TCacheTestAccess::FreeCount(*fixture.Cache), freeBefore - 1);
 
         TPageCacheItem pendingItem;
         TTestCachePageRef pendingPage;
@@ -4877,7 +4877,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
             TCacheTestAccess::SpareItem(
                 *fixture.Cache, TCacheTestAccess::HazardCount(*fixture.Cache) - 1),
             spare);
-        UNIT_ASSERT_VALUES_EQUAL(TCacheTestAccess::FreeCount(*fixture.Cache), freeBefore - 2);
+        UNIT_ASSERT_VALUES_EQUAL(TCacheTestAccess::FreeCount(*fixture.Cache), freeBefore - 1);
 
         UNIT_ASSERT(
             TCacheTestAccess::MakeReadyPage(
@@ -4892,7 +4892,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
             == ECacheResultStatus::Hit);
         UNIT_ASSERT(!duplicate);
         UNIT_ASSERT(hitPage.CacheItem() == inserted);
-        UNIT_ASSERT_VALUES_EQUAL(TCacheTestAccess::FreeCount(*fixture.Cache), freeBefore - 2);
+        UNIT_ASSERT_VALUES_EQUAL(TCacheTestAccess::FreeCount(*fixture.Cache), freeBefore - 1);
         hitPage.Drop();
     }
     Y_UNIT_TEST(PageFindOrInsertSubscribesAndCompletesFetch) {
@@ -5554,6 +5554,14 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         }
     }
 
+    void SeedLocalSpare(TTestCache & cache) {
+        const auto candidate =
+            AllocateCollection(cache, TCacheKey::Collection(TLogoBlobID(239, 240, 1)));
+        UNIT_ASSERT(candidate);
+        auto cacheOp = cache.BeginOperation();
+        cacheOp.RecycleCandidate(candidate.CacheItem());
+    }
+
     Y_UNIT_TEST(HandleReadinessPeekPreservesLocalSpare) {
         ui32 notifications = 0;
         TFixture fixture(5, 1);
@@ -5575,10 +5583,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         TCacheTestAccess::DiscardCandidate(*fixture.Cache, held.back());
         held.pop_back();
         UNIT_ASSERT_VALUES_EQUAL(AvailableFreeHandles(*fixture.Cache), 1);
-        {
-            auto cacheOp = fixture.Cache->BeginOperation();
-            cacheOp.RefillSpareItem();
-        }
+        SeedLocalSpare(*fixture.Cache);
         const ui64 spare = TCacheTestAccess::SpareItem(*fixture.Cache, 0);
         UNIT_ASSERT(spare);
         UNIT_ASSERT_VALUES_EQUAL(TCacheTestAccess::FreeCount(*fixture.Cache), 0);
@@ -5822,15 +5827,14 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         }
     }
 
-    void RefillWorkerSpare(TTestCache & cache, ui32 index) {
+    void SeedWorkerSpare(TTestCache & cache, ui32 index) {
         std::thread worker([&] {
             Y_ABORT_UNLESS(!HasCacheThreadIndex());
             TCacheThreadTestAccess::SetTestCache(cache, index);
             Y_DEFER {
                 TCacheThreadTestAccess::ClearTestCache();
             };
-            auto cacheOp = cache.BeginOperation();
-            cacheOp.RefillSpareItem();
+            SeedLocalSpare(cache);
         });
         worker.join();
     }
@@ -5894,7 +5898,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
 
         TFixture fixture(5, 2);
         TCacheTestAccess::ShrinkHotToMinimum(*fixture.Cache);
-        RefillWorkerSpare(*fixture.Cache, 0);
+        SeedWorkerSpare(*fixture.Cache, 0);
         const auto spare = TCacheItem::FromRaw(TCacheTestAccess::SpareItem(*fixture.Cache, 0));
         UNIT_ASSERT(!spare.IsNull());
         auto held = AllocateAvailableHandleCandidates(*fixture.Cache);
@@ -5961,7 +5965,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
 
     Y_UNIT_TEST(HandleAllocationPreservesForeignSpareWithoutPressure) {
         TFixture fixture(5, 2);
-        RefillWorkerSpare(*fixture.Cache, 0);
+        SeedWorkerSpare(*fixture.Cache, 0);
         const ui64 spare = TCacheTestAccess::SpareItem(*fixture.Cache, 0);
         UNIT_ASSERT(spare);
         const auto first =
@@ -5978,7 +5982,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         for (ui32 attempt = 0; attempt < 32; ++attempt) {
             TFixture fixture(5, 2);
             TCacheTestAccess::ShrinkHotToMinimum(*fixture.Cache);
-            RefillWorkerSpare(*fixture.Cache, 0);
+            SeedWorkerSpare(*fixture.Cache, 0);
             const auto spare = TCacheItem::FromRaw(TCacheTestAccess::SpareItem(*fixture.Cache, 0));
             UNIT_ASSERT(!spare.IsNull());
             auto held = AllocateAvailableHandleCandidates(*fixture.Cache);
@@ -6020,9 +6024,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         }
     }
 
-    void CheckSparePublication(
-        bool recycle, bool armBeforePublication, EItemKind kind = EItemKind::Collection)
-    {
+    void CheckSparePublication(bool armBeforePublication, EItemKind kind) {
         struct TObservation {
             TTestCache* Cache = nullptr;
             ui32 Notifications = 0;
@@ -6054,7 +6056,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
                 }
             }
         };
-        if (recycle) {
+        {
             auto cacheOp = fixture.Cache->BeginOperation();
             if (kind == EItemKind::Page) {
                 constexpr ui64 size = 64;
@@ -6091,14 +6093,10 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         }
         {
             auto cacheOp = fixture.Cache->BeginOperation();
-            if (recycle) {
-                cacheOp.RecycleCandidate(candidate);
-                candidate = {};
-            } else {
-                cacheOp.RefillSpareItem();
-            }
+            cacheOp.RecycleCandidate(candidate);
+            candidate = {};
         }
-        const bool refundsReservation = recycle && kind == EItemKind::Page;
+        const bool refundsReservation = kind == EItemKind::Page;
         UNIT_ASSERT_VALUES_EQUAL(
             observation.Notifications, armBeforePublication ? (refundsReservation ? 2 : 1) : 0);
         if (!armBeforePublication) {
@@ -6110,15 +6108,6 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
             fixture.Cache->AdmissionGeneration(), generation + observation.Notifications);
         UNIT_ASSERT_VALUES_EQUAL(
             observation.RearmedBeforeStore, refundsReservation && armBeforePublication);
-        const ui32 notifications = observation.Notifications;
-        const ui64 afterPublication = fixture.Cache->AdmissionGeneration();
-        fixture.Cache->ArmResourceWait();
-        {
-            auto cacheOp = fixture.Cache->BeginOperation();
-            cacheOp.RefillSpareItem();
-        }
-        UNIT_ASSERT_VALUES_EQUAL(observation.Notifications, notifications);
-        UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->AdmissionGeneration(), afterPublication);
         TCacheTestAccess::InstallHooks(*fixture.Cache, nullptr);
         fixture.Cache->DisarmResourceWait();
         UNIT_ASSERT(fixture.Cache->ReclaimSpareHandle());
@@ -6129,16 +6118,10 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->ReservedPages(), 0);
     }
 
-    Y_UNIT_TEST(SpareRefillNotifiesAfterPublication) {
-        for (bool armed : { false, true }) {
-            CheckSparePublication(false, armed);
-        }
-    }
-
     Y_UNIT_TEST(SpareRecycleNotifiesAfterPublication) {
         for (auto kind : { EItemKind::Collection, EItemKind::Page }) {
             for (bool armed : { false, true }) {
-                CheckSparePublication(true, armed, kind);
+                CheckSparePublication(armed, kind);
             }
         }
     }
@@ -6161,7 +6144,8 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
             UNIT_ASSERT(item.Index() < target.HandleCount());
             held.push_back(item);
         }
-        RefillWorkerSpare(*fixture.Cache, 0);
+        SeedLocalSpare(*fixture.Cache);
+        SeedWorkerSpare(*fixture.Cache, 0);
         const std::array spares{
             TCacheItem::FromRaw(TCacheTestAccess::SpareItem(*fixture.Cache, 0)),
             TCacheItem::FromRaw(TCacheTestAccess::SpareItem(*fixture.Cache, 1)),
@@ -10135,7 +10119,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
                 *fixture.Cache, fixture.Registry, inserted,
                 MakeCollection(id, location.BackingSize)));
         UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->Collections(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(TCacheTestAccess::FreeCount(*fixture.Cache), freeBefore - 2);
+        UNIT_ASSERT_VALUES_EQUAL(TCacheTestAccess::FreeCount(*fixture.Cache), freeBefore - 1);
         UNIT_ASSERT_VALUES_EQUAL(
             TCacheTestAccess::CollectionListHead(fixture.Registry), inserted.Index());
 
@@ -10147,7 +10131,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
             == ECacheResultStatus::Hit);
         UNIT_ASSERT(!duplicate);
         UNIT_ASSERT(hitCollection.CacheItem() == inserted);
-        UNIT_ASSERT_VALUES_EQUAL(TCacheTestAccess::FreeCount(*fixture.Cache), freeBefore - 2);
+        UNIT_ASSERT_VALUES_EQUAL(TCacheTestAccess::FreeCount(*fixture.Cache), freeBefore - 1);
         hitCollection.Drop();
     }
     Y_UNIT_TEST(FindCollectionMissAndPendingDoNotAllocate) {
@@ -13082,6 +13066,12 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         }
     }
 
+    void SeedShrinkCutSpare(TTestCache & cache, ui32 limit) {
+        SeedLocalSpare(cache);
+        const auto spare = TCacheItem::FromRaw(CurrentThreadHazard().SpareItem.load());
+        UNIT_ASSERT(!spare.IsNull() && spare.Index() >= limit);
+    }
+
     Y_UNIT_TEST(DetachedCollectionPagesRelocateBeforeShrink) {
         constexpr ui32 HazardCount = 8;
         TFixture fixture(6, HazardCount, 6);
@@ -13109,6 +13099,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         const TPageCacheItem coldSource = pages.back();
         UNIT_ASSERT_VALUES_EQUAL(hotSource.Index(), target.HandleCount());
         UNIT_ASSERT_VALUES_EQUAL(coldSource.Index(), target.HandleCount() + 1);
+        SeedShrinkCutSpare(*fixture.Cache, target.HandleCount());
 
         for (ui32 index = 0; index < 2; ++index) {
             const TPageCacheItem page = pages[index];
@@ -13160,6 +13151,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         UNIT_ASSERT(
             TCacheTestAccess::HardTransitionPhase(*fixture.Cache) == ETransitionPhase::Migrate);
         UNIT_ASSERT(fixture.Cache->RunMaintenance()); // quarantine the high worker spare
+        UNIT_ASSERT_VALUES_EQUAL(CurrentThreadHazard().SpareItem.load(), 0);
 
         TCacheGate gate;
         gate.Slots[0].Arm(ECacheHookPoint::AfterReplacingPublished, hotSource.CacheItem());
@@ -13336,6 +13328,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         UNIT_ASSERT(heldFirst.IsSticky() && heldSecond.IsSticky());
         UNIT_ASSERT_VALUES_EQUAL(firstSticky.Index(), target.HandleCount());
         UNIT_ASSERT_VALUES_EQUAL(secondSticky.Index(), target.HandleCount() + 1);
+        SeedShrinkCutSpare(*fixture.Cache, target.HandleCount());
         UNIT_ASSERT_VALUES_EQUAL(
             TCacheTestAccess::StickyPageListHead(*fixture.Cache, collection), secondSticky.Index());
         UNIT_ASSERT_VALUES_EQUAL(
@@ -13374,6 +13367,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         UNIT_ASSERT(
             TCacheTestAccess::HardTransitionPhase(*fixture.Cache) == ETransitionPhase::Migrate);
         UNIT_ASSERT(fixture.Cache->RunMaintenance()); // quarantine the high worker spare
+        UNIT_ASSERT_VALUES_EQUAL(CurrentThreadHazard().SpareItem.load(), 0);
 
         UNIT_ASSERT(
             fixture.Cache->RunMaintenance()); // detach the Sticky list and Unsticky every cut page
@@ -13489,6 +13483,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         const TPageCacheItem unheldPage = insertSticky(heldOffset + 1);
         UNIT_ASSERT_VALUES_EQUAL(heldPage.Index(), target.HandleCount());
         UNIT_ASSERT_VALUES_EQUAL(unheldPage.Index(), target.HandleCount() + 1);
+        SeedShrinkCutSpare(*fixture.Cache, target.HandleCount());
         TTestCachePageRef held;
         UNIT_ASSERT(fixture.Cache->Find(collection, heldOffset, held) == ECacheResultStatus::Hit);
         const char* heldData = held.data();
@@ -13518,6 +13513,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         UNIT_ASSERT(
             TCacheTestAccess::HardTransitionPhase(*fixture.Cache) == ETransitionPhase::Migrate);
         UNIT_ASSERT(fixture.Cache->RunMaintenance()); // quarantine the high worker spare
+        UNIT_ASSERT_VALUES_EQUAL(CurrentThreadHazard().SpareItem.load(), 0);
         UNIT_ASSERT(fixture.Cache->RunMaintenance()); // unstick both cut pages
         for (TPageCacheItem page : { heldPage, unheldPage }) {
             const THandleState state = TCacheTestAccess::HandleState(*fixture.Cache, page.Index());
