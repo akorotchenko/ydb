@@ -18,7 +18,6 @@ enum EHotLevel : ui32 {
 };
 
 inline constexpr ui32 HotLevelCount = 4;
-inline constexpr ui32 ColdSegmentCount = 4;
 
 struct TCacheTierCapacity {
     ui64 HotSlots = 0;
@@ -58,9 +57,8 @@ public:
         return HotStates_[level];
     }
 
-    Y_FORCE_INLINE TRingState& Cold(ui32 segment = 0) noexcept {
-        Y_DEBUG_ABORT_UNLESS(segment < ColdSegmentCount);
-        return ColdStates_[segment];
+    Y_FORCE_INLINE TRingState& Cold() noexcept {
+        return ColdState_;
     }
 
     ui64 ColdEntries() const noexcept {
@@ -78,7 +76,7 @@ public:
 
 private:
     std::array<TRingState, HotLevelCount> HotStates_;
-    std::array<TRingState, ColdSegmentCount> ColdStates_;
+    TRingState ColdState_;
     // Occupied physical words, including stale hints and enqueues in progress
     std::atomic<ui64> ColdEntries_{ 0 };
 };
@@ -119,27 +117,14 @@ struct TCacheTierView {
 
     Y_FORCE_INLINE TRingState::TRing MakeHotRing(EHotLevel level) const noexcept;
 
-    Y_FORCE_INLINE ui32 ColdSegments() const noexcept {
-        return static_cast<ui32>(std::min<ui64>(ColdStorage.SlotCount, ColdSegmentCount));
-    }
-
-    Y_FORCE_INLINE TRingState::TRing MakeColdRing(ui32 segment = 0) const noexcept {
-        Y_DEBUG_ABORT_UNLESS(Rings && ColdStorage.Slots && segment < ColdSegments());
-        return Rings->Cold(segment).MakeRing(ColdRingSlots(segment));
+    Y_FORCE_INLINE TRingState::TRing MakeColdRing() const noexcept {
+        Y_DEBUG_ABORT_UNLESS(Rings && ColdStorage.Slots && ColdStorage.SlotCount);
+        return Rings->Cold().MakeRing({ ColdStorage.Slots, ColdStorage.SlotCount });
     }
 
     void CopyMappings(const TCacheTierView& source) noexcept {
         HotStorage.CopyMapping(source.HotStorage);
         ColdStorage.CopyMapping(source.ColdStorage);
-    }
-
-private:
-    TRingState::TSlots ColdRingSlots(ui32 segment) const noexcept {
-        const ui64 base = ColdStorage.SlotCount / ColdSegmentCount;
-        const ui64 extra = ColdStorage.SlotCount % ColdSegmentCount;
-        const ui64 capacity = base + (segment < extra);
-        const ui64 offset = segment * base + std::min<ui64>(segment, extra);
-        return { ColdStorage.Slots + offset, capacity };
     }
 };
 

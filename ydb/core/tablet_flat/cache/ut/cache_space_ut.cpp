@@ -341,29 +341,53 @@ Y_UNIT_TEST_SUITE(TCacheHotLayoutTest) {
         for (const auto& slot : cold) {
             UNIT_ASSERT_VALUES_EQUAL(slot.load(), 0);
         }
-        const std::array<ui64, ColdSegmentCount> coldOffsets{ 0, 3, 5, 7 };
-        const std::array<ui64, ColdSegmentCount> coldSizes{ 3, 2, 2, 2 };
-        UNIT_ASSERT_VALUES_EQUAL(tier.ColdSegments(), ColdSegmentCount);
-        for (ui32 segment = 0; segment < tier.ColdSegments(); ++segment) {
-            const auto view = tier.MakeColdRing(segment);
-            UNIT_ASSERT(TCacheSpaceTestAccess::UsesState(view, cursors.Cold(segment)));
-            UNIT_ASSERT(
-                TCacheSpaceTestAccess::RingSlots(view) == cold.data() + coldOffsets[segment]);
-            UNIT_ASSERT_VALUES_EQUAL(view.Capacity(), coldSizes[segment]);
-            for (ui64 pos = 0; pos < view.Capacity(); ++pos) {
-                UNIT_ASSERT_VALUES_EQUAL(view.PutAndPop(pos + 1), 0);
-                UNIT_ASSERT_VALUES_EQUAL(cold[coldOffsets[segment] + pos].load(), pos + 1);
-            }
-            for (ui64 pos = 0; pos < view.Capacity(); ++pos) {
-                UNIT_ASSERT_VALUES_EQUAL(view.Pop(), pos + 1);
-            }
+        const auto fifo = tier.MakeColdRing();
+        UNIT_ASSERT(TCacheSpaceTestAccess::UsesState(fifo, cursors.Cold()));
+        UNIT_ASSERT(TCacheSpaceTestAccess::RingSlots(fifo) == cold.data());
+        UNIT_ASSERT_VALUES_EQUAL(fifo.Capacity(), cold.size());
+        for (ui64 pos = 0; pos < fifo.Capacity(); ++pos) {
+            UNIT_ASSERT_VALUES_EQUAL(fifo.PutCold(pos + 1), 0);
+            UNIT_ASSERT_VALUES_EQUAL(cold[pos].load(), pos + 1);
+        }
+        for (ui64 pos = 0; pos < fifo.Capacity(); ++pos) {
+            UNIT_ASSERT_VALUES_EQUAL(fifo.Pop(), pos + 1);
         }
         for (const auto& slot : hot) {
             UNIT_ASSERT_VALUES_EQUAL(slot.load(), 0);
         }
     }
 
-    Y_UNIT_TEST(SmallerColdViewFindsSurvivingSlotInNewSegment) {
+    Y_UNIT_TEST(ColdFifoInterleavesSparsePopsAndWrappedInserts) {
+        std::array<std::atomic<ui64>, 3> slots{};
+        TRingState state;
+        auto ring = state.MakeRing(slots);
+        UNIT_ASSERT_VALUES_EQUAL(ring.PutCold(1), 0);
+        UNIT_ASSERT(ring.TryPutCold(2));
+        UNIT_ASSERT_VALUES_EQUAL(ring.Pop(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(ring.PutCold(3), 0);
+        UNIT_ASSERT_VALUES_EQUAL(ring.PutCold(4), 0);
+        UNIT_ASSERT(!ring.TryPutCold(5));
+        UNIT_ASSERT_VALUES_EQUAL(ring.PutCold(5), 2);
+        for (ui64 token : { 3, 4, 5 }) {
+            UNIT_ASSERT_VALUES_EQUAL(ring.Pop(), token);
+        }
+    }
+
+    Y_UNIT_TEST(FailedColdInsertPreservesTheOldestVictim) {
+        std::array<std::atomic<ui64>, 5> slots{};
+        TRingState state;
+        auto ring = state.MakeRing(slots);
+        for (ui64 token = 1; token <= 5; ++token) {
+            UNIT_ASSERT(ring.TryPutCold(token));
+        }
+        UNIT_ASSERT(!ring.TryPutCold(6));
+        UNIT_ASSERT_VALUES_EQUAL(ring.PutCold(6), 1);
+        for (ui64 token = 2; token <= 6; ++token) {
+            UNIT_ASSERT_VALUES_EQUAL(ring.Pop(), token);
+        }
+    }
+
+    Y_UNIT_TEST(SmallerColdViewKeepsTheSurvivingPrefix) {
         std::array<std::atomic<ui64>, 9> cold{};
         TCacheTierRings cursors;
         const TCacheTierView before{ &cursors, {}, { cold.data(), sizeof(cold), cold.size() } };
@@ -371,10 +395,12 @@ Y_UNIT_TEST_SUITE(TCacheHotLayoutTest) {
         after.ColdStorage.SlotCount = 7;
 
         for (ui64 token : { 11, 22, 33 }) {
-            UNIT_ASSERT_VALUES_EQUAL(before.MakeColdRing(0).PutAndPop(token), 0);
+            UNIT_ASSERT_VALUES_EQUAL(before.MakeColdRing().PutCold(token), 0);
         }
         UNIT_ASSERT_VALUES_EQUAL(cold[2].load(), 33);
-        UNIT_ASSERT_VALUES_EQUAL(after.MakeColdRing(1).Pop(), 33);
+        for (ui64 token : { 11, 22, 33 }) {
+            UNIT_ASSERT_VALUES_EQUAL(after.MakeColdRing().Pop(), token);
+        }
     }
 
     Y_UNIT_TEST(SmallLayoutsCoverTheTierExactly) {
@@ -518,11 +544,12 @@ Y_UNIT_TEST_SUITE(TCacheHotLayoutTest) {
                 { hot.data(), sizeof(hot), hotSize },
                 { cold.data(), sizeof(cold), cold.size() },
             };
-            const auto check = [](TRingState::TRing ring) {
+            const auto check = [](TRingState::TRing ring, bool cold) {
                 const ui64 writes = 2 * ring.Capacity() + 3;
                 for (ui64 pos = 0; pos < writes; ++pos) {
                     const ui64 expected = pos < ring.Capacity() ? 0 : pos - ring.Capacity() + 1;
-                    UNIT_ASSERT_VALUES_EQUAL(ring.PutAndPop(pos + 1), expected);
+                    const auto previous = cold ? ring.PutCold(pos + 1) : ring.PutAndPop(pos + 1);
+                    UNIT_ASSERT_VALUES_EQUAL(previous, expected);
                     UNIT_ASSERT_VALUES_EQUAL(
                         TCacheSpaceTestAccess::RingSlots(ring)[pos % ring.Capacity()].load(),
                         pos + 1);
@@ -533,11 +560,9 @@ Y_UNIT_TEST_SUITE(TCacheHotLayoutTest) {
                 UNIT_ASSERT_VALUES_EQUAL(ring.Pop(), 0);
             };
             for (auto level : { EHotLevel::L0, EHotLevel::L1, EHotLevel::L2, EHotLevel::L3 }) {
-                check(tier.MakeHotRing(level));
+                check(tier.MakeHotRing(level), false);
             }
-            for (ui32 segment = 0; segment < tier.ColdSegments(); ++segment) {
-                check(tier.MakeColdRing(segment));
-            }
+            check(tier.MakeColdRing(), true);
         }
     }
 
@@ -618,11 +643,8 @@ Y_UNIT_TEST_SUITE(TCacheTierStorageTest) {
             view.Tiers[ECacheTier::Regular].Rings != view.Tiers[ECacheTier::InMemory].Rings);
         for (auto tier : { ECacheTier::Regular, ECacheTier::InMemory }) {
             const auto& actual = view.Tiers[tier];
-            ui64 coldSlots = 0;
-            for (ui32 segment = 0; segment < actual.ColdSegments(); ++segment) {
-                coldSlots += actual.MakeColdRing(segment).Capacity();
-            }
-            UNIT_ASSERT_VALUES_EQUAL(coldSlots, logical.Tiers[tier].ColdSlots);
+            UNIT_ASSERT_VALUES_EQUAL(
+                actual.MakeColdRing().Capacity(), logical.Tiers[tier].ColdSlots);
         }
     }
 
@@ -2036,9 +2058,9 @@ Y_UNIT_TEST_SUITE(TCacheSpaceTest) {
         UNIT_ASSERT_VALUES_EQUAL(ring.Capacity(), capacity.Tiers[ECacheTier::InMemory].ColdSlots);
 
         for (ui64 word = 1; word <= ring.Capacity(); ++word) {
-            UNIT_ASSERT_VALUES_EQUAL(ring.PutAndPop(word), 0);
+            UNIT_ASSERT_VALUES_EQUAL(ring.PutCold(word), 0);
         }
-        UNIT_ASSERT_VALUES_EQUAL(ring.PutAndPop(ring.Capacity() + 1), 1);
+        UNIT_ASSERT_VALUES_EQUAL(ring.PutCold(ring.Capacity() + 1), 1);
         UNIT_ASSERT_VALUES_EQUAL(ring.Pop(), 2);
     }
 

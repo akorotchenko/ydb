@@ -516,7 +516,7 @@ public:
             auto& tier = spaceOp.View().Tiers[ECacheTier::InMemory];
             tier.Rings->AddColdEntry();
             const auto displaced = TColdCacheItem::FromRaw(
-                tier.MakeColdRing().PutAndPop(TColdCacheItem::Make(version, page.Index()).Raw()));
+                tier.MakeColdRing().PutCold(TColdCacheItem::Make(version, page.Index()).Raw()));
             if (!displaced.IsNull()) {
                 tier.Rings->RemoveColdEntry();
             }
@@ -14527,7 +14527,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         UNIT_ASSERT_VALUES_EQUAL(fixture.Cache->RetainedBytes(), 20 * fixture.PageBytes);
     }
 
-    Y_UNIT_TEST(ColdSegmentsPassDisplacedPagesForwardAndReclaimBackward) {
+    Y_UNIT_TEST(ColdFifoEvictsOldestOnOverflowAndReclaimsInOrder) {
         TColdPoolFixture fixture;
         auto& cache = *fixture.Cache;
         std::array<std::atomic<ui64>, 5> slots{};
@@ -14553,11 +14553,6 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
             const ui64 occupied = Min<ui64>(offset + 1, slots.size());
             UNIT_ASSERT_VALUES_EQUAL(rings.ColdEntries(), occupied);
             UNIT_ASSERT_VALUES_EQUAL(CountIf(slots, isEmpty), slots.size() - occupied);
-            if (offset == 1) {
-                const auto first = tier.MakeColdRing();
-                const auto* begin = TCacheTestAccess::RingSlots(first);
-                UNIT_ASSERT_VALUES_EQUAL(CountIf(begin, begin + first.Capacity(), isEmpty), 0);
-            }
         }
 
         UNIT_ASSERT(TCacheTestAccess::HandleState(cache, tickets.front().Index()).IsFree());

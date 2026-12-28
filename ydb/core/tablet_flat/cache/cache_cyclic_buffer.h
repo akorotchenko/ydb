@@ -52,6 +52,22 @@ public:
         return SlotAt(slots, position);
     }
 
+    // Holes and concurrent exchanges make FIFO order approximate. A failed probe must not
+    // skip the next victim, and a successful probe must not advance a concurrent writer's tail.
+    Y_FORCE_INLINE bool TryPutCold(TSlots slots, TRingItem item) noexcept {
+        Y_DEBUG_ABORT_UNLESS(slots.data() && !slots.empty() && item);
+        ui64 position = Tail_.Value.load(std::memory_order_relaxed);
+        TRingItem empty = 0;
+        if (!SlotAt(slots, position)->compare_exchange_strong(
+                empty, item, std::memory_order_acq_rel, std::memory_order_relaxed))
+        {
+            return false;
+        }
+        const ui64 next = position + 1;
+        Tail_.Value.compare_exchange_strong(position, next, std::memory_order_relaxed);
+        return true;
+    }
+
     Y_FORCE_INLINE TRingExchangeResult PopExchange(TSlots slots) noexcept {
         return PopExchange(slots, [] {
         });
@@ -118,6 +134,20 @@ public:
             const auto result = PutAndPopWithHook(item, [] {
             });
             return result.Previous;
+        }
+
+        // A sparse Cold FIFO advances its head only when a push displaces an entry
+        Y_FORCE_INLINE TRingItem PutCold(TRingItem item) const noexcept {
+            const auto result = Backing_.Cursors.PutAndPopExchange<false>(Slots_, item, [] {
+            });
+            if (Y_UNLIKELY(result.Previous)) {
+                Backing_.Cursors.SelectPopSlot(Slots_);
+            }
+            return result.Previous;
+        }
+
+        Y_FORCE_INLINE bool TryPutCold(TRingItem item) const noexcept {
+            return Backing_.Cursors.TryPutCold(Slots_, item);
         }
 
         Y_FORCE_INLINE TRingItem Pop() const noexcept {

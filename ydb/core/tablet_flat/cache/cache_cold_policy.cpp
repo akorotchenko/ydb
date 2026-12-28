@@ -70,24 +70,16 @@ void TCacheColdPolicy<TTraits>::Enqueue(
     const TCacheTierView& tier,
     TColdCacheItem coldItem) noexcept
 {
-    const ui32 segments = tier.ColdSegments();
-    const auto incoming = coldItem;
     tier.Rings->AddColdEntry();
     Cache_.InvokeHook(ECacheHookPoint::BeforeColdExchange, TCacheItem::FromRaw(coldItem.Raw()));
-    for (ui32 segment = 0; segment < segments; ++segment) {
-        const auto displaced =
-            TColdCacheItem::FromRaw(tier.MakeColdRing(segment).PutAndPop(coldItem.Raw()));
-        if (displaced.IsNull()) {
-            return;
-        }
-        if (displaced == coldItem || displaced == incoming) {
-            tier.Rings->RemoveColdEntry();
-            return;
-        }
-        coldItem = displaced;
+    const auto displaced = TColdCacheItem::FromRaw(tier.MakeColdRing().PutCold(coldItem.Raw()));
+    if (displaced.IsNull()) {
+        return;
     }
     tier.Rings->RemoveColdEntry();
-    Cache_.Eviction_.EraseCold(spaceOp, coldItem, tier.Id);
+    if (displaced != coldItem) {
+        Cache_.Eviction_.EraseCold(spaceOp, displaced, tier.Id);
+    }
 }
 
 template <class TTraits>
@@ -95,26 +87,19 @@ bool TCacheColdPolicy<TTraits>::Reclaim(
     TSpaceOperation& spaceOp,
     const TCacheTierView& tier) noexcept
 {
-    const ui32 segments = tier.ColdSegments();
-    if (segments == 0) {
+    if (!tier.ColdStorage.SlotCount) {
         return false;
     }
-    const ui64 rounds = tier.MakeColdRing().Capacity();
-    for (ui64 round = 0; round < rounds; ++round) {
-        for (ui32 segment = segments; segment > 0; --segment) {
-            if (tier.Rings->ColdEntries() == 0) {
-                return false;
-            }
-            const auto cold = tier.MakeColdRing(segment - 1);
-            if (round >= cold.Capacity()) {
-                continue;
-            }
-            Cache_.InvokeHook(ECacheHookPoint::BeforeColdRingPop, TCacheItem{});
-            if (const ui64 raw = cold.Pop()) {
-                tier.Rings->RemoveColdEntry();
-                if (Cache_.Eviction_.EraseCold(spaceOp, TColdCacheItem::FromRaw(raw), tier.Id)) {
-                    return true;
-                }
+    const auto cold = tier.MakeColdRing();
+    for (ui64 step = 0; step < cold.Capacity(); ++step) {
+        if (!tier.Rings->ColdEntries()) {
+            return false;
+        }
+        Cache_.InvokeHook(ECacheHookPoint::BeforeColdRingPop, TCacheItem{});
+        if (const ui64 raw = cold.Pop()) {
+            tier.Rings->RemoveColdEntry();
+            if (Cache_.Eviction_.EraseCold(spaceOp, TColdCacheItem::FromRaw(raw), tier.Id)) {
+                return true;
             }
         }
     }

@@ -248,10 +248,8 @@ void TCacheEviction<TTraits>::PutInInMemory(
         if (moved.IsCold()) {
             const ui64 token = TColdCacheItem::Make(coldEpoch, item.Index()).Raw();
             inMemory.Rings->AddColdEntry();
-            for (ui32 segment = 0; segment < inMemory.ColdSegments(); ++segment) {
-                if (inMemory.MakeColdRing(segment).TryPut(token)) {
-                    return;
-                }
+            if (inMemory.ColdStorage.SlotCount && inMemory.MakeColdRing().TryPutCold(token)) {
+                return;
             }
             inMemory.Rings->RemoveColdEntry();
         } else if (auto* slot = inMemory.MakeHotRing(EHotLevel::L1).TryPut(item.Raw())) {

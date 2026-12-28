@@ -7,7 +7,7 @@ namespace NKikimr::NSharedCache {
 
 class TSpaceOperation;
 
-// One tier's segmented Cold queues; the coordinator owns eligibility and payload erasure
+// One tier's Cold FIFO; the coordinator owns eligibility and payload erasure
 template <class TTraits>
 class TCacheColdPolicy {
 public:
