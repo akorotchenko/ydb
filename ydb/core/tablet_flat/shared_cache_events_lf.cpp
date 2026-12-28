@@ -390,6 +390,12 @@ void TPageRequestSlot::Complete(
         publication);
 }
 
+void TPageRequestSlot::CompleteReady(TCachePageRef page, ui32* published) const noexcept {
+    Owner->Complete(
+        static_cast<ui32>(this - Owner->Slots_.Get()), std::move(page), EPageFetchCompletion::Ready,
+        published);
+}
+
 void TPageRequestSlot::FinishPublished(ui32 count) const noexcept {
     if (count) {
         Owner->Apply(Owner->FinishPage({}, count));

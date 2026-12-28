@@ -1,6 +1,7 @@
 #pragma once
 
 #include <ydb/core/tablet_flat/defs.h>
+#include "cache_fwd.h"
 #include "cache_budget.h"
 #include "cache_accounting.h"
 #include <ydb/core/tablet_flat/flat_sausage_gut.h>
@@ -657,6 +658,7 @@ struct TPageRequestSlot {
         TPageCacheItem page,
         EPageFetchCompletion status,
         TPagePublication* publication = nullptr) const noexcept;
+    void CompleteReady(TCachePageRef page, ui32* published) const noexcept;
     void FinishPublished(ui32 count) const noexcept;
 };
 

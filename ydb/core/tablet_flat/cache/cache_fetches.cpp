@@ -331,7 +331,9 @@ void TCachePageFetches<TTraits>::FinishReady(
     Cache_.InvokeHook(ECacheHookPoint::BeforeReadyWaiters, page);
     auto* count = publication ? publication->Published : nullptr;
     const ui32 before = count ? *count : 0;
-    if (primary) {
+    // A sole demand requester can take the producer reference after reconciliation
+    const bool transfer = std::is_same_v<TTraits, TProdTraits> && primary && !waiters && !preload;
+    if (primary && !transfer) {
         primary->Complete(
             &spaceOp, TPageCacheItem::FromValidated(page), EPageFetchCompletion::Ready,
             publication);
@@ -344,6 +346,12 @@ void TCachePageFetches<TTraits>::FinishReady(
     Cache_.InvokeHook(ECacheHookPoint::BeforeReadyReconcile, finalizerRef.CacheItem());
     auto eviction = Cache_.Eviction_.BindOperation(spaceOp);
     eviction.ReconcileAfterReady(finalizerRef.Get(), preload);
+    if constexpr (std::is_same_v<TTraits, TProdTraits>) {
+        if (transfer) {
+            auto cacheOp = Cache_.BindOperation(spaceOp);
+            primary->CompleteReady(cacheOp.BuildPageRef(finalizerRef.Take()), count);
+        }
+    }
     // CompleteFetch flushes successful inline publications together
     if (!count || *count == before) {
         Cache_.NotifyResourcesAvailable();
