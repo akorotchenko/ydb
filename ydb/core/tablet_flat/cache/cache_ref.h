@@ -302,6 +302,21 @@ public:
         });
     }
 
+    Y_FORCE_INLINE const NActors::TSharedData& GetData(
+        const TCacheImpl<TTraits>& cache,
+        bool& sticky) const& noexcept
+    {
+        return Borrow().WithHandle(
+            cache, [&](const THandle& handle) -> const NActors::TSharedData& {
+                const auto state =
+                    THandleState::FromRaw(handle.State.load(std::memory_order_acquire));
+                sticky = state.IsReplacing() || state.IsReplaced() ? cache.IsPageSticky(CacheItem())
+                                                                   : state.IsSticky();
+                return handle.Payload.Page;
+            });
+    }
+
+    const NActors::TSharedData& GetData(const TCacheImpl<TTraits>&, bool&) const&& = delete;
     const NActors::TSharedData& GetData() const&& = delete;
     const NActors::TSharedData& GetData(const TCacheImpl<TTraits>&) const&& = delete;
 

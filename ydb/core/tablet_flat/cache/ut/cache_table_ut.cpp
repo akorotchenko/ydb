@@ -2315,6 +2315,26 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         }
     }
 
+    Y_UNIT_TEST(PinnedDataTracksStickyModeAfterRelocation) {
+        TFixture fixture;
+        auto& cache = *fixture.Cache;
+        const auto collection = CreateModeCollection(
+            cache, fixture.Registry, TLogoBlobID(111, 112, 165), ECacheMode::Regular);
+        TTestCachePageRef held;
+        const auto page = InsertOwnedSizedPage(cache, collection, 1, 64, 'p', held);
+        bool sticky = true;
+        const auto& data = held.GetData(cache, sticky);
+        UNIT_ASSERT(!sticky && data.size() == 64);
+        UNIT_ASSERT(TCacheTestAccess::RelocatePage(cache, page));
+        UNIT_ASSERT(cache.SetCollectionPagesCacheMode(collection, ECacheMode::Sticky));
+        TTestCachePageRef replacement;
+        UNIT_ASSERT(cache.Find(collection, 1, replacement) == ECacheResultStatus::Hit);
+        UNIT_ASSERT(replacement.CacheItem() != page);
+        UNIT_ASSERT(TCacheTestAccess::MakePageSticky(cache, replacement.CacheItem()));
+        UNIT_ASSERT(&held.GetData(cache, sticky) == &data);
+        UNIT_ASSERT(sticky && held.IsSticky(cache));
+    }
+
     Y_UNIT_TEST(ShrinkWaiterSurvivesDemotionAndRelocation) {
         for (bool relocate : { false, true }) {
             TFixture fixture;
@@ -3266,9 +3286,21 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         });
         gate.Slots[0].Wait();
 
+        auto checkReleased = [&](TPageCacheItem page, ui32 worker) {
+            const auto state = TCacheTestAccess::HandleState(cache, page.Index());
+            UNIT_ASSERT_VALUES_EQUAL(state.Version(), AdvanceItemVersion(page.Version()));
+            UNIT_ASSERT(!state.Refs() && !state.HasPageAttachment());
+            if (state.IsBegin()) {
+                const auto spare = TCacheItem::FromRaw(TCacheTestAccess::SpareItem(cache, worker));
+                UNIT_ASSERT_VALUES_EQUAL(spare.Index(), page.Index());
+                UNIT_ASSERT(spare.Matches(state));
+            } else {
+                UNIT_ASSERT(state.IsFree());
+            }
+        };
         UNIT_ASSERT(TCacheTestAccess::RetirePageResult(cache, source));
         sourceOwner.Drop();
-        UNIT_ASSERT(TCacheTestAccess::HandleState(cache, source.Index()).IsFree());
+        checkReleased(source, TCacheTestAccess::HazardCount(cache) - 1);
         UNIT_ASSERT(TCacheTestAccess::BucketHead(cache, bucket) == target.CacheItem());
         UNIT_ASSERT_VALUES_EQUAL(AvailableFreeHandles(cache), 1);
         replacement = AllocatePage(cache, replacementKey, 16);
@@ -3280,7 +3312,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         pausedReader.Join();
 
         if (reader == EReusedPredecessorReader::Erase) {
-            UNIT_ASSERT(TCacheTestAccess::HandleState(cache, target.Index()).IsFree());
+            checkReleased(target, 0);
             UNIT_ASSERT(TCacheTestAccess::BucketHead(cache, bucket).IsNull());
             UNIT_ASSERT(FindPage(cache, targetKey).Status == ECacheResultStatus::Miss);
         } else {
@@ -5813,6 +5845,43 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
             held.push_back(item);
         }
         return held;
+    }
+
+    Y_UNIT_TEST(RetiredPageSuppliesWorkerSpareOnlyUnderHandlePressure) {
+        for (bool pressure : { false, true }) {
+            TFixture fixture;
+            auto& cache = *fixture.Cache;
+            const auto collection = CreateModeCollection(
+                cache, fixture.Registry, TLogoBlobID(111, 112, 166), ECacheMode::Regular);
+            TTestCachePageRef held;
+            const auto page = InsertOwnedSizedPage(cache, collection, 1, 64, 'p', held);
+            UNIT_ASSERT(TCacheTestAccess::EvictFromHot(cache, page));
+            TVector<TCollectionCacheItem> candidates;
+            Y_DEFER {
+                for (const auto candidate : candidates) {
+                    TCacheTestAccess::DiscardCandidate(cache, candidate);
+                }
+            };
+            if (pressure) {
+                candidates = AllocateAvailableHandleCandidates(cache);
+            }
+            const auto initialSpare = CurrentThreadHazard().SpareItem.load();
+            held.Drop();
+            UNIT_ASSERT(cache.ReclaimCold());
+            auto op = cache.BeginOperation();
+            const auto spare = TCacheItem::FromRaw(op.SpaceOperation().Hazard().SpareItem.load());
+            if (pressure) {
+                UNIT_ASSERT_VALUES_EQUAL(spare.Index(), page.Index());
+                UNIT_ASSERT_VALUES_EQUAL(spare.Version(), AdvanceItemVersion(page.Version()));
+                const auto state = TCacheTestAccess::HandleState(cache, spare.Index());
+                UNIT_ASSERT(spare.Matches(state) && state.IsBegin() && !state.Refs());
+                UNIT_ASSERT_VALUES_EQUAL(op.TryAllocateHandle(), page.Index());
+                op.DiscardCandidate(spare, EItemKind::Page, 0);
+            } else {
+                UNIT_ASSERT_VALUES_EQUAL(spare.Raw(), initialSpare);
+                UNIT_ASSERT(TCacheTestAccess::HandleState(cache, page.Index()).IsFree());
+            }
+        }
     }
 
     void CheckForeignSpareRecovery(bool controller) {

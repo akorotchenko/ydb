@@ -122,9 +122,7 @@ namespace NTabletFlatExecutor {
                 const auto status = cacheOp.FindOrInsertPage(
                     *pageCollection, offset, pageHash, resolve, page, fetch, pending);
                 if (status != NSharedCache::ECacheResultStatus::Hit) {
-                    const auto location = fetch ? fetch.Location()
-                        : pending ? Cache.PendingLocation(pending)
-                                  : resolve();
+                    const auto location = pending ? Cache.PendingLocation(pending) : resolve();
                     if (group) {
                         group->Offsets.emplace_direct(offsetCtx, offset);
                     } else {
@@ -152,10 +150,11 @@ namespace NTabletFlatExecutor {
             const auto pinned =
                 pinnedPages.emplace_direct(insertCtx, offset, std::move(sharedBody));
             const auto& page = pinned->second;
-            const auto& data = page.GetData(Cache);
+            bool sticky;
+            const auto& data = page.GetData(Cache, sticky);
 
             env.Stats.NewlyPinnedPages++;
-            if (!page.IsSticky(Cache)) {
+            if (!sticky) {
                 env.Stats.NewlyPinnedBytes += data.size();
             }
             return &data;

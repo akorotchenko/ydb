@@ -142,6 +142,7 @@ private:
     TCollection* ReleaseTombstone(TSpaceOperation& spaceOp, TCacheItem cacheItem) noexcept;
 
     // Allocation
+    ui32 TakeSpareHandle(TSpaceOperation& spaceOp) noexcept;
     ui32 TryAllocateAvailableHandle(TSpaceOperation& spaceOp) noexcept;
     ui32 TryAllocateHandle(TSpaceOperation& spaceOp) noexcept;
     TCacheItem Allocate(TSpaceOperation& spaceOp, ui32 index) noexcept;

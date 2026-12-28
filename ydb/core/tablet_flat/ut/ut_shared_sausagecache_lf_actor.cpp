@@ -2532,6 +2532,44 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
             hit, fetch, pending);
     }
 
+    Y_UNIT_TEST(InlineBatchDefersResourceWakeUntilFlush) {
+        TSharedPageCacheMock sharedCache;
+        auto& cache = TCache::Get();
+        auto collection = NTable::NTest::AdmitCollection(cache, sharedCache.Collection1);
+        auto completion = MakeIntrusive<TPageRequestCompletion>(TPageRequestCompletionParams{
+            .ActorSystem = sharedCache.Runtime.GetActorSystem(0),
+            .ReplyTo = sharedCache.Sender1,
+            .PageCollection = sharedCache.Collection1,
+            .Pages = { _P(0), _P(1) },
+            .Cookie = 1,
+        });
+        TVector<TPageFetch> pages(2);
+        TCacheItemRef pending;
+        for (ui32 i = 0; i < 2; ++i) {
+            UNIT_ASSERT(
+                AdmitTransactionPage(collection, _P(i), pages[i], pending)
+                == ECacheResultStatus::Inserted);
+        }
+        UNIT_ASSERT(cache.TryReserveFetchBatch(pages));
+        TPageFetchBatch batch(std::move(pages), &completion->Slot(0));
+        ui32 published = 0;
+        {
+            auto op = cache.BeginOperation();
+            const ui64 generation = cache.AdmissionGeneration();
+            cache.ArmResourceWait();
+            for (ui32 i = 0; i < 2; ++i) {
+                UNIT_ASSERT(batch.MakeReady(
+                    op, i, TSharedData::Copy(TString(10, 'x')), nullptr, &published));
+                UNIT_ASSERT_VALUES_EQUAL(published, i + 1);
+                UNIT_ASSERT_VALUES_EQUAL(cache.AdmissionGeneration(), generation);
+            }
+            op.Fetches().NotifyResourcesAvailable();
+            UNIT_ASSERT_VALUES_EQUAL(cache.AdmissionGeneration(), generation + 1);
+        }
+        batch.FinishBatch(published);
+        sharedCache.CheckResults({ TFetch{ 1, sharedCache.Collection1, { _P(0), _P(1) } } });
+    }
+
     Y_UNIT_TEST(ImmediateBatchSharesOneOwnerAndDropsOnlyUnconsumedPages) {
         TSharedPageCacheMock sharedCache;
         auto& cache = TCache::Get();

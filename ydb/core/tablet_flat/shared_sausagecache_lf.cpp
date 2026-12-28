@@ -2680,6 +2680,10 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
                 failed = true;
                 pages.FailReady(cacheOp, index);
             }
+            // Publish all ready pages to future probes and wake waiters armed during the loop
+            if (published) {
+                cacheOp.Fetches().NotifyResourcesAvailable();
+            }
         }
 
         pages.FinishBatch(published);

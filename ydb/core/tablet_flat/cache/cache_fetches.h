@@ -150,6 +150,10 @@ public:
         Cache_.Fetches_.Release(owner, fetch);
     }
 
+    Y_FORCE_INLINE void NotifyResourcesAvailable() noexcept {
+        Cache_.NotifyResourcesAvailable();
+    }
+
     Y_FORCE_INLINE std::optional<ui64> TryReserveBatch(
         TArrayRef<TPageFetchImpl<TTraits>> pages,
         bool readAhead = false) noexcept

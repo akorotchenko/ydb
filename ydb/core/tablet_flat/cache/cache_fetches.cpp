@@ -329,6 +329,8 @@ void TCachePageFetches<TTraits>::FinishReady(
         Cache_.MakeReadyState(spaceOp, page, EHandleState::Hot, owner, &inMemory, &pending);
     }
     Cache_.InvokeHook(ECacheHookPoint::BeforeReadyWaiters, page);
+    auto* count = publication ? publication->Published : nullptr;
+    const ui32 before = count ? *count : 0;
     if (primary) {
         primary->Complete(
             &spaceOp, TPageCacheItem::FromValidated(page), EPageFetchCompletion::Ready,
@@ -342,7 +344,10 @@ void TCachePageFetches<TTraits>::FinishReady(
     Cache_.InvokeHook(ECacheHookPoint::BeforeReadyReconcile, finalizerRef.CacheItem());
     auto eviction = Cache_.Eviction_.BindOperation(spaceOp);
     eviction.ReconcileAfterReady(finalizerRef.Get(), preload);
-    Cache_.NotifyResourcesAvailable();
+    // CompleteFetch flushes successful inline publications together
+    if (!count || *count == before) {
+        Cache_.NotifyResourcesAvailable();
+    }
 }
 
 template <class TTraits>

@@ -160,7 +160,24 @@ TCollection* TCacheItems<TTraits>::ReleaseTombstone(
                 || !handle.Payload.Collection.Value
                 || handle.Payload.Collection.Value->PageReferences.load(std::memory_order_acquire)
                     == 0);
+            const bool readyPage =
+                owner && handle.Payload.Page.data() && !expected.HasShrinkWaiter();
             DeletePayload(handle, expected.Kind(), expected.State(), owner);
+            // The payload destructor may reenter the cache or change the active view
+            if (readyPage
+                && !spaceOp.AvailableHandleCount()
+                && cacheItem.Index() < spaceOp.AllocationLimit()
+                && spaceOp.EntryGeneration() == Cache_.Space_->CurrentSpaceState().Generation()
+                && !spaceOp.Hazard().SpareItem.load(std::memory_order_relaxed))
+            {
+                handle.State.store(
+                    desired.WithState(EHandleState::Begin).Raw(), std::memory_order_release);
+                if (spaceOp.TryStoreSpareItem(Allocate(spaceOp, cacheItem.Index()))) {
+                    Cache_.NotifyResourcesAvailable();
+                    return owner;
+                }
+                handle.State.store(desired.Raw(), std::memory_order_release);
+            }
             Y_ABORT_UNLESS(spaceOp.ReturnFreeHandle(cacheItem.Index(), nextVersion));
             Cache_.NotifyResourcesAvailable();
             if (expected.IsCollectionKind()) {
@@ -173,7 +190,7 @@ TCollection* TCacheItems<TTraits>::ReleaseTombstone(
 }
 
 template <class TTraits>
-ui32 TCacheItems<TTraits>::TryAllocateAvailableHandle(TSpaceOperation& spaceOp) noexcept {
+ui32 TCacheItems<TTraits>::TakeSpareHandle(TSpaceOperation& spaceOp) noexcept {
     const TCacheItem spare =
         TCacheItem::FromRaw(spaceOp.Hazard().SpareItem.exchange(0, std::memory_order_relaxed));
     if (!spare.IsNull()) {
@@ -185,7 +202,20 @@ ui32 TCacheItems<TTraits>::TryAllocateAvailableHandle(TSpaceOperation& spaceOp) 
         const THandleState state =
             THandleState::FromRaw(handle.State.load(std::memory_order_acquire));
         Y_ABORT_UNLESS(spare.Matches(state) && state.IsBegin() && state.Refs() == 0);
-        return spare.Index();
+        if (spare.Index() < spaceOp.AllocationLimit()
+            && spaceOp.EntryGeneration() == Cache_.Space_->CurrentSpaceState().Generation())
+        {
+            return spare.Index();
+        }
+        DiscardCandidate(spaceOp, spare, state.Kind(), 0);
+    }
+    return 0;
+}
+
+template <class TTraits>
+ui32 TCacheItems<TTraits>::TryAllocateAvailableHandle(TSpaceOperation& spaceOp) noexcept {
+    if (const ui32 index = TakeSpareHandle(spaceOp)) {
+        return index;
     }
     if (const ui32 index = spaceOp.TryAllocateHandle()) {
         return index;
@@ -216,6 +246,11 @@ ui32 TCacheItems<TTraits>::TryAllocateHandle(TSpaceOperation& spaceOp) noexcept 
             progress = evictionOp.ReclaimCold()
                 || evictionOp.ReclaimCold(ECacheTier::InMemory)
                 || progress;
+        }
+        if (spaceOp.Hazard().SpareItem.load(std::memory_order_relaxed)) {
+            if (const ui32 index = TakeSpareHandle(spaceOp)) {
+                return index;
+            }
         }
         if (const ui32 index = spaceOp.TryAllocateHandle()) {
             return index;
@@ -277,16 +312,12 @@ void TCacheItems<TTraits>::RefillSpareItem(TSpaceOperation& spaceOp) noexcept {
     if (!index) {
         return;
     }
-    THandle& handle = spaceOp.Handles()[index];
-    const THandleState state = THandleState::FromRaw(handle.State.load(std::memory_order_relaxed));
-    // A recycled free handle may retain a destroyed buffer's union bits. Begin also represents
-    // these uninitialized spares, so pending-page cleanup must see a blank fetch payload.
-    handle.Key0.store(0, std::memory_order_release);
-    handle.Payload.ResetPending();
-    const TCacheItem cacheItem = TCacheItem::Make(state.Version(), index);
+    const auto cacheItem = Allocate(spaceOp, index);
     if (spaceOp.TryStoreSpareItem(cacheItem)) {
         Cache_.NotifyResourcesAvailable();
     } else {
+        const auto state =
+            THandleState::FromRaw(spaceOp.Handles()[index].State.load(std::memory_order_relaxed));
         DiscardCandidate(spaceOp, cacheItem, state.Kind(), 0);
     }
 }
