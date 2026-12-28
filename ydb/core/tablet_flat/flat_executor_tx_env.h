@@ -104,6 +104,9 @@ namespace NTabletFlatExecutor {
             const ui32 pageHash = hash ? *hash : HashPageKey(item, static_cast<ui64>(offset));
             auto sharedBody = OpBatch_->ProcessPage([&](auto& cacheOp) {
                 NSharedCache::TCachePageRef page;
+                if (hash && OpBatch_->TryGetPrefetchedPage(*pageCollection, offset, page)) {
+                    return page;
+                }
                 NSharedCache::TPageFetch fetch;
                 NSharedCache::TCacheItemRef pending;
                 std::optional<NTable::NPage::TPageLocation> resolved;

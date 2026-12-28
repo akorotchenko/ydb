@@ -8341,6 +8341,75 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         CheckLazyPageInsertion(ELazyFollower::DuringPublication);
     }
 
+    Y_UNIT_TEST(PrefetchedPageUsesThePreviousHandleAndValidatesItsKey) {
+        TPageAttachmentFixture fixture;
+        auto& cache = *fixture.Cache;
+        auto& collection = fixture.Owner.GetCollection(cache);
+        const auto mask = TCacheTestAccess::CurrentSpaceState(*fixture.Space).BucketMask();
+        const auto key = ReviewKeyForBucket(
+            fixture.Item, mask, (TCacheKey::Collection(collection.Id()).Hash() + 1) & mask, 1000);
+        const auto page = InsertReadyPage(cache, key);
+        const auto location = MakePageLocation(key.Word(1));
+        const TLogoBlobID id(321, 322, 1);
+        TCollectionCacheItem other;
+        TTestCacheCollectionRef otherOwner;
+        UNIT_ASSERT(
+            cache.FindOrInsert({ .Id = id }, other, otherOwner) == ECacheResultStatus::Inserted);
+        UNIT_ASSERT(cache.MakeReady(other, MakeCollection(id), otherOwner));
+        auto batch = cache.BeginOpBatch();
+        batch.PrefetchHandleAndBucket(key.Hash(), std::nullopt);
+        TTestCachePageRef hit;
+        UNIT_ASSERT(!batch.TryGetPrefetchedPage(collection, location.Offset, hit));
+        batch.PrefetchHandleAndBucket(std::nullopt, std::nullopt);
+        UNIT_ASSERT(!batch.TryGetPrefetchedPage(collection, MakePageLocation(0).Offset, hit));
+        UNIT_ASSERT(
+            !batch.TryGetPrefetchedPage(otherOwner.GetCollection(cache), location.Offset, hit));
+        UNIT_ASSERT(batch.TryGetPrefetchedPage(collection, location.Offset, hit));
+        UNIT_ASSERT(hit.CacheItem() == page);
+        hit.Drop();
+        batch.PrefetchHandleAndBucket(std::nullopt, std::nullopt);
+        UNIT_ASSERT(!batch.TryGetPrefetchedPage(collection, location.Offset, hit));
+        batch.PrefetchHandleAndBucket(key.Hash(), std::nullopt);
+        batch.PrefetchHandleAndBucket(std::nullopt, std::nullopt);
+        batch.Restart();
+        UNIT_ASSERT(!batch.TryGetPrefetchedPage(collection, location.Offset, hit));
+    }
+
+    Y_UNIT_TEST(PrefetchedPageRejectsSameKeyAfterSlotReuse) {
+        TPageAttachmentFixture fixture;
+        auto& cache = *fixture.Cache;
+        auto& collection = fixture.Owner.GetCollection(cache);
+        const auto mask = TCacheTestAccess::CurrentSpaceState(*fixture.Space).BucketMask();
+        const auto key = ReviewKeyForBucket(
+            fixture.Item, mask, (TCacheKey::Collection(collection.Id()).Hash() + 1) & mask, 1000);
+        const auto page = InsertReadyPage(cache, key);
+        UNIT_ASSERT(TCacheTestAccess::EvictFromHot(cache, page));
+        TVector<TCollectionCacheItem> candidates;
+        Y_DEFER {
+            for (const auto candidate : candidates) {
+                TCacheTestAccess::DiscardCandidate(cache, candidate);
+            }
+        };
+        while (AvailableFreeHandles(cache)) {
+            const auto candidate = AllocateCollection(
+                cache, TCacheKey::Collection(TLogoBlobID(243, 244, candidates.size() + 1)));
+            UNIT_ASSERT(candidate);
+            candidates.push_back(candidate);
+        }
+        auto batch = cache.BeginOpBatch();
+        batch.PrefetchHandleAndBucket(key.Hash(), std::nullopt);
+        batch.PrefetchHandleAndBucket(std::nullopt, std::nullopt);
+        UNIT_ASSERT(TCacheTestAccess::EraseCold(cache, MakeColdItem(cache, page.Index())));
+        const auto replacement = InsertReadyPage(cache, key);
+        UNIT_ASSERT_VALUES_EQUAL(replacement.Index(), page.Index());
+        UNIT_ASSERT(replacement.Version() != page.Version());
+        TTestCachePageRef hit;
+        const auto location = MakePageLocation(key.Word(1));
+        UNIT_ASSERT(!batch.TryGetPrefetchedPage(collection, location.Offset, hit));
+        UNIT_ASSERT(cache.Find(fixture.Item, key.Word(1), hit) == ECacheResultStatus::Hit);
+        UNIT_ASSERT(hit.CacheItem() == replacement);
+    }
+
     Y_UNIT_TEST(LosingLazyPageInsertReturnsTheUnpublishedProducerRef) {
         TPageAttachmentFixture fixture;
         auto& cache = *fixture.Cache;

@@ -1482,8 +1482,8 @@ public: // Cache helpers
     {
         TPageInsertCandidate candidate(collection.CacheItem, offset, hash, resolveLocation);
         const auto status = Cache_.FindOrInsertPage(SpaceOp_, candidate, {}, hit, fetch, &pending);
-        if (status == ECacheResultStatus::Hit && Cache_.Collections_.WantsStickyPage(collection)) {
-            Collections().MakePageSticky(hit.CacheItem().CacheItem());
+        if (status == ECacheResultStatus::Hit) {
+            ApplyPageStickiness(collection, hit);
         }
         return status;
     }
@@ -1654,6 +1654,15 @@ public: // Resizing
 private:
     friend class TCacheImpl<TTraits>;
     friend class TCacheOperation<TTraits>;
+    friend class TCacheOpBatch<TTraits>;
+
+    Y_FORCE_INLINE void ApplyPageStickiness(
+        TCollection& collection,
+        const TCachePageRefImpl<TTraits>& hit) {
+        if (Cache_.Collections_.WantsStickyPage(collection)) {
+            Collections().MakePageSticky(hit.CacheItem().CacheItem());
+        }
+    }
 
     Y_FORCE_INLINE TCacheOperationView(
             TCacheImpl<TTraits>& cache,
@@ -1719,14 +1728,53 @@ public:
         if (bucketHash) {
             Y_PREFETCH_READ(buckets + (*bucketHash & mask), 3);
         }
-        if (!handleHash) {
-            return;
+        // The iterator advances lookahead to the next page before demanding the current one
+        Previous_ = Latest_;
+        Latest_ = {};
+        if (handleHash) {
+            Latest_ =
+                TCacheItem::FromRaw(buckets[*handleHash & mask].load(std::memory_order_acquire));
+            if (Operation_->Contains(Latest_)) {
+                Y_PREFETCH_READ(Operation_->Handles() + Latest_.Index(), 3);
+            }
         }
-        const auto item =
-            TCacheItem::FromRaw(buckets[*handleHash & mask].load(std::memory_order_relaxed));
-        if (Operation_->Contains(item)) {
-            Y_PREFETCH_READ(Operation_->Handles() + item.Index(), 3);
+    }
+
+    Y_FORCE_INLINE bool TryGetPrefetchedPage(
+        TCollection& collection,
+        NTable::NPage::TPageOffset offset,
+        TCachePageRefImpl<TTraits>& hit) noexcept
+    {
+        const auto item = Previous_;
+        auto& op = *Operation_;
+        if (!op.Contains(item) || item.IsFrozen() || item.IsResizeMarker()) {
+            return false;
         }
+        const auto& handle = op.Handles()[item.Index()];
+        // As in the bucket walk, validate the generation after acquiring the key words
+        const auto next = TCacheItem::FromRaw(handle.Next.load(std::memory_order_acquire));
+        const ui64 key0 = handle.Key0.load(std::memory_order_acquire);
+        const ui64 key1 = handle.Key1.load(std::memory_order_acquire);
+        const auto state = THandleState::FromRaw(handle.State.load(std::memory_order_acquire));
+        if (next.IsFrozen()
+            || key0 != collection.CacheItem.Raw()
+            || key1 != static_cast<ui64>(offset)
+            || !state.IsPageKind()
+            || !state.IsReady()
+            || !item.Matches(state))
+        {
+            return false;
+        }
+        NDetail::TFoundItem found;
+        found.Item = item;
+        found.State = state;
+        TOperationItemRef<TTraits> ref(op.SpaceOperation());
+        if (op.TryAcquire(found, false, ref.Get()) != TOperation::EAcquireStatus::Ready) {
+            return false;
+        }
+        hit = op.BuildPageRef(ref.Take());
+        op.ApplyPageStickiness(collection, hit);
+        return true;
     }
 
     Y_FORCE_INLINE std::optional<ui32> PageHashById(
@@ -1753,6 +1801,8 @@ private:
 
     TCacheImpl<TTraits>& Cache_;
     std::optional<TOperation> Operation_;
+    mutable TCacheItem Previous_;
+    mutable TCacheItem Latest_;
     ui32 OpPageCount_ = 0;
 };
 
@@ -1787,6 +1837,8 @@ Y_FORCE_INLINE auto TCacheOpBatch<TTraits>::ProcessPage(TAction&& action) {
 
 template <class TTraits>
 Y_FORCE_INLINE void TCacheOpBatch<TTraits>::Restart() noexcept {
+    Previous_ = {};
+    Latest_ = {};
     Operation_.reset();
     OpPageCount_ = 0;
     Operation_.emplace(Cache_.BeginOperation());
