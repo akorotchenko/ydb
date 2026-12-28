@@ -856,12 +856,14 @@ private:
             auto& cache = TCache::Get();
             reply->PendingBuffers = cache.TrackPendingBuffers();
             reply->PendingPages = std::move(fetch.PendingPages);
+            ui64 allocated = 0;
             for (const auto& page : reply->PendingPages) {
                 const auto offset = page.Offset();
                 const auto& buffer = FetchBody(offset);
                 reply->Pages.emplace_back(offset, buffer);
-                reply->PendingBuffers.AccountBuffer(cache.Accounting(), buffer);
+                allocated += buffer.GetAllocationSize();
             }
+            reply->PendingBuffers.AccountBytes(cache.Accounting(), allocated);
         } else {
             for (const auto& page : fetch.Pages) {
                 reply->Pages.emplace_back(page.Offset, FetchBody(page.Offset));

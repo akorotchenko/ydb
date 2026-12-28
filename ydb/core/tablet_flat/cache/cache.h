@@ -596,13 +596,15 @@ public:
         return Memory_.RetainedBytes();
     }
 
-    ui64 ReservedBytes() const noexcept {
+    ui64 ReservedBytes() const noexcept
+        requires std::is_same_v<TTraits, TTestTraits>
+    {
         return Memory_.ReservedBytes();
     }
 
-    // Admitted pages whose payload has not arrived yet, i.e. the pages currently being loaded. The actor publishes
-    // them as the LoadInFlyPages/LoadInFlyBytes counters.
-    ui64 ReservedPages() const noexcept {
+    ui64 ReservedPages() const noexcept
+        requires std::is_same_v<TTraits, TTestTraits>
+    {
         return Memory_.ReservedPages();
     }
 
@@ -1222,7 +1224,8 @@ private:
 private:
     THolder<TCacheSpace> Space_;
     TCacheTableImpl<TTraits> Table_;
-    TCacheBudget Memory_;
+    std::conditional_t<std::is_same_v<TTraits, TTestTraits>, TTestCacheBudget, TCacheBudget>
+        Memory_;
     TCacheRequestCounters RequestCounters_;
     std::atomic<ui64> PreloadPayloadLimit_{ Max<ui64>() };
     mutable TCacheAccount Account_;

@@ -158,7 +158,10 @@ void TCachePendingBuffers::AccountBuffer(
     TCacheAccounting accounting,
     const TSharedData& buffer) noexcept
 {
-    const ui64 bytes = buffer.GetAllocationSize();
+    AccountBytes(accounting, buffer.GetAllocationSize());
+}
+
+void TCachePendingBuffers::AccountBytes(TCacheAccounting accounting, ui64 bytes) noexcept {
     accounting.Account().AddBufferBytes(bytes, Metadata_, Prepaid_);
     Bytes_ += bytes;
 }

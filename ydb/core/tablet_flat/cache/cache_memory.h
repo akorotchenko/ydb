@@ -75,14 +75,6 @@ public:
         return PageUsage_.load(std::memory_order_relaxed);
     }
 
-    ui64 ReservedBytes() const noexcept {
-        return ReservedBytes_.load(std::memory_order_relaxed);
-    }
-
-    ui64 ReservedPages() const noexcept {
-        return ReservedPages_.load(std::memory_order_relaxed);
-    }
-
     ui64 RetainedBytes() const noexcept {
         return RetainedBytes_.load(std::memory_order_relaxed);
     }
@@ -167,20 +159,14 @@ public:
 
     void AccountPageReservation(ui64 bytes, ui64 pages) noexcept;
 
-    void ReleaseReservation(ui64 bytes, ui64 pages) noexcept {
-        SubtractExactBytes(ReservedBytes_, bytes);
-        SubtractExactBytes(ReservedPages_, pages);
+    void ReleaseReservation(ui64 bytes, ui64) noexcept {
         SubtractExactBytes(OverallUsage_, bytes);
         SubtractExactBytes(PageUsage_, bytes);
     }
 
-    void CompleteReservedPage() noexcept {
-        SubtractExactBytes(ReservedPages_, 1);
-    }
+    void CompleteReservedPage() noexcept {}
 
-    void CompleteReservedBytes(ui64 bytes) noexcept {
-        SubtractExactBytes(ReservedBytes_, bytes);
-    }
+    void CompleteReservedBytes(ui64) noexcept {}
 
     void AddResident(ui64 bytes) noexcept {
         ResidentBytes_.fetch_add(bytes, std::memory_order_relaxed);
@@ -212,6 +198,7 @@ private:
 
     static void UpdateAggregate(std::atomic<ui64>& total, ui64 previous, ui64 current) noexcept;
 
+protected:
     static void SubtractExactBytes(std::atomic<ui64>& counter, ui64 bytes) noexcept {
         const ui64 previous = counter.fetch_sub(bytes, std::memory_order_relaxed);
         Y_ABORT_UNLESS(previous >= bytes);
@@ -223,8 +210,6 @@ private: // Data members
     std::atomic<ui64> StaticDeltaBytes_{ 0 };
     std::atomic<ui64> OverallUsage_{ 0 };
     std::atomic<ui64> PageUsage_{ 0 };
-    std::atomic<ui64> ReservedBytes_{ 0 };
-    std::atomic<ui64> ReservedPages_{ 0 };
     std::atomic<ui64> RetainedBytes_{ 0 };
     std::atomic<ui64> StickyOwnedBytes_{ 0 };
     std::atomic<ui64> InMemoryPageLimit_{ 0 };
@@ -241,6 +226,55 @@ private: // Data members
     static constexpr ui64 ResourceWaitGenerationStep = 2;
     // Bit 0 arms the shared retry event; bits 1..63 count claimed notifications
     std::atomic<ui64> ResourceWaitState_{ 0 };
+};
+
+class TTestCacheBudget : public TCacheBudget {
+public:
+    using TCacheBudget::TCacheBudget;
+
+    ui64 ReservedBytes() const noexcept {
+        return ReservedBytes_.load(std::memory_order_relaxed);
+    }
+
+    ui64 ReservedPages() const noexcept {
+        return ReservedPages_.load(std::memory_order_relaxed);
+    }
+
+    bool TryReserve(ui64& usage, ui64 bytes, ui64 pages) noexcept {
+        if (!TCacheBudget::TryReserve(usage, bytes, pages)) {
+            return false;
+        }
+        RecordReservation(bytes, pages);
+        return true;
+    }
+
+    void AccountPageReservation(ui64 bytes, ui64 pages) noexcept {
+        TCacheBudget::AccountPageReservation(bytes, pages);
+        RecordReservation(bytes, pages);
+    }
+
+    void ReleaseReservation(ui64 bytes, ui64 pages) noexcept {
+        SubtractExactBytes(ReservedBytes_, bytes);
+        SubtractExactBytes(ReservedPages_, pages);
+        TCacheBudget::ReleaseReservation(bytes, pages);
+    }
+
+    void CompleteReservedPage() noexcept {
+        SubtractExactBytes(ReservedPages_, 1);
+    }
+
+    void CompleteReservedBytes(ui64 bytes) noexcept {
+        SubtractExactBytes(ReservedBytes_, bytes);
+    }
+
+private:
+    void RecordReservation(ui64 bytes, ui64 pages) noexcept {
+        ReservedBytes_.fetch_add(bytes, std::memory_order_relaxed);
+        ReservedPages_.fetch_add(pages, std::memory_order_relaxed);
+    }
+
+    std::atomic<ui64> ReservedBytes_{ 0 };
+    std::atomic<ui64> ReservedPages_{ 0 };
 };
 
 // Inline implementations
@@ -285,13 +319,11 @@ inline void TCacheBudget::ArmResourceWait() noexcept {
     ResourceWaitState_.fetch_or(ResourceWaitArmedMask, std::memory_order_acq_rel);
 }
 
-inline bool TCacheBudget::TryReserve(ui64& usage, ui64 bytes, ui64 pages) noexcept {
+inline bool TCacheBudget::TryReserve(ui64& usage, ui64 bytes, ui64) noexcept {
     if (PageUsage_.compare_exchange_weak(
             usage, usage + bytes, std::memory_order_relaxed, std::memory_order_relaxed))
     {
         OverallUsage_.fetch_add(bytes, std::memory_order_relaxed);
-        ReservedBytes_.fetch_add(bytes, std::memory_order_relaxed);
-        ReservedPages_.fetch_add(pages, std::memory_order_relaxed);
         return true;
     }
     return false;
@@ -304,8 +336,6 @@ inline void TCacheBudget::AccountPageReservation(ui64 bytes, ui64 pages) noexcep
     // Written pages and forward reads are charged without checking the cache byte target
     PageUsage_.fetch_add(bytes, std::memory_order_relaxed);
     OverallUsage_.fetch_add(bytes, std::memory_order_relaxed);
-    ReservedBytes_.fetch_add(bytes, std::memory_order_relaxed);
-    ReservedPages_.fetch_add(pages, std::memory_order_relaxed);
 }
 
 inline void TCacheBudget::ReleasePayloadCharge(ui64 bytes, EItemKind kind) noexcept {

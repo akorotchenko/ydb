@@ -95,15 +95,15 @@ Y_UNIT_TEST_SUITE(TCacheAccountingTest) {
     Y_UNIT_TEST(PendingChargeMovesWithTheReplyBuffer) {
         TCacheAccount account;
         TCacheAccounting accounting(account);
-        auto first = TSharedData::Uninitialized(100);
+        auto first = TSharedData::Uninitialized(256);
         auto second = TSharedData::Uninitialized(100);
         const ui64 bytes = second.GetAllocationSize();
         const auto* identity = second.data();
         auto pending = accounting.TrackPendingBuffers();
-        pending.AccountBuffer(accounting, first);
-        pending.AccountBuffer(accounting, second);
-        UNIT_ASSERT_VALUES_EQUAL(accounting.GetMemoryUsage(), 2 * bytes);
-        UNIT_ASSERT_VALUES_EQUAL(accounting.PendingBufferBytes(), 2 * bytes);
+        const ui64 total = first.GetAllocationSize() + bytes;
+        pending.AccountBytes(accounting, total);
+        UNIT_ASSERT_VALUES_EQUAL(accounting.GetMemoryUsage(), total);
+        UNIT_ASSERT_VALUES_EQUAL(accounting.PendingBufferBytes(), total);
         auto reply = std::move(pending);
         auto amount = reply.Take(second);
         auto loaded = std::move(second);

@@ -66,11 +66,13 @@ void TBlockIO::Inbox(TEventHandlePtr &eh)
             auto& cache = NSharedCache::TCache::Get();
             const auto accounting = cache.Accounting();
             PendingBuffers = cache.TrackPendingBuffers();
+            ui64 allocated = 0;
             for (const auto& page : PendingPages) {
                 const auto location = page.Location();
                 auto& state = BlockStates.emplace_back(location.Size);
-                PendingBuffers.AccountBuffer(accounting, state.Data);
+                allocated += state.Data.GetAllocationSize();
             }
+            PendingBuffers.AccountBytes(accounting, allocated);
         } else {
             Pages = std::move(ev->Pages);
             for (const auto& location : Pages) {
@@ -80,9 +82,11 @@ void TBlockIO::Inbox(TEventHandlePtr &eh)
                 auto& cache = NSharedCache::TCache::Get();
                 PendingBuffers = cache.TrackMetadataBuffers();
                 const auto accounting = cache.Accounting();
+                ui64 allocated = 0;
                 for (const auto& state : BlockStates) {
-                    PendingBuffers.AccountBuffer(accounting, state.Data);
+                    allocated += state.Data.GetAllocationSize();
                 }
+                PendingBuffers.AccountBytes(accounting, allocated);
             }
         }
         PagesToBlobsConverter =

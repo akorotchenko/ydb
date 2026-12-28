@@ -45,6 +45,7 @@ public:
     TCachePendingBuffers& operator=(TCachePendingBuffers&& other) noexcept;
 
     // Register each fresh fetch allocation once, while the caller owns its buffer
+    void AccountBytes(TCacheAccounting accounting, ui64 bytes) noexcept;
     void AccountBuffer(TCacheAccounting accounting, const TSharedData& buffer) noexcept;
     TCachePendingBuffers Take(const TSharedData& buffer) noexcept;
     void Publish(TCacheAccounting accounting) noexcept;

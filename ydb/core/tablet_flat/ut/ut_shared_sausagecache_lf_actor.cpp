@@ -1689,7 +1689,7 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
         UNIT_ASSERT(!SpaceHazardIsActive(
             TCacheThreadTestAccess::CurrentHazard(TCache::Get()).State.load()));
         UNIT_ASSERT_VALUES_EQUAL(saved.Pages.size(), pageCount);
-        UNIT_ASSERT_VALUES_EQUAL(cache.ReservedPages(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(cache.PayloadUsage() - cache.ResidentBytes(), 0);
         UNIT_ASSERT_VALUES_EQUAL(cache.PayloadUsage(), pageCount * PAGE_TOTAL_SIZE);
         for (ui32 page : { 0u, CacheOperationBatchSize - 1, CacheOperationBatchSize }) {
             UNIT_ASSERT(saved.Pages[page] == _P(page));
@@ -1781,8 +1781,7 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
         UNIT_ASSERT(regular && !regular.IsSticky());
         UNIT_ASSERT_VALUES_EQUAL(cache.PayloadUsage(), 4 * PAGE_TOTAL_SIZE);
         UNIT_ASSERT_VALUES_EQUAL(cache.OverallUsage(), overallBefore + 2 * PAGE_TOTAL_SIZE);
-        UNIT_ASSERT_VALUES_EQUAL(cache.ReservedBytes(), 0);
-        UNIT_ASSERT_VALUES_EQUAL(cache.ReservedPages(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(cache.PayloadUsage() - cache.ResidentBytes(), 0);
         UNIT_ASSERT_VALUES_EQUAL(cache.CurrentLimit(), 2 * PAGE_TOTAL_SIZE);
         UNIT_ASSERT_VALUES_EQUAL(cache.PhysicalHandleCount(), handles);
         UNIT_ASSERT(!NTable::NTest::AdmitPage(
@@ -2057,12 +2056,12 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
         sharedCache.CheckFetches({ TFetch{ 20, sharedCache.Collection1, pages } });
         auto& cache = TCache::Get();
         UNIT_ASSERT_VALUES_EQUAL(cache.CurrentLimit(), PAGE_TOTAL_SIZE);
-        UNIT_ASSERT_VALUES_EQUAL(cache.ReservedBytes(), 2 * PAGE_TOTAL_SIZE);
+        UNIT_ASSERT_VALUES_EQUAL(cache.PayloadUsage() - cache.ResidentBytes(), 2 * PAGE_TOTAL_SIZE);
         sharedCache.Provide(sharedCache.Collection1, pages);
         auto held = sharedCache.CheckResults({ TFetch{ 1, sharedCache.Collection1, pages } });
         UNIT_ASSERT_VALUES_EQUAL(held.size(), 2);
         UNIT_ASSERT_GT(cache.PayloadUsage(), cache.CurrentLimit());
-        UNIT_ASSERT_VALUES_EQUAL(cache.ReservedBytes(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(cache.PayloadUsage() - cache.ResidentBytes(), 0);
         sharedCache.CheckFetches({});
     }
 
@@ -2090,13 +2089,14 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
         } else {
             sharedCache.CheckFetches({});
         }
-        UNIT_ASSERT_VALUES_EQUAL(TCache::Get().ReservedBytes(), PAGE_TOTAL_SIZE);
+        UNIT_ASSERT_VALUES_EQUAL(
+            TCache::Get().PayloadUsage() - TCache::Get().ResidentBytes(), PAGE_TOTAL_SIZE);
         sharedCache.Provide(sharedCache.Collection1, { _P(1) });
         auto loaded = sharedCache.CheckResults(
             { TFetch{ original, sharedCache.Collection1, { _P(1) } },
               TFetch{ original + 1, sharedCache.Collection1, { _P(1) } } });
         UNIT_ASSERT_VALUES_EQUAL(loaded.size(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(TCache::Get().ReservedBytes(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(TCache::Get().PayloadUsage() - TCache::Get().ResidentBytes(), 0);
         sharedCache.CheckFetches({});
     }
 
@@ -2443,7 +2443,7 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
         sharedCache.Runtime.SimulateSleep(TDuration::MilliSeconds(1));
         sharedCache.CheckResults({ TFetch{ 1, canonical, {} } }, NKikimrProto::RACE);
         // BIO still owns both page reservations after cache service shutdown
-        UNIT_ASSERT_VALUES_EQUAL(cache.ReservedPages(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(cache.PayloadUsage() - cache.ResidentBytes(), 2 * PAGE_TOTAL_SIZE);
         TCacheCollectionRef observer;
         UNIT_ASSERT(cache.Find(canonical->Label(), observer) == ECacheResultStatus::Hit);
         UNIT_ASSERT(observer->HasPageItems());
@@ -2471,7 +2471,7 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
         UNIT_ASSERT_VALUES_EQUAL(cache.StorageBytes(), 13);
         UNIT_ASSERT_VALUES_EQUAL(cache.PendingBufferBytes(), 0);
         terminal.clear();
-        UNIT_ASSERT_VALUES_EQUAL(cache.ReservedPages(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(cache.PayloadUsage() - cache.ResidentBytes(), 0);
         UNIT_ASSERT(cache.EraseCollection(item));
         UNIT_ASSERT_VALUES_EQUAL(cache.StorageBytes(), 0);
         UNIT_ASSERT_VALUES_EQUAL(original->MetadataReads.load(), 0);
@@ -2755,7 +2755,7 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
             pending.Drop();
             owner = {};
         }
-        UNIT_ASSERT_VALUES_EQUAL(cache.ReservedBytes(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(cache.PayloadUsage() - cache.ResidentBytes(), 0);
         UNIT_ASSERT(
             AdmitTransactionPage(collection, _P(0), fetch, pending)
             == ECacheResultStatus::Inserted);
@@ -4197,7 +4197,7 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
             sharedCache.CheckFetches({});
         }
         UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PendingRequests->Val(), 0);
-        UNIT_ASSERT_VALUES_EQUAL(TCache::Get().ReservedBytes(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(TCache::Get().PayloadUsage() - TCache::Get().ResidentBytes(), 0);
         sharedCache.CheckResults({});
     }
 
@@ -4910,7 +4910,7 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
         UNIT_ASSERT_VALUES_EQUAL(wakeups, 0);
         UNIT_ASSERT(blocked.empty());
         UNIT_ASSERT_VALUES_EQUAL(cache.AdmissionGeneration(), generation);
-        UNIT_ASSERT_VALUES_EQUAL(cache.ReservedBytes(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(cache.PayloadUsage() - cache.ResidentBytes(), 0);
         UNIT_ASSERT(sharedCache.Fetches->empty());
         observer.Remove();
         wakeupObserver.Remove();
@@ -6587,7 +6587,7 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
         sharedCache.CheckResults({});
         UNIT_ASSERT_VALUES_EQUAL(
             cache.InMemoryEligibleResidentBytes(), pageCount * PAGE_TOTAL_SIZE);
-        UNIT_ASSERT_VALUES_EQUAL(cache.ReservedPages(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(cache.PayloadUsage() - cache.ResidentBytes(), 0);
     }
 
     void CheckInMemoryPreloadBatchLimit(
@@ -6636,7 +6636,7 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
         sharedCache.CheckResults({});
         UNIT_ASSERT_VALUES_EQUAL(
             cache.InMemoryEligibleResidentBytes(), pageCount * PAGE_TOTAL_SIZE);
-        UNIT_ASSERT_VALUES_EQUAL(cache.ReservedPages(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(cache.PayloadUsage() - cache.ResidentBytes(), 0);
         UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PendingRequests->Val(), 0);
     }
 
@@ -6704,7 +6704,7 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
         UNIT_ASSERT_VALUES_EQUAL(
             cache.InMemoryEligibleResidentBytes(), pageLimit * PAGE_TOTAL_SIZE);
         UNIT_ASSERT_VALUES_EQUAL(cache.AvailableHandleCount(), 0);
-        UNIT_ASSERT_VALUES_EQUAL(cache.ReservedPages(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(cache.PayloadUsage() - cache.ResidentBytes(), 0);
         UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PendingRequests->Val(), 0);
 
         NKikimrConfig::TAppConfig appConfig;
@@ -6747,7 +6747,7 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
         UNIT_ASSERT_VALUES_EQUAL(evictions, 0);
         UNIT_ASSERT_VALUES_EQUAL(
             cache.InMemoryEligibleResidentBytes(), pageCount * PAGE_TOTAL_SIZE);
-        UNIT_ASSERT_VALUES_EQUAL(cache.ReservedPages(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(cache.PayloadUsage() - cache.ResidentBytes(), 0);
         UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PendingRequests->Val(), 0);
     }
 
@@ -6821,7 +6821,7 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
             sharedCache.CheckFetches({});
             sharedCache.CheckResults({});
             UNIT_ASSERT_VALUES_EQUAL(keepEvictions, 0);
-            UNIT_ASSERT_VALUES_EQUAL(cache.ReservedPages(), 0);
+            UNIT_ASSERT_VALUES_EQUAL(cache.PayloadUsage() - cache.ResidentBytes(), 0);
             UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PendingRequests->Val(), 0);
         }
     }
@@ -6985,7 +6985,7 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
             UNIT_ASSERT_VALUES_EQUAL(state.Refs(), 0);
             UNIT_ASSERT(foreignFetch.FailReady(cacheOp));
         } else {
-            UNIT_ASSERT_VALUES_EQUAL(cache.ReservedPages(), 0);
+            UNIT_ASSERT_VALUES_EQUAL(cache.PayloadUsage() - cache.ResidentBytes(), 0);
             for (auto& owner : foreignCollections) {
                 UNIT_ASSERT(cache.DetachCollection(owner.CacheItem()));
                 UNIT_ASSERT(cache.EraseCollection(owner.CacheItem()));
@@ -7004,7 +7004,7 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
         sharedCache.CheckResults({});
         UNIT_ASSERT_VALUES_EQUAL(
             cache.InMemoryEligibleResidentBytes(), (pendingPage ? 3 : 2) * PAGE_TOTAL_SIZE);
-        UNIT_ASSERT_VALUES_EQUAL(cache.ReservedPages(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(cache.PayloadUsage() - cache.ResidentBytes(), 0);
         UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PendingRequests->Val(), 0);
     }
 
