@@ -180,6 +180,7 @@ public:
         return Page_;
     }
 
+    Y_FORCE_INLINE NTable::NPage::TPageOffset Offset() const noexcept;
     Y_FORCE_INLINE NTable::NPage::TPageLocation Location() const noexcept;
 
     Y_FORCE_INLINE ui64 Size() const noexcept {
@@ -240,6 +241,7 @@ private:
     friend class TCacheImpl<TTraits>;
     friend class TCachePageFetches<TTraits>;
 
+    Y_FORCE_INLINE const THandle& PendingHandle() const noexcept;
     Y_FORCE_INLINE void Drop() noexcept;
 
     Y_FORCE_INLINE explicit TPageFetchImpl(TPageFetchState* fetch) noexcept
@@ -297,7 +299,7 @@ Y_FORCE_INLINE TPageFetchImpl<TTraits>& TPageFetchImpl<TTraits>::operator=(
 }
 
 template <class TTraits>
-Y_FORCE_INLINE NTable::NPage::TPageLocation TPageFetchImpl<TTraits>::Location() const noexcept {
+Y_FORCE_INLINE const THandle& TPageFetchImpl<TTraits>::PendingHandle() const noexcept {
     Y_DEBUG_ABORT_UNLESS(Page_);
     TCacheImpl<TTraits>& cache = TCacheImpl<TTraits>::Get();
     const TCacheItem cacheItem = Page_.CacheItem();
@@ -311,6 +313,18 @@ Y_FORCE_INLINE NTable::NPage::TPageLocation TPageFetchImpl<TTraits>::Location() 
             && state.IsPending()
             && (!FetchState_ || handle.Payload.PendingPage.Fetch == FetchState_.Get());
     }());
+    return handle;
+}
+
+template <class TTraits>
+Y_FORCE_INLINE NTable::NPage::TPageOffset TPageFetchImpl<TTraits>::Offset() const noexcept {
+    return NTable::NPage::TPageOffset::FromRaw(
+        PendingHandle().Key1.load(std::memory_order_relaxed));
+}
+
+template <class TTraits>
+Y_FORCE_INLINE NTable::NPage::TPageLocation TPageFetchImpl<TTraits>::Location() const noexcept {
+    const auto& handle = PendingHandle();
     return {
         NTable::NPage::TPageOffset::FromRaw(handle.Key1.load(std::memory_order_relaxed)),
         handle.Payload.PendingPage.Size.load(std::memory_order_relaxed),

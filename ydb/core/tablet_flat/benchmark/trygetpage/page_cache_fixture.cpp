@@ -667,7 +667,7 @@ private:
             reply->PendingBuffers = cache.TrackPendingBuffers();
             reply->PendingPages = std::move(fetch.PendingPages);
             for (const auto& page : reply->PendingPages) {
-                const auto offset = page.Location().Offset;
+                const auto offset = page.Offset();
                 const auto& buffer = FetchBody(offset);
                 reply->Pages.emplace_back(offset, buffer);
                 reply->PendingBuffers.AccountBuffer(cache.Accounting(), buffer);

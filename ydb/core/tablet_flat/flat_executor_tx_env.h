@@ -331,7 +331,7 @@ namespace NTabletFlatExecutor {
                     std::sort(
                         request.Fetches.begin(), request.Fetches.end(),
                         [](const auto& left, const auto& right) {
-                            return left.Location().Offset < right.Location().Offset;
+                            return left.Offset() < right.Offset();
                         });
                     requests.emplace(id, std::move(request));
                 }

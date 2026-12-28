@@ -2273,7 +2273,7 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
                     for (auto pageIt = request.Pages.begin() + request.FirstPage;
                          pageIt != request.Pages.end(); ++pageIt)
                     {
-                        if (pageIt->Location().Offset != offset) {
+                        if (pageIt->Offset() != offset) {
                             continue;
                         }
                         TPageFetch page = std::move(*pageIt);
@@ -2299,7 +2299,7 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
             for (auto pageIt = request.Pages.begin() + request.FirstPage;
                  pageIt != request.Pages.end(); ++pageIt)
             {
-                if (pageIt->Location().Offset != offset) {
+                if (pageIt->Offset() != offset) {
                     continue;
                 }
                 TPageFetch page = std::move(*pageIt);
