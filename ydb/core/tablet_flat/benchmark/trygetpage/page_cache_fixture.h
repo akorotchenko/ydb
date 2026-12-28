@@ -28,9 +28,21 @@ struct TStats {
     ui64 StaticBytes = 0;
 };
 
+struct TScanStats {
+    ui64 Requests = 0;
+    ui64 Pages = 0;
+    ui64 DataPages = 0;
+    ui64 MaxBatch = 0;
+    ui64 Retries = 0;
+    ui64 StorageReads = 0;
+    double Seconds = 0;
+};
+
 class IFixture {
 public:
     virtual ~IFixture() = default;
+    virtual void PrepareCompaction(ui32 reader) = 0;
+    virtual TScanStats Scan() = 0;
     virtual void Load(ui32 collection, ui32 first, ui32 count) = 0;
     virtual TStats Stats() const = 0;
     virtual void Read(

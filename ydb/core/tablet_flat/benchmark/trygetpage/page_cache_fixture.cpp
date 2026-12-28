@@ -21,6 +21,12 @@
 #include <ydb/core/tablet_flat/test/libs/table/test_writer.h>
 #include <ydb/library/actors/testlib/test_runtime.h>
 
+#include <ydb/core/tablet_flat/flat_part_loader.h>
+#include <ydb/core/tablet_flat/flat_part_charge_create.h>
+#include <ydb/core/tablet_flat/flat_part_writer.h>
+#include <ydb/core/tablet_flat/flat_writer_bundle.h>
+
+#include <chrono>
 #include <array>
 #include <thread>
 
@@ -109,16 +115,18 @@ protected:
 };
 
 struct TReaderParts {
-    explicit TReaderParts(ui32 readers) {
-        if (!readers) {
-            return;
-        }
+    static NTest::TLayoutCook MakeLayout() {
         NTest::TLayoutCook layout;
         layout.Col(0, 0, NScheme::NTypeIds::Utf8);
         for (ui32 tag = 1; tag <= FieldsPerRow; ++tag) {
             layout.Col(0, tag, NScheme::NTypeIds::String);
         }
         layout.Key({ 0 });
+        return layout;
+    }
+
+    explicit TReaderParts(ui32 readers) {
+        auto layout = MakeLayout();
         Keys = layout.RowScheme()->Keys;
         NPage::TConf conf;
         conf.Group(0).PageRows = RowsPerPage;
@@ -159,8 +167,7 @@ struct TReaderParts {
         }
     }
 
-    void Scan(const TPart& part, IPages& env, TOwnedCellVecBatch& result) const {
-        auto scope = env.BeginOpBatch();
+    bool TryScan(const TPart& part, IPages& env, TOwnedCellVecBatch& result) const {
         TPartIter iter(&part, Tags, Keys, &env);
         const TCell lower("user", 4);
         TRowState row(FieldsPerRow + 1);
@@ -172,9 +179,13 @@ struct TReaderParts {
             result.Append(*row);
             ready = iter.Next();
         }
+        if (ready == EReady::Page) {
+            return false;
+        }
         Y_ENSURE(ready == EReady::Gone && result.Size() == RowsPerScan);
         benchmark::DoNotOptimize(&result);
         benchmark::ClobberMemory();
+        return true;
     }
 
     static void CheckScan(const TOwnedCellVecBatch& result) {
@@ -237,6 +248,7 @@ private:
             0, 0, 0, 0, TMap<TString, ui32>{}, nullptr, nullptr, nullptr, nullptr);
         NKikimrConfig::TFeatureFlags flags;
         flags.SetEnableLockFreePageCache(LockFree);
+        flags.SetEnableLocalDBBtreeIndexV2(true);
         app->InitFeatureFlags(flags);
         app->MemoryControllerConfig.SetHardLimitBytes(Limit);
         app->Counters = node->DynamicCounters;
@@ -258,11 +270,21 @@ public:
     ui32 First = 0;
     ui32 Count = 0;
     ui32 Misses = 0;
+    const TReaderParts* Scan = nullptr;
+    TOwnedCellVecBatch Result;
 
     bool Execute(TTransactionContext& tx, const TActorContext&) override {
         const auto& descriptor = Part->GetPageCollectionRef(0);
         auto& env = *tx.DB.GetPagesEnv();
         Misses = 0;
+        if (Scan) {
+            Result = TOwnedCellVecBatch();
+            if (Scan->TryScan(*Part, env, Result)) {
+                return true;
+            }
+            CreateCharge(&env, *Part, Scan->Tags, false)->Do(0, RowsPerScan - 1, *Scan->Keys, 0, 0);
+            return false;
+        }
         if (!WarmPages.empty()) {
             for (const auto& location : WarmPages) {
                 const auto* page = NPage::IsIndexPage(location.Type)
@@ -299,6 +321,8 @@ struct TClient {
     ui64 FirstPassMisses = 0;
     ui64 TxRetries = 0;
     bool Done = false;
+    TScanStats Stats;
+    std::function<void()> Setup;
     bool RetainPins = false;
     bool CheckNoPending = false;
     TVector<TIntrusivePtr<TPartStore>> Parts;
@@ -320,7 +344,15 @@ public:
 
     void Receive(TAutoPtr<IEventHandle>& event) {
         if (event->GetTypeRewrite() == TEvents::TEvWakeup::EventType) {
-            Execute();
+            if (Client.Setup) {
+                Client.Setup();
+                Client.Done = true;
+            } else {
+                Execute();
+            }
+            return;
+        }
+        if (!Client.Backend) {
             return;
         }
         switch (Client.Backend->Protocol().EventKind(event->GetTypeRewrite())) {
@@ -363,6 +395,9 @@ private:
                 }
 
                 // All locations in a benchmark subrequest belong to one collection
+                if (tx.Scan) {
+                    tx.Misses = pages.GetStats().ToLoadPages;
+                }
                 Y_ENSURE(!Client.WaitPad && tx.Misses);
                 Y_ENSURE(tx.Misses == pages.GetStats().ToLoadPages);
                 Client.MissingPages = tx.Misses;
@@ -373,6 +408,17 @@ private:
                 Y_ENSURE(requests.size() == 1);
                 auto& [id, request] = *requests.begin();
                 Y_ENSURE(request.PageCount() == tx.Misses);
+                if (tx.Scan) {
+                    for (const auto& location : request.Locations) {
+                        Client.Stats.DataPages += location.Type == NPage::EPage::DataPage;
+                    }
+                    for (const auto& fetch : request.Fetches) {
+                        Client.Stats.DataPages += fetch.Location().Type == NPage::EPage::DataPage;
+                    }
+                    Y_ENSURE(request.Pending.empty());
+                }
+                Client.Stats.Pages += request.PageCount();
+                Client.Stats.MaxBatch = Max<ui64>(Client.Stats.MaxBatch, request.PageCount());
                 if (backend.Backend() == EPageCacheBackend::LF) {
                     Y_ENSURE(
                         request.Locations.empty(),
@@ -385,6 +431,7 @@ private:
                 }
                 backend.SendTransactionRequest(
                     id, std::move(request), pad, {}, [&](THolder<IEventBase> event) {
+                        ++Client.Stats.Requests;
                         ++pad->PendingRequests;
                         Send(CacheActor, event.Release(), 0, ui64(ERequestTypeCookie::Transaction));
                     });
@@ -415,8 +462,8 @@ private:
         if (!pad->PendingRequests) {
             Y_ENSURE(!Client.MissingPages);
             ++Client.TxRetries;
-            Execute();
             pad.Reset();
+            Execute();
         }
     }
 
@@ -425,7 +472,7 @@ private:
     TDatabase& Database;
 };
 
-TPart::TParams PartParams(const NTest::TPartStore& source) {
+TPart::TParams PartParams(const TPart& source) {
     return {
         .Epoch = source.Epoch,
         .Scheme = source.Scheme,
@@ -448,7 +495,9 @@ public:
     TFixture(bool lf, ui32 collections, ui32 pages, ui32 readers)
         : LockFree(lf)
         , Hot(readers)
-        , Limit(MemoryLimit(lf, ui64(collections) * pages, collections, Hot))
+        , Limit(
+              collections ? MemoryLimit(lf, ui64(collections) * pages, collections, Hot)
+                          : 16 * 1024 * 1024)
         , Runtime(lf, Limit)
         , Readers(readers) {
         // Reuse a ring of prepared backing buffers across successive sweeps
@@ -467,12 +516,19 @@ public:
         bootstrap.FinalEvents.emplace_back(TEvents::TSystem::Bootstrap, 1);
         Runtime.DispatchEvents(bootstrap);
         auto group = GetServiceCounters(counters, "tablets")->GetSubgroup("type", "S_CACHE");
+        Owners = group->GetCounter("PageCollectionOwners");
         RequestedPages = group->GetCounter("RequestedPages", true);
         CacheMissPages = group->GetCounter("CacheMissPages", true);
         Active = group->GetCounter("ActivePages");
         Passive = group->GetCounter("PassivePages");
         System = Runtime.GetActorSystem(0);
         Runtime.SetObserverFunc([this](TAutoPtr<IEventHandle>& event) {
+            if (PendingSetup
+                && event->GetRecipientRewrite() == CacheActor
+                && (event->Sender == Loader.Sender
+                    || (!Readers.empty() && event->Sender == Readers.front().Sender))) {
+                --PendingSetup;
+            }
             if (event->GetTypeRewrite() == NBlockIO::TEvFetch::EventType) {
                 Respond(*event);
                 return TRuntime::EEventAction::DROP;
@@ -511,6 +567,124 @@ public:
         Y_ENSURE(Loaded == Hot.Pages);
         Loaded = 0;
         FirstLoadBuffer = BufferIndex;
+    }
+
+    void PrepareCompaction(ui32 reader) override {
+        auto layout = TReaderParts::MakeLayout();
+        auto scheme = layout.RowScheme();
+        const auto tags = scheme->Tags();
+        NWriter::TConf conf;
+        conf.Groups[0].Channel = 1;
+        conf.Groups[0].Cache = NPage::ECache::Once;
+        conf.BlobsChannels = { 1 };
+        conf.OuterChannel = 1;
+        conf.ExtraChannel = 1;
+        conf.ChannelsShares = NUtil::TChannelsShares({ { 1, 1.0f } });
+        conf.Slots = { { 1, 0 } };
+        conf.WriteBTreeIndexV1 = false;
+        conf.WriteBTreeIndexV2 = true;
+        NWriter::TBundle bundle(TLogoBlobID(77, 1, 1, 0, 0, 0), conf);
+        NPage::TConf pages(true, 16 * 1024);
+        pages.Group(0).PageRows = RowsPerPage;
+        pages.WriteBTreeIndexV1 = false;
+        pages.WriteBTreeIndexV2 = true;
+        pages.WriteFlatIndex = false;
+        TPartWriter writer(new TPartScheme(scheme->Cols), tags, bundle, pages, TEpoch::Zero());
+        for (ui32 id = 0; id < RowsPerScan; ++id) {
+            const auto key = UserKey(id);
+            const TCell cell(key.data(), key.size());
+            writer.BeginKey({ &cell, 1 });
+            TRowState row(tags.size());
+            row.Touch(ERowOp::Upsert);
+            std::array<TString, FieldsPerRow> values;
+            for (ui32 tag = 1; tag <= FieldsPerRow; ++tag) {
+                auto& value = values[tag - 1];
+                value = FieldValue(id, tag);
+                row.Set(tag, ECellOp::Set, TCell(value.data(), value.size()));
+            }
+            writer.AddKeyVersion(row, TRowVersion::Min());
+            writer.EndKey();
+        }
+        Y_ENSURE(writer.Finish().Parts == 1);
+        auto results = bundle.Results();
+        auto& written = results.at(0);
+        Y_ENSURE(written.PageCollections.size() == 1);
+        Compaction = true;
+        auto& pending = PendingSetup;
+        Loader.Setup = [&] {
+            auto environment = GetWrittenPageCache().AddWrittenPages(
+                written.PageCollections, [&](THolder<IEventBase> event) {
+                    ++pending;
+                    Send(Loader, event.Release());
+                });
+            TPartComponents components{
+                .PageCollectionComponents = TVector<TPageCollectionComponents>(1),
+                .Opaque = std::move(written.Overlay),
+                .Epoch = TEpoch::Max(),
+            };
+            TLoader loader(std::move(environment), std::move(components));
+            Y_ENSURE(!loader.Run(
+                { .PreloadIndex = false, .PreloadData = false, .PreferBTreeIndex = true }));
+            Producer = loader.Result().Ref<TPartStore>();
+            Y_ENSURE(Producer);
+            const auto& part = *Producer;
+            Loader.Backend->RegisterCollection(
+                part, 0, NPage::ECacheMode::Regular, {}, false, [&](THolder<IEventBase> event) {
+                    ++pending;
+                    Send(Loader, event.Release());
+                });
+        };
+        Dispatch(Loader);
+        Loader.Setup = {};
+        Y_ENSURE(Owners->Val() == 1);
+        // Reader 0 scans the producer, 1 attaches concurrently, 2 attaches after shutdown
+        if (reader) {
+            auto descriptor = Producer->GetPageCollectionRef(0);
+            auto params = PartParams(*Producer);
+            const auto stat = Producer->Stat;
+            if (reader == 2) {
+                Loader.Setup = [&] {
+                    ++pending;
+                    Send(Loader, Loader.Backend->MakeUnregisterRequest().Release());
+                };
+                Dispatch(Loader);
+                Loader.Setup = {};
+                Y_ENSURE(Owners->Val() == 0);
+                Producer.Reset();
+                Loader.Seat.reset();
+                Loader.Backend.Reset();
+            }
+            Readers.resize(1);
+            auto& client = Readers.front();
+            InitClient(client);
+            client.Setup = [&] {
+                AddPart(client, std::move(params), stat, descriptor, &pending);
+            };
+            Dispatch(client);
+            client.Setup = {};
+            Y_ENSURE(Owners->Val() == (reader == 2 ? 1 : 2));
+        }
+        Y_ENSURE(!pending && !Loaded);
+    }
+
+    TScanStats Scan() override {
+        auto& client = Readers.empty() ? Loader : Readers.front();
+        client.Seat = client.Backend->MakeSeat(++ScanId, TAutoPtr<ITransaction>(new TTransaction));
+        auto& tx = client.Transaction();
+        tx.Scan = &Hot;
+        tx.Part = Readers.empty() ? Producer.Get() : client.Parts.front().Get();
+        client.Stats = {};
+        client.TxRetries = 0;
+        const auto requested = RequestedPages->Val();
+        const auto start = std::chrono::steady_clock::now();
+        Dispatch(client);
+        client.Stats.Seconds =
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+        Hot.CheckScan(tx.Result);
+        client.Stats.Retries = client.TxRetries;
+        client.Stats.StorageReads = Loaded;
+        Y_ENSURE(!Loaded && RequestedPages->Val() - requested == i64(client.Stats.Pages));
+        return client.Stats;
     }
 
     void Load(ui32 collection, ui32 first, ui32 count) override {
@@ -575,7 +749,10 @@ public:
             }
             while (!stop.load(std::memory_order_relaxed)) {
                 result = TOwnedCellVecBatch();
-                Hot.Scan(*part, env, result);
+                {
+                    auto scope = env.BeginOpBatch();
+                    Y_ENSURE(Hot.TryScan(*part, env, result));
+                }
                 Y_ENSURE(env.GetStats().ToLoadPages == 0);
                 client.Backend->ReleasePins(*client.Seat);
                 hits += HotPages;
@@ -612,12 +789,21 @@ private:
 
     void AddPart(
         TClient& client,
-        const NTest::TPartStore& source,
-        TIntrusiveConstPtr<NPageCollection::IPageCollection> descriptor)
-    {
+        const TPart& source,
+        TIntrusiveConstPtr<NPageCollection::IPageCollection> descriptor,
+        ui32* pending = nullptr) {
+        AddPart(client, PartParams(source), source.Stat, std::move(descriptor), pending);
+    }
+
+    void AddPart(
+        TClient& client,
+        TPart::TParams params,
+        TPart::TStat stat,
+        TIntrusiveConstPtr<NPageCollection::IPageCollection> descriptor,
+        ui32* pending) {
         if (LockFree) {
-            auto part = MakeIntrusive<TCachePartStore>(
-                descriptor->Label(), PartParams(source), source.Stat);
+            auto part =
+                MakeIntrusive<TCachePartStore>(descriptor->Label(), std::move(params), stat);
             auto op = TCache::Get().BeginOperation();
             TCacheCollectionRef collection;
             const auto status = op.AdmitCollection(descriptor, collection);
@@ -625,8 +811,8 @@ private:
             part->PageCollections.push_back(std::move(collection));
             client.Parts.push_back(std::move(part));
         } else {
-            auto part = MakeIntrusive<TPrivatePartStore>(
-                descriptor->Label(), PartParams(source), source.Stat);
+            auto part =
+                MakeIntrusive<TPrivatePartStore>(descriptor->Label(), std::move(params), stat);
             part->PageCollections.push_back(
                 MakeIntrusive<TPrivatePageCache::TPageCollection>(descriptor));
             client.Buckets.push_back(BucketCount(*part));
@@ -635,6 +821,9 @@ private:
         client.Backend->RegisterCollection(
             *client.Parts.back(), 0, NPage::ECacheMode::Regular, {}, false,
             [&](THolder<IEventBase> event) {
+                if (pending) {
+                    ++*pending;
+                }
                 Send(client, event.Release());
             });
     }
@@ -651,6 +840,7 @@ private:
     }
 
     const TSharedData& FetchBody(NPage::TPageOffset offset) {
+        Y_ENSURE(!Compaction, "Unexpected storage read after compaction");
         if (WarmStore) {
             return *WarmStore->GetPage(0, offset);
         }
@@ -690,12 +880,16 @@ private:
         tx.Part = client.Parts.at(collection).Get();
         tx.First = first;
         tx.Count = count;
+        Dispatch(client);
+    }
+
+    void Dispatch(TClient& client) {
         client.Done = false;
         Runtime.Send(
             new IEventHandle(client.Sender, CacheActor, new TEvents::TEvWakeup()), 0, true);
         TDispatchOptions options;
         options.CustomFinalCondition = [&] {
-            return client.Done;
+            return client.Done && !PendingSetup;
         };
         Runtime.DispatchEvents(options);
         Y_ENSURE(client.Done && !client.WaitPad);
@@ -703,17 +897,22 @@ private:
 
     const bool LockFree;
     const TReaderParts Hot;
+    bool Compaction = false;
+    ui64 ScanId = 1;
+    ui32 PendingSetup = 0;
     const NTest::TStore* WarmStore = nullptr;
     const ui64 Limit;
     TRuntime Runtime;
     TActorSystem* System;
     TActorId CacheActor;
     TDatabase LoaderDatabase;
+    TIntrusiveConstPtr<TPartStore> Producer;
     TClient Loader;
     TVector<TClient> Readers;
     TVector<TSharedData> Buffers;
     ui64 BufferIndex = 0;
     ui64 FirstLoadBuffer = 0;
+    NMonitoring::TDynamicCounters::TCounterPtr Owners;
     NMonitoring::TDynamicCounters::TCounterPtr RequestedPages;
     NMonitoring::TDynamicCounters::TCounterPtr CacheMissPages;
     NMonitoring::TDynamicCounters::TCounterPtr Active;

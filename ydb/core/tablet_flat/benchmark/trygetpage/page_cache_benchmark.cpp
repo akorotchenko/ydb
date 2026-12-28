@@ -286,6 +286,39 @@ void NoPrefetchCases(benchmark::Benchmark* bench) {
     bench->Iterations(1)->UseManualTime();
 }
 
+void PageCacheScanAfterCompaction(benchmark::State& state) {
+    auto fixture = MakeFixture(state.range(0), 0, 0, 0);
+    fixture->PrepareCompaction(state.range(1));
+    for (auto _ : state) {
+        double seconds = 0;
+        for (TString prefix : { "first_", "warm_" }) {
+            const auto stats = fixture->Scan();
+            seconds += stats.Seconds;
+            state.counters[prefix + "ns"] = stats.Seconds * 1e9;
+            state.counters[prefix + "requests"] = stats.Requests;
+            state.counters[prefix + "pages"] = stats.Pages;
+            state.counters[prefix + "data_pages"] = stats.DataPages;
+            state.counters[prefix + "index_pages"] = stats.Pages - stats.DataPages;
+            state.counters[prefix + "max_batch"] = stats.MaxBatch;
+            state.counters[prefix + "retries"] = stats.Retries;
+            state.counters[prefix + "storage_reads"] = stats.StorageReads;
+            state.counters[prefix + "bytes"] = RowsPerScan * PayloadBytesPerRow;
+        }
+        state.SetIterationTime(seconds);
+    }
+}
+
+BENCHMARK(PageCacheScanAfterCompaction)
+    ->ArgNames({ "lf", "reader" })
+    ->Args({ 0, 0 })
+    ->Args({ 0, 1 })
+    ->Args({ 0, 2 })
+    ->Args({ 1, 0 })
+    ->Args({ 1, 1 })
+    ->Args({ 1, 2 })
+    ->Iterations(1)
+    ->UseManualTime();
+
 BENCHMARK(PageCacheFill)->Apply(LoaderCases);
 BENCHMARK(PageCacheChurn)->Apply(LoaderCases);
 BENCHMARK(PageCacheReadWhileLoading)->Apply(ReaderCases);
