@@ -1298,11 +1298,14 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
                 && request.Priority == NBlockIO::EPriority::Fast
             ? &request.Completion->Slot(fallback)
             : nullptr;
+        // A promotion splits the batch and clears first. Split batches and queued retries
+        // must size their own pages again before reserving.
+        TFetchBatchSize measured;
         TVector<TPageFetch> readAhead;
         for (auto& fetch : msg.Fetches) {
             // A read-ahead waiter can subscribe before the owner reaches the actor's queues.
             bool promoted = false;
-            if (fetch.HasActiveWaiters()) {
+            if (first ? fetch.MeasureAndCheckWaiters(*Cache, measured) : fetch.HasActiveWaiters()) {
                 fetch.ForEachActiveWaiter([&](const TPageFetchWaiter& waiter) {
                     const auto* subscriber = dynamic_cast<const TRequestPageWaiter*>(&waiter);
                     if (subscriber) {
@@ -1362,7 +1365,8 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
         if (msg.Fetches) {
             QueueFetch(
                 std::move(msg.Fetches), request.Priority, request.Sender,
-                NWilson::TTraceId(msg.TraceId), request.Completion, request.ReadAhead, first);
+                NWilson::TTraceId(msg.TraceId), request.Completion, request.ReadAhead, first,
+                first ? &measured : nullptr);
         }
     }
 
@@ -1564,10 +1568,11 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
         NWilson::TTraceId traceId,
         TIntrusivePtr<TPageRequestCompletion> completion,
         bool readAhead,
-        TPageRequestSlot* first = nullptr)
+        TPageRequestSlot* first = nullptr,
+        const TFetchBatchSize* measured = nullptr)
     {
         Y_DEBUG_ABORT_UNLESS(completion->CollectionItem());
-        const auto reserved = Cache->TryReserveFetchBatch(pages, readAhead);
+        const auto reserved = Cache->TryReserveFetchBatch(pages, readAhead, measured);
         if (!pages) {
             return;
         }

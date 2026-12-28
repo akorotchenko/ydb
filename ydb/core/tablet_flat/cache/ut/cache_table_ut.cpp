@@ -7309,8 +7309,17 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         UNIT_ASSERT(pages[0].ReservedSize() && !pages[1].ReservedSize() && pages[2].ReservedSize());
         UNIT_ASSERT_VALUES_EQUAL(cache.ReservedBytes(), 2 * bytes);
         UNIT_ASSERT_VALUES_EQUAL(cache.ReservedPages(), 2);
+        TFetchBatchSize measured;
+        for (const auto& page : pages) {
+            UNIT_ASSERT(page.MeasureAndCheckWaiters(cache, measured));
+        }
+        UNIT_ASSERT_VALUES_EQUAL(measured.Waiting, 1);
+        UNIT_ASSERT_VALUES_EQUAL(measured.ReservationBytes, bytes);
+        UNIT_ASSERT_VALUES_EQUAL(measured.PayloadBytes, 3 * 4096);
         for (ui32 pass = 0; pass < 2; ++pass) {
-            UNIT_ASSERT_VALUES_EQUAL(cache.TryReserveFetchBatch(pages).value(), 3 * 4096);
+            const auto reserved = pass ? cache.TryReserveFetchBatch(pages)
+                                       : cache.TryReserveFetchBatch(pages, false, &measured);
+            UNIT_ASSERT_VALUES_EQUAL(reserved.value(), 3 * 4096);
             UNIT_ASSERT_VALUES_EQUAL(cache.ReservedBytes(), 3 * bytes);
             UNIT_ASSERT_VALUES_EQUAL(cache.ReservedPages(), 3);
             for (const auto& page : pages) {

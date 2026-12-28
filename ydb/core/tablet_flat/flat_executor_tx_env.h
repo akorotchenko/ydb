@@ -133,6 +133,10 @@ namespace NTabletFlatExecutor {
                     env.Stats.ToLoadBytes += location.Size;
                     auto& request = group->Request;
                     if (fetch) {
+                        if (!request.Fetches.empty() && location.Offset < group->LastFetchOffset) {
+                            group->FetchesOrdered = false;
+                        }
+                        group->LastFetchOffset = location.Offset;
                         request.Fetches.push_back(std::move(fetch));
                     } else if (pending) {
                         request.Pending.push_back(std::move(pending));
@@ -261,6 +265,8 @@ namespace NTabletFlatExecutor {
         struct TRequestGroup {
             THashSet<NTable::TPageOffset> Offsets;
             TTransactionPageRequest Request;
+            NTable::TPageOffset LastFetchOffset;
+            bool FetchesOrdered = true;
         };
 
         static bool IsExpectedPageKind(NTable::NPage::EPage type, bool index) noexcept {
@@ -333,11 +339,13 @@ namespace NTabletFlatExecutor {
                 for (auto& [id, group] : ToLoad) {
                     auto& request = group.Request;
                     std::sort(request.Locations.begin(), request.Locations.end());
-                    std::sort(
-                        request.Fetches.begin(), request.Fetches.end(),
-                        [](const auto& left, const auto& right) {
-                            return left.Offset() < right.Offset();
-                        });
+                    if (!group.FetchesOrdered) {
+                        std::sort(
+                            request.Fetches.begin(), request.Fetches.end(),
+                            [](const auto& left, const auto& right) {
+                                return left.Offset() < right.Offset();
+                            });
+                    }
                     requests.emplace(id, std::move(request));
                 }
                 ToLoad.clear();

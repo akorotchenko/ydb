@@ -25,6 +25,16 @@ struct TPagePublication {
 class TCollection;
 
 template <class TTraits>
+class TCacheItems;
+
+// Valid only while the owner keeps the pending batch unchanged
+struct TFetchBatchSize {
+    ui64 PayloadBytes = 0;
+    ui64 ReservationBytes = 0;
+    ui64 Waiting = 0;
+};
+
+template <class TTraits>
 class TCachePageFetches {
 public:
     using TOperation = TCachePageFetchesOperation<TTraits>;
@@ -105,7 +115,8 @@ private:
     std::optional<ui64> TryReserveBatch(
         TSpaceOperation& spaceOp,
         TArrayRef<TPageFetchImpl<TTraits>> pages,
-        bool readAhead = false) noexcept;
+        bool readAhead = false,
+        const TFetchBatchSize* measured = nullptr) noexcept;
 
 private:
     TCacheImpl<TTraits>& Cache_;
@@ -156,9 +167,10 @@ public:
 
     Y_FORCE_INLINE std::optional<ui64> TryReserveBatch(
         TArrayRef<TPageFetchImpl<TTraits>> pages,
-        bool readAhead = false) noexcept
+        bool readAhead = false,
+        const TFetchBatchSize* measured = nullptr) noexcept
     {
-        return Cache_.Fetches_.TryReserveBatch(SpaceOp_, pages, readAhead);
+        return Cache_.Fetches_.TryReserveBatch(SpaceOp_, pages, readAhead, measured);
     }
 
 private:
@@ -235,6 +247,15 @@ public:
         return true;
     }
 
+    Y_FORCE_INLINE bool MeasureAndCheckWaiters(
+        const TCacheImpl<TTraits>& cache,
+        TFetchBatchSize& total) const noexcept
+    {
+        const auto& handle = cache.Space_->OwnedHandle(Page_.CacheItem());
+        const auto* fetch = AddPendingSize(handle, total);
+        return (Primary_ && Primary_->IsActive()) || (fetch && fetch->HasActiveWaiters());
+    }
+
     Y_FORCE_INLINE bool HasActiveWaiters() const noexcept {
         if (Primary_ && Primary_->IsActive()) {
             return true;
@@ -282,6 +303,23 @@ private:
     explicit TPageFetchImpl(TPageCacheItem page) noexcept
         : Page_(page)
     {}
+
+    Y_FORCE_INLINE const TPageFetchState* AddPendingSize(
+        const THandle& handle,
+        TFetchBatchSize& total) const noexcept
+    {
+        const auto state = THandleState::FromRaw(handle.State.load(std::memory_order_acquire));
+        Y_ABORT_UNLESS(Page_.CacheItem().Matches(state) && state.IsPageKind() && state.IsPending());
+        const auto* fetch = handle.Payload.PendingPage.Fetch.load(std::memory_order_acquire);
+        Y_ABORT_UNLESS(!FetchState_ || fetch == FetchState_.Get());
+        const ui64 size = handle.Payload.PendingPage.Size.load(std::memory_order_relaxed);
+        total.PayloadBytes += size;
+        if (state.IsWaitingForMemory()) {
+            total.ReservationBytes += TCacheItems<TTraits>::AccountedPageBytes(size);
+            ++total.Waiting;
+        }
+        return fetch;
+    }
 
     const TPageFetchState* State() const noexcept {
         if (FetchState_ || !Page_) {

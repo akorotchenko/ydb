@@ -433,10 +433,11 @@ public:
     // Returns the I/O payload size, excluding the cache's per-page allocation overhead
     Y_FORCE_INLINE std::optional<ui64> TryReserveFetchBatch(
             TArrayRef<TPageFetchImpl<TTraits>> pages,
-            bool readAhead = false) noexcept
+            bool readAhead = false,
+            const TFetchBatchSize* measured = nullptr) noexcept
     {
         auto cacheOp = BeginOperation();
-        return cacheOp.Fetches().TryReserveBatch(pages, readAhead);
+        return cacheOp.Fetches().TryReserveBatch(pages, readAhead, measured);
     }
 
     // Advisory read-only snapshots; actual admission must still acquire its resources

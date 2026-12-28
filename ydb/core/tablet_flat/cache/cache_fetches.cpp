@@ -354,25 +354,18 @@ template <class TTraits>
 std::optional<ui64> TCachePageFetches<TTraits>::TryReserveBatch(
     TSpaceOperation& spaceOp,
     TArrayRef<TPageFetchImpl<TTraits>> pages,
-    bool readAhead) noexcept
+    bool readAhead,
+    const TFetchBatchSize* measured) noexcept
 {
-    ui64 waiting = 0;
-    ui64 payloadBytes = 0;
-    ui64 reservationBytes = 0;
-    for (auto& page : pages) {
-        const TCacheItem item = page.CacheItem().CacheItem();
-        THandle& handle = spaceOp.Handles()[item.Index()];
-        const auto state = THandleState::FromRaw(handle.State.load(std::memory_order_acquire));
-        Y_ABORT_UNLESS(item.Matches(state) && state.IsPageKind() && state.IsPending());
-        Y_ABORT_UNLESS(
-            !page.FetchState_ || handle.Payload.PendingPage.Fetch == page.FetchState_.Get());
-        const ui64 size = handle.Payload.PendingPage.Size.load(std::memory_order_relaxed);
-        payloadBytes += size;
-        if (state.IsWaitingForMemory()) {
-            reservationBytes += TCacheItems<TTraits>::AccountedPageBytes(size);
-            ++waiting;
+    TFetchBatchSize total;
+    if (measured) {
+        total = *measured;
+    } else {
+        for (const auto& page : pages) {
+            page.AddPendingSize(spaceOp.Handles()[page.CacheItem().Index()], total);
         }
     }
+    auto& [payloadBytes, reservationBytes, waiting] = total;
     // Reserve the missing batch as a whole; two non-transactional requests must not each
     // hold a partial batch while waiting for the other one's bytes.
     if (readAhead) {
