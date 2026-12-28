@@ -1564,12 +1564,13 @@ public: // Cache helpers
         EStickyState sticky,
         bool reserved = true,
         bool collectionOwnerHeld = false,
+        TCollection* owner = nullptr,
         bool lazyFetch = false,
         bool producerRef = false) noexcept
     {
         Items().InitializePage(
             cacheItem, collection, offset, hashHigh16, size, type, crc32, sticky, reserved,
-            collectionOwnerHeld, lazyFetch, producerRef);
+            collectionOwnerHeld, owner, lazyFetch, producerRef);
     }
 
     Y_FORCE_INLINE TCachePageRefImpl<TTraits> BuildPageRef(

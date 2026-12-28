@@ -828,7 +828,8 @@ bool TCache::PrepareCandidate(TSpaceOperation& spaceOp, TPageInsertCandidate& ca
     cacheOp.InitializePage(
         cacheItem, collection, candidate.Key.Word(1), static_cast<ui16>(candidate.Hash >> 16),
         candidate.Size, candidate.Type, candidate.Crc32, sticky, reserved,
-        candidate.CollectionOwnerHeld, lazyFetch, candidate.ResolveLocation != nullptr);
+        candidate.CollectionOwnerHeld, candidate.CollectionOwnerHeld ? owner : nullptr, lazyFetch,
+        candidate.ResolveLocation != nullptr);
     THandle& initialized = spaceOp.Handles()[cacheItem.Index()];
     const bool wantsInMemory =
         !THandleState::FromRaw(initialized.State.load(std::memory_order_relaxed)).IsStickyField()
@@ -1116,7 +1117,7 @@ bool TCache::AllocatePageBatch(
         cacheOp.InitializePage(
             cacheItem, collection.CacheItem, candidate.Key.Word(1),
             static_cast<ui16>(candidate.Hash >> 16), candidate.Size, candidate.Type,
-            candidate.Crc32, sticky, reserved, true);
+            candidate.Crc32, sticky, reserved, true, &collection);
         spaceOp.Handles()[cacheItem.Index()].Payload.PendingPage.Fetch->InMemoryReservation_ =
             std::move(candidate.InMemoryReservation);
         candidate.CacheItem = cacheItem;

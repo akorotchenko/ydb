@@ -171,6 +171,7 @@ private:
         EStickyState sticky,
         bool reserved,
         bool collectionOwnerHeld,
+        TCollection* owner = nullptr,
         bool lazyFetch = false,
         bool producerRef = false) noexcept;
     void InitializeCollection(
@@ -296,12 +297,13 @@ public:
         EStickyState sticky,
         bool reserved,
         bool collectionOwnerHeld,
+        TCollection* owner = nullptr,
         bool lazyFetch = false,
         bool producerRef = false) noexcept
     {
         Cache_.Items_.InitializePage(
             SpaceOp_, cacheItem, collection, offset, hashHigh16, size, type, crc32, sticky,
-            reserved, collectionOwnerHeld, lazyFetch, producerRef);
+            reserved, collectionOwnerHeld, owner, lazyFetch, producerRef);
     }
 
     Y_FORCE_INLINE void InitializeCollection(

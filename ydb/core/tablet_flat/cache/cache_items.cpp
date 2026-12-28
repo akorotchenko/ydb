@@ -464,6 +464,7 @@ void TCacheItems<TTraits>::InitializePage(
     EStickyState sticky,
     bool reserved,
     bool collectionOwnerHeld,
+    TCollection* owner,
     bool lazyFetch,
     bool producerRef) noexcept
 {
@@ -488,7 +489,10 @@ void TCacheItems<TTraits>::InitializePage(
     handle.Metadata.Type = type;
     handle.Metadata.Crc32 = crc32;
     Y_DEBUG_ABORT_UNLESS(!handle.Payload.PendingPage.Fetch);
-    if (TCollection* owner = collectionsOp.PageCollection(handle)) {
+    if (!collectionOwnerHeld || !owner) {
+        owner = collectionsOp.PageCollection(collection);
+    }
+    if (owner) {
         const THandle& collection = spaceOp.Handles()[owner->CacheItem.CacheItem().Index()];
         const THandleState state =
             THandleState::FromRaw(collection.State.load(std::memory_order_acquire));
