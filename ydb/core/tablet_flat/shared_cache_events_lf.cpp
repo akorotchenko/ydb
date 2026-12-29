@@ -332,7 +332,14 @@ void TPageRequestCompletion::SendResult(THolder<TEvResult> result) noexcept {
     if (Notify_) {
         const auto* local = TProdTraits::GetLocalNotifications(ActorSystem_, Notify_);
         if (local && local->Answered && CompletionId_ && result->Status == NKikimrProto::OK) {
-            local->Answered->push_back(CompletionId_);
+            auto& answer = local->Answered->emplace_back();
+            answer.CompletionId = CompletionId_;
+            if (ReplyTo_ == Notify_) {
+                // Only preload and B-tree walk requests reply to the cache actor itself
+                answer.EventCookie = EventCookie_;
+                answer.InternalResult = std::move(result);
+                return;
+            }
         } else {
             ActorSystem_->Send(
                 Notify_, new TEvRequestAnswered(result->Status, CompletionId_), 0, 0);

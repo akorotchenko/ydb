@@ -7,6 +7,7 @@
 #include <library/cpp/containers/stack_vector/stack_vec.h>
 
 #include <util/generic/function_ref.h>
+#include <util/generic/ptr.h>
 
 #include <array>
 
@@ -18,6 +19,8 @@ class TActorSystem;
 }
 
 namespace NKikimr::NSharedCache {
+
+struct TEvResult;
 
 enum class ECacheHookPoint {
     AfterPageRetierClaim,
@@ -104,12 +107,20 @@ struct TProdTraits {
     void NotifyCollectionReady(const TLogoBlobID& collectionId, TCollectionCacheItem cacheItem)
         const noexcept;
 
+    struct TLocalAnswer {
+        ui64 CompletionId;
+        ui64 EventCookie;
+        THolder<TEvResult> InternalResult;
+    };
+
+    using TLocalAnswers = TStackVec<TLocalAnswer, 1>;
+
     struct TLocalNotifications {
         NActors::TActivationContext* Activation;
         NActors::TActorSystem* ActorSystem;
         TActorId Actor;
         TFunctionRef<void(TCollection&, ui64, const NTable::NPage::TPageLocation&)> Queue;
-        TStackVec<ui64, 4>* Answered = nullptr;
+        TLocalAnswers* Answered = nullptr;
         bool ResourceWake = false;
     };
 

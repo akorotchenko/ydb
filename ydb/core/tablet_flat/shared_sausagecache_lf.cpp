@@ -2018,9 +2018,13 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
     }
 
     void Handle(NSharedCache::TEvResult::TPtr& ev, const TActorContext&) {
-        if (ev->Cookie == InMemoryPreloadResultCookie) {
-            const ui64 requestId = ev->Get()->Cookie;
-            auto* collection = FindTrackedCollection(ev->Get()->PageCollection->Label());
+        OnInternalResult(ev->Cookie, *ev->Get());
+    }
+
+    void OnInternalResult(ui64 eventCookie, const NSharedCache::TEvResult& result) {
+        if (eventCookie == InMemoryPreloadResultCookie) {
+            const ui64 requestId = result.Cookie;
+            auto* collection = FindTrackedCollection(result.PageCollection->Label());
             Y_ENSURE(collection && collection->GetActorState());
             auto& requests = collection->GetActorState()->InMemoryPreloadRequests;
             auto requestIt = requests.find(requestId);
@@ -2033,7 +2037,7 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
             if ((collection->GetCacheMode() == ECacheMode::TryKeepInMemory)
                 && request.Generation == collection->InMemoryGeneration())
             {
-                if (ev->Get()->Status == NKikimrProto::OK) {
+                if (result.Status == NKikimrProto::OK) {
                     Walks.IndexPagesChanged(collection->Id());
                 } else if (!request.Admitted) {
                     auto& pending = PendingInMemoryPages[collection->Id()];
@@ -2054,7 +2058,7 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
                     Walks.InvalidateIndexCollection(collection->Id());
                     for (const auto& owner : collection->GetActorState()->InMemoryOwners) {
                         NotifyInMemOwnerAboutError(
-                            collection->PageCollection(), ev->Get()->Status, owner);
+                            collection->PageCollection(), result.Status, owner);
                     }
                 }
             }
@@ -2062,16 +2066,16 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
             return;
         }
 
-        Y_ENSURE(ev->Cookie == WalkResultCookie);
-        const ui64 requestId = ev->Get()->Cookie;
+        Y_ENSURE(eventCookie == WalkResultCookie);
+        const ui64 requestId = result.Cookie;
         auto requestIt = WalkRequests.find(requestId);
         Y_ENSURE(requestIt != WalkRequests.end());
         const TLogoBlobID walkCollectionId = requestIt->second;
         WalkRequests.erase(requestIt);
-        if (ev->Get()->Status != NKikimrProto::OK && ev->Get()->Status != NKikimrProto::RACE) {
+        if (result.Status != NKikimrProto::OK && result.Status != NKikimrProto::RACE) {
             Walks.InvalidateRun(walkCollectionId);
         } else {
-            Walks.IndexPagesChanged(ev->Get()->PageCollection->Label());
+            Walks.IndexPagesChanged(result.PageCollection->Label());
         }
         Walks.FinishFetch(walkCollectionId);
     }
@@ -3008,7 +3012,7 @@ public:
             DeferredEvents.emplace_back(ev.Release());
             return;
         }
-        TStackVec<ui64, 4> answered;
+        TProdTraits::TLocalAnswers answered;
         bool queuedEviction = false;
         const auto enqueue = [&](TCollection& collection, ui64 generation,
                                  const TPageLocation& location) {
@@ -3066,8 +3070,11 @@ public:
         // A hit can complete during admission while Requests or a queue is being traversed.
         // Fall back to events during cleanup so reentry cannot extend the list we are draining.
         sink.Answered = nullptr;
-        for (ui64 completionId : answered) {
-            OnRequestAnswered(completionId, NKikimrProto::OK);
+        for (const auto& answer : answered) {
+            OnRequestAnswered(answer.CompletionId, NKikimrProto::OK);
+            if (answer.InternalResult) {
+                OnInternalResult(answer.EventCookie, *answer.InternalResult);
+            }
         }
         if (sink.ResourceWake) {
             StalledInMemoryGrowth = {};
@@ -3082,6 +3089,8 @@ public:
         if (Walks.HasActiveWalks()) {
             Walks.Advance();
         }
+        // Keep the result pages pinned through walk parsing, then release them before GC
+        answered.clear();
         DoGC();
         // Earlier evictions are visible to this pass; later ones may need a fresh budget snapshot
         queuedEviction = false;

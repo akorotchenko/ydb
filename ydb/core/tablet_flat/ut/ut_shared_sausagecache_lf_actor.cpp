@@ -3080,7 +3080,17 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
         UNIT_ASSERT_VALUES_EQUAL(preload.ChargedBytes, PAGE_TOTAL_SIZE);
         UNIT_ASSERT_VALUES_EQUAL(preload.Locations.size(), 1);
 
+        // Let the final pending reference publish outside the cache actor.
+        TPageFetch follower;
+        TCacheItemRef pending;
+        UNIT_ASSERT(
+            AdmitTransactionPage(collection, _P(0), follower, pending)
+            == ECacheResultStatus::Pending);
         sharedCache.Provide(sharedCache.Collection1, { _P(0) });
+        sharedCache.Runtime.WaitFor("preload I/O completed", [&] {
+            return sharedCache.Counters->LoadInFlyPages->Val() == 0;
+        });
+        pending.Drop();
         sharedCache.Runtime.WaitFor(
             "preload result held after request acknowledgement",
             [&] {
@@ -3175,6 +3185,14 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
         TSharedCacheConfig config = TSharedPageCacheMock::DefaultConfig();
         config.SetMemoryLimit(128_MB);
         TSharedPageCacheMock sharedCache(config);
+        ui32 selfResults = 0;
+        auto observer = sharedCache.Runtime.AddObserver<TEvResult>([&](TEvResult::TPtr& event) {
+            if (event->GetRecipientRewrite() == sharedCache.ActorId
+                && event->Get()->Status == NKikimrProto::OK)
+            {
+                ++selfResults;
+            }
+        });
         const TPageLocation root = _P(0, EPage::DataPage);
         TEvAttach::TBtreeSeed seed;
         seed.IndexCollectionId = sharedCache.Collection1->Label();
@@ -3196,6 +3214,22 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
             TDuration::Seconds(5));
         UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->LoadInFlyPages->Val(), 0);
         UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->ActivePages->Val(), 1);
+
+        // A regular index-only walk fetches its leaf through the asynchronous queue.
+        seed.IndexCollectionId = sharedCache.Collection2->Label();
+        seed.DataCollectionId = sharedCache.Collection2->Label();
+        seed.Root = _P(0, EPage::BTreeIndexV2);
+        seed.LevelCount = 1;
+        seed.QueueDataPages = false;
+        sharedCache.Attach(
+            sharedCache.Sender2, sharedCache.Collection2, ECacheMode::Regular, { seed });
+        sharedCache.CheckFetches({ TFetch{ 10, sharedCache.Collection2, { seed.Root } } });
+        sharedCache.Provide(sharedCache.Collection2, { seed.Root }, ASYNC_QUEUE_COOKIE);
+        sharedCache.CheckFetches({});
+        observer.Remove();
+        UNIT_ASSERT_VALUES_EQUAL(selfResults, 0);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PendingRequests->Val(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->SucceedRequests->Val(), 2);
     }
 
     Y_UNIT_TEST(CoreInMemoryLeafWalkWaitsForPreloadBudget) {
