@@ -14,7 +14,6 @@
 #include <ydb/library/actors/testlib/test_runtime.h>
 #include <library/cpp/testing/unittest/registar.h>
 
-#include <flat_sausagecache_lf.h>
 #include <flat_executor_bootlogic.h>
 #include <flat_page_btree_index_writer.h>
 #include <flat_page_other.h>
@@ -580,8 +579,7 @@ struct TSharedPageCacheMock {
         TVector<TEvAttach::TBtreeSeed> btreeSeeds = {},
         bool metadataOnly = false,
         bool replayStickyWalk = false,
-        bool stickyPages = true,
-        TIntrusivePtr<TCollectionOwnerStats> ownerStats = {})
+        bool stickyPages = true)
     {
         if (metadataOnly) {
             collection->MetaPagesOverride = static_cast<ui32>(collection->PageTypes.size());
@@ -589,8 +587,7 @@ struct TSharedPageCacheMock {
         const ECacheMode mode = cacheMode == ECacheMode::Regular && metadataOnly && stickyPages
             ? ECacheMode::Sticky
             : cacheMode;
-        auto attach = new TEvAttach(
-            collection, mode, std::move(btreeSeeds), replayStickyWalk, std::move(ownerStats));
+        auto attach = new TEvAttach(collection, mode, std::move(btreeSeeds), replayStickyWalk);
         Send(
             sender, attach,
             1); // These tests inspect the core item in the optional acknowledgement.
@@ -1399,100 +1396,6 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
         sharedCache.Provide(sharedCache.Collection1, { page }, CORE_FETCH_COOKIE);
         sharedCache.CheckResults({ TFetch{ 1, sharedCache.Collection1, {} } }, NKikimrProto::RACE);
         UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->LoadInFlyPages->Val(), 0);
-    }
-
-    Y_UNIT_TEST(OwnerStatsFollowRegistrationModeAndResidentBytes) {
-        TSharedPageCacheMock sharedCache;
-        auto first = MakeIntrusive<TCollectionOwnerStats>();
-        auto second = MakeIntrusive<TCollectionOwnerStats>();
-        const auto attach = [&](TActorId owner, ECacheMode mode,
-                                const TIntrusivePtr<TCollectionOwnerStats>& stats)
-        {
-            sharedCache.Attach(owner, sharedCache.Collection1, mode, {}, true, false, false, stats);
-        };
-        attach(sharedCache.Sender1, ECacheMode::Sticky, first);
-        attach(sharedCache.Sender1, ECacheMode::Sticky, first);
-        attach(sharedCache.Sender2, ECacheMode::Regular, second);
-        UNIT_ASSERT_VALUES_EQUAL(first->Read().PageCollections, 1);
-        UNIT_ASSERT_VALUES_EQUAL(second->Read().PageCollections, 1);
-        const auto page = _P(1, EPage::DataPage);
-        sharedCache.Request(sharedCache.Sender1, sharedCache.Collection1, { page });
-        sharedCache.CheckFetches({ TFetch{ 10, sharedCache.Collection1, { page } } });
-        sharedCache.Provide(sharedCache.Collection1, { page });
-        sharedCache.CheckResults({ TFetch{ 1, sharedCache.Collection1, { _P(1) } } });
-        sharedCache.Runtime.WaitFor("resident owner statistics", [&] {
-            return first->Read().SharedBodyBytes == PAGE_TOTAL_SIZE
-                && second->Read().SharedBodyBytes == PAGE_TOTAL_SIZE;
-        });
-        UNIT_ASSERT_VALUES_EQUAL(first->Read().StickyBytes, PAGE_TOTAL_SIZE);
-        UNIT_ASSERT_VALUES_EQUAL(second->Read().StickyBytes, 0);
-        attach(sharedCache.Sender2, ECacheMode::TryKeepInMemory, second);
-        UNIT_ASSERT_VALUES_EQUAL(
-            second->Read().TryKeepInMemoryBytes, sharedCache.Collection1->BackingSize());
-        attach(sharedCache.Sender1, ECacheMode::Regular, first);
-        UNIT_ASSERT_VALUES_EQUAL(first->Read().StickyBytes, 0);
-        attach(sharedCache.Sender2, ECacheMode::Regular, second);
-        UNIT_ASSERT_VALUES_EQUAL(second->Read().TryKeepInMemoryBytes, 0);
-        sharedCache.SetLimit(0).Wakeup();
-        sharedCache.Runtime.WaitFor("evicted owner statistics", [&] {
-            return first->Read().SharedBodyBytes == 0 && second->Read().SharedBodyBytes == 0;
-        });
-        sharedCache.Detach(sharedCache.Sender1, sharedCache.Collection1);
-        sharedCache.Detach(sharedCache.Sender1, sharedCache.Collection1);
-        UNIT_ASSERT_VALUES_EQUAL(first->Read().PageCollections, 0);
-        sharedCache.Unregister(sharedCache.Sender2);
-        UNIT_ASSERT_VALUES_EQUAL(second->Read().PageCollections, 0);
-    }
-
-    Y_UNIT_TEST(OwnerStatsCoalesceByteChangesBeforeAcknowledgement) {
-        auto config = TSharedPageCacheMock::DefaultConfig();
-        config.SetMemoryLimit(128_KB);
-        TSharedPageCacheMock sharedCache(config);
-        auto stats = MakeIntrusive<TCollectionOwnerStats>();
-        sharedCache.Attach(
-            sharedCache.Sender1, sharedCache.Collection1, ECacheMode::Regular, {}, false, false,
-            false, stats);
-        UNIT_ASSERT_VALUES_EQUAL(stats->Read().PageCollections, 1);
-        UNIT_ASSERT_VALUES_EQUAL(stats->Read().SharedBodyBytes, 0);
-
-        auto& cache = TCache::Get();
-        TCachePageRef second;
-        ui32 notifications = 0;
-        auto observer = sharedCache.Runtime.AddObserver<TEvCollectionBytesChanged>(
-            [&](TEvCollectionBytesChanged::TPtr& event) {
-                if (event->Get()->CollectionId != sharedCache.Collection1->Label()) {
-                    return;
-                }
-                if (++notifications == 1) {
-                    // This update coalesces before the actor acknowledges the first notification
-                    second = NTable::NTest::AdmitPage(
-                        cache, sharedCache.Collection1, _P(1), TSharedData::Copy(TString(10, 'b')));
-                    UNIT_ASSERT(second);
-                }
-            });
-        auto first = NTable::NTest::AdmitPage(
-            cache, sharedCache.Collection1, _P(0), TSharedData::Copy(TString(10, 'a')));
-        UNIT_ASSERT(first);
-        sharedCache.Runtime.WaitFor(
-            "coalesced collection byte statistics",
-            [&] {
-                return stats->Read().SharedBodyBytes == 2 * PAGE_TOTAL_SIZE;
-            },
-            TDuration::Seconds(5));
-        sharedCache.Runtime.SimulateSleep(TDuration::MilliSeconds(1));
-        UNIT_ASSERT_VALUES_EQUAL(notifications, 1);
-
-        auto third = NTable::NTest::AdmitPage(
-            cache, sharedCache.Collection1, _P(2), TSharedData::Copy(TString(10, 'c')));
-        UNIT_ASSERT(third);
-        sharedCache.Runtime.WaitFor(
-            "collection byte notification after acknowledgement",
-            [&] {
-                return stats->Read().SharedBodyBytes == 3 * PAGE_TOTAL_SIZE;
-            },
-            TDuration::Seconds(5));
-        sharedCache.Runtime.SimulateSleep(TDuration::MilliSeconds(1));
-        UNIT_ASSERT_VALUES_EQUAL(notifications, 2);
     }
 
     Y_UNIT_TEST(LateStickyRequestDoesNotReattachDetachedOwner) {
@@ -4207,6 +4110,41 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
 
     Y_UNIT_TEST(ReviewR19FailurePreservesAnotherBlockedPageConsumer) {
         ReviewFailedRequestWithMemoryWait(true);
+    }
+
+    Y_UNIT_TEST(FastDemandBatchAnswersLocally) {
+        TSharedPageCacheMock sharedCache;
+        ui32 answers = 0;
+        auto observer = sharedCache.Runtime.AddObserver<TEvRequestAnswered>([&](auto&) {
+            ++answers;
+        });
+        const auto& descriptor = sharedCache.Collection1;
+        sharedCache.Attach(sharedCache.Sender1, descriptor);
+        auto collection = NTable::NTest::AdmitCollection(TCache::Get(), descriptor);
+        const auto request = [&](const TVector<TPageLocation>& locations) {
+            const ui64 cookie = ++sharedCache.RequestId;
+            auto* msg =
+                new TEvRequest(EPriority::Fast, descriptor, TVector<TPageLocation>{}, cookie);
+            for (const auto& location : locations) {
+                TCacheItemRef pending;
+                TPageFetch fetch;
+                UNIT_ASSERT(
+                    AdmitTransactionPage(collection, location, fetch, pending)
+                    == ECacheResultStatus::Inserted);
+                msg->Fetches.push_back(std::move(fetch));
+            }
+            sharedCache.Send(sharedCache.Sender1, msg, ui64(ERequestTypeCookie::Transaction));
+            sharedCache.CheckFetches({ TFetch{ 10 * locations.size(), descriptor, locations } });
+            sharedCache.Provide(descriptor, locations);
+            sharedCache.CheckResults({ TFetch{ cookie, descriptor, locations } });
+        };
+        request({ _P(0) });
+        request({ _P(1), _P(2) });
+        sharedCache.Runtime.SimulateSleep(TDuration::MilliSeconds(1));
+        observer.Remove();
+        UNIT_ASSERT_VALUES_EQUAL(answers, 0);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PendingRequests->Val(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->SucceedRequests->Val(), 2);
     }
 
     Y_UNIT_TEST(Request_Basics) {

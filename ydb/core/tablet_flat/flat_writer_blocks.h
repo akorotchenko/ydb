@@ -1,6 +1,6 @@
 #pragma once
 
-#include "flat_sausagecache_lf.h"
+#include "flat_sausage_fetch.h"
 #include "flat_sausage_packet.h"
 #include "flat_sausage_writer.h"
 #include "flat_sausage_solid.h"

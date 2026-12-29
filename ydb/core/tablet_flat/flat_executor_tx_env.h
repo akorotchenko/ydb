@@ -4,7 +4,6 @@
 #include "flat_transaction_pages.h"
 #include "flat_table_misc.h"
 #include "flat_part_store_cache.h"
-#include "flat_sausagecache_lf.h"
 #include "tablet_flat_executor.h"
 #include "flat_executor_snapshot.h"
 #include "flat_direct_part_writer.h"

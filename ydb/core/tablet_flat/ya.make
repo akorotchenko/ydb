@@ -58,7 +58,6 @@ SRCS(
     flat_sausagecache.cpp
     flat_sausagecache.h
     flat_sausagecache_lf.cpp
-    flat_sausagecache_lf.h
     flat_sausage_meta.cpp
     flat_part_charge_create.cpp
     flat_part_charge_range.cpp

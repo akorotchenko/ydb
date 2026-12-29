@@ -98,10 +98,6 @@ struct TProdTraits {
         const noexcept;
     void NotifyCollectionReady(const TLogoBlobID& collectionId, TCollectionCacheItem cacheItem)
         const noexcept;
-    void NotifyCollectionBytesChanged(
-        const TLogoBlobID& collectionId,
-        TCollectionCacheItem cacheItem) const noexcept;
-
     void NotifyInMemoryPageEviction(
         const TLogoBlobID& collectionId,
         TCollectionCacheItem cacheItem,
@@ -138,8 +134,6 @@ struct TTestTraits {
     void NotifyCollectionReady(const TLogoBlobID&, TCollectionCacheItem cacheItem) const noexcept {
         Invoke(ECacheHookPoint::CollectionReady, cacheItem.CacheItem());
     }
-
-    void NotifyCollectionBytesChanged(const TLogoBlobID&, TCollectionCacheItem) const noexcept {}
 
     static void* TryGetCache() noexcept {
         return HasCacheThreadIndex() ? CurrentCache : nullptr;

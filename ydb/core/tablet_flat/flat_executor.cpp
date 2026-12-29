@@ -4617,15 +4617,13 @@ void TExecutor::Handle(NOps::TEvResult *ops, TProdCompact *msg, bool cancelled) 
     }
 }
 
-void TExecutor::UpdateUsedTabletMemory() {
+void TExecutor::UpdateUsedTabletMemory(const TPageCacheStats& pageStats) {
     // Estimate memory usage for internal executor structures:
     UsedTabletMemory = 50_KB;
 
     // Count the number of bytes that can't be offloaded right now:
-    if (TPageCacheStats stats; PageCache->ReadStats(stats)) {
-        UsedTabletMemory += stats.StickyBytes;
-        UsedTabletMemory += stats.TryKeepInMemoryBytes;
-    }
+    UsedTabletMemory += pageStats.StickyBytes;
+    UsedTabletMemory += pageStats.TryKeepInMemoryBytes;
     UsedTabletMemory += TransactionPagesMemory;
 
     // Estimate memory used by internal database structures:
@@ -4650,7 +4648,9 @@ void TExecutor::UpdateCounters(const TActorContext &ctx) {
     TAutoPtr<TTabletCountersBase> externalTabletCounters;
 
     if (CounterEventsInFlight.RefCount() == 1) {
-        UpdateUsedTabletMemory();
+        TPageCacheStats pageStats{};
+        const bool hasPageStats = PageCache->ReadStats(pageStats);
+        UpdateUsedTabletMemory(pageStats);
 
         if (Counters) {
 
@@ -4729,11 +4729,15 @@ void TExecutor::UpdateCounters(const TActorContext &ctx) {
                 Counters->Simple()[TExecutorCounters::GC_BARRIERS_ACTIVE].Set(gcInfo.BarriersSetSize);
             }
 
-            if (TPageCacheStats stats; PageCache->ReadStats(stats)) {
-                Counters->Simple()[TExecutorCounters::CACHE_TOTAL_COLLECTIONS].Set(stats.PageCollections);
-                Counters->Simple()[TExecutorCounters::CACHE_TOTAL_SHARED_BODY].Set(stats.SharedBodyBytes);
-                Counters->Simple()[TExecutorCounters::CACHE_TOTAL_STICKY].Set(stats.StickyBytes);
-                Counters->Simple()[TExecutorCounters::CACHE_TOTAL_TRY_KEEP_IN_MEMORY].Set(stats.TryKeepInMemoryBytes);
+            if (hasPageStats) {
+                Counters->Simple()[TExecutorCounters::CACHE_TOTAL_COLLECTIONS].Set(
+                    pageStats.PageCollections);
+                Counters->Simple()[TExecutorCounters::CACHE_TOTAL_SHARED_BODY].Set(
+                    pageStats.SharedBodyBytes);
+                Counters->Simple()[TExecutorCounters::CACHE_TOTAL_STICKY].Set(
+                    pageStats.StickyBytes);
+                Counters->Simple()[TExecutorCounters::CACHE_TOTAL_TRY_KEEP_IN_MEMORY].Set(
+                    pageStats.TryKeepInMemoryBytes);
             }
 
             Counters->Simple()[TExecutorCounters::CACHE_TOTAL_USED].Set(TransactionPagesMemory);
@@ -5355,20 +5359,21 @@ void TExecutor::RenderHtmlPage(NMon::TEvRemoteHttpInfo::TPtr &ev) const {
             if (CompactionLogic)
                 CompactionLogic->OutputHtml(str, *scheme, cgi);
 
+            const auto pageStats = GetPageCollectionStats();
             TAG(TH3) {str << "Page collection cache:";}
             DIV_CLASS("row") {
-                str << "Total collections: " << GetPageCollectionStats().PageCollections;
+                str << "Total collections: " << pageStats.PageCollections;
             }
             DIV_CLASS("row") {
-                str << "Total bytes in shared cache: " << GetPageCollectionStats().SharedBodyBytes;
+                str << "Total bytes in shared cache: " << pageStats.SharedBodyBytes;
             }
             DIV_CLASS("row") {
-                str << "Total bytes marked as sticky: " << GetPageCollectionStats().StickyBytes;
+                str << "Total bytes marked as sticky: " << pageStats.StickyBytes;
             }
             DIV_CLASS("row") {
                 str
                     << "Total bytes for try-keep-in-memory mode: "
-                    << GetPageCollectionStats().TryKeepInMemoryBytes;
+                    << pageStats.TryKeepInMemoryBytes;
             }
             DIV_CLASS("row") {str << "Total bytes currently in use: " << TransactionPagesMemory; }
 

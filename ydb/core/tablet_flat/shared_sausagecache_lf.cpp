@@ -84,8 +84,6 @@ struct TRequest {
 
 struct TRegisteredCollection {
     TCacheCollectionRef Ref;
-    mutable bool ReportedStats =
-        false; // Already included in the owner's totals; not part of the set's key.
 
     struct THash {
         size_t operator()(const TRegisteredCollection& entry) const {
@@ -115,7 +113,6 @@ struct TRegisteredCollection {
 struct TCollectionOwner {
     THashSet<TRegisteredCollection, TRegisteredCollection::THash, TRegisteredCollection::TEqual>
         Collections;
-    TIntrusivePtr<TCollectionOwnerStats> Stats;
 };
 
 struct TQueuedRequest {
@@ -556,7 +553,7 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
             LOG_DEBUG_S(
                 *TlsActivationContext, NKikimrServices::TABLET_SAUSAGECACHE,
                 "Add page collection " << pageCollectionId);
-            collection.EnsureActorState().ReportedResidentBytes = collection.ResidentPageBytes();
+            collection.EnsureActorState();
             Counters.PageCollections->Inc();
             if (collection.GetCacheMode() != ECacheMode::Regular) {
                 Y_ENSURE(
@@ -894,83 +891,6 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
         return *collection;
     }
 
-    static void UpdateStat(std::atomic<ui64>& total, ui64 previous, ui64 current) {
-        if (current > previous) {
-            total.fetch_add(current - previous, std::memory_order_relaxed);
-        } else if (current < previous) {
-            const ui64 old = total.fetch_sub(previous - current, std::memory_order_relaxed);
-            Y_ENSURE(old >= previous - current);
-        }
-    }
-
-    void RegisterOwnerStats(
-        TCollection& collection,
-        const TActorId& owner,
-        const TIntrusivePtr<TCollectionOwnerStats>& stats)
-    {
-        if (!stats) {
-            return;
-        }
-        auto& entry = Owners.at(owner);
-        Y_ENSURE(!entry.Stats || entry.Stats == stats);
-        entry.Stats = stats;
-        const auto& registration = *entry.Collections.find(collection.CacheItem);
-        if (registration.ReportedStats) {
-            return;
-        }
-        registration.ReportedStats = true;
-        const auto* state = collection.GetActorState();
-        stats->PageCollections.fetch_add(1, std::memory_order_relaxed);
-        stats->SharedBodyBytes.fetch_add(state->ReportedResidentBytes, std::memory_order_relaxed);
-        if (state->StickyOwners.contains(owner)) {
-            stats->StickyBytes.fetch_add(state->ReportedResidentBytes, std::memory_order_relaxed);
-        }
-        if (state->InMemoryOwners.contains(owner)) {
-            stats->TryKeepInMemoryBytes.fetch_add(
-                collection.PageCollection()->BackingSize(), std::memory_order_relaxed);
-        }
-    }
-
-    void RemoveOwnerStats(
-        TCollection& collection,
-        const TActorId& owner,
-        const TCollectionOwner& entry,
-        const TRegisteredCollection& registration)
-    {
-        if (!registration.ReportedStats) {
-            return;
-        }
-        const auto* state = collection.GetActorState();
-        UpdateStat(entry.Stats->PageCollections, 1, 0);
-        UpdateStat(entry.Stats->SharedBodyBytes, state->ReportedResidentBytes, 0);
-        if (state->StickyOwners.contains(owner)) {
-            UpdateStat(entry.Stats->StickyBytes, state->ReportedResidentBytes, 0);
-        }
-        if (state->InMemoryOwners.contains(owner)) {
-            UpdateStat(
-                entry.Stats->TryKeepInMemoryBytes, collection.PageCollection()->BackingSize(), 0);
-        }
-    }
-
-    void UpdateCollectionStats(TCollection& collection) {
-        auto& state = *collection.GetActorState();
-        const ui64 previous = state.ReportedResidentBytes;
-        const ui64 current = collection.ResidentPageBytes();
-        if (previous == current) {
-            return;
-        }
-        state.ReportedResidentBytes = current;
-        for (const auto& owner : state.Owners) {
-            auto& entry = Owners.at(owner);
-            if (entry.Collections.find(collection.CacheItem)->ReportedStats) {
-                UpdateStat(entry.Stats->SharedBodyBytes, previous, current);
-                if (state.StickyOwners.contains(owner)) {
-                    UpdateStat(entry.Stats->StickyBytes, previous, current);
-                }
-            }
-        }
-    }
-
     bool RestartBlockedWalk(TQueuedRequest& waiting) {
         if (waiting.Completion->Locations().size() <= 1) {
             return false;
@@ -1076,10 +996,6 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
     void Handle(NSharedCache::TEvAttach::TPtr& ev, const TActorContext& ctx) {
         auto* msg = ev->Get();
         TCollection& collection = AttachCollection(msg->PageCollection, ev->Sender);
-        UpdateCollectionStats(collection);
-        RegisterOwnerStats(collection, ev->Sender, msg->OwnerStats);
-        const bool wasSticky = collection.GetActorState()->StickyOwners.contains(ev->Sender);
-        const bool wasInMemory = collection.GetActorState()->InMemoryOwners.contains(ev->Sender);
         if (msg->CacheMode == ECacheMode::Sticky) {
             collection.GetActorState()->StickyOwners.insert(ev->Sender);
         } else {
@@ -1091,19 +1007,6 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
         } else {
             TryMoveToRegularCache(collection, ev->Sender);
             UpdateIndexPreloadSelection(collection, ev->Sender, msg->BtreeSeeds);
-        }
-        const auto& entry = Owners.at(ev->Sender);
-        if (entry.Collections.find(collection.CacheItem)->ReportedStats) {
-            const bool sticky = collection.GetActorState()->StickyOwners.contains(ev->Sender);
-            const bool inMemory = collection.GetActorState()->InMemoryOwners.contains(ev->Sender);
-            UpdateStat(
-                entry.Stats->StickyBytes,
-                wasSticky ? collection.GetActorState()->ReportedResidentBytes : 0,
-                sticky ? collection.GetActorState()->ReportedResidentBytes : 0);
-            UpdateStat(
-                entry.Stats->TryKeepInMemoryBytes,
-                wasInMemory ? collection.PageCollection()->BackingSize() : 0,
-                inMemory ? collection.PageCollection()->BackingSize() : 0);
         }
         const bool resumedSticky = ApplyCollectionMode(collection, ctx);
         Walks.UpdateSeeds(
@@ -1292,7 +1195,7 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
             bytes += locations[index].Size;
             return index++;
         };
-        auto* first = msg.Fetches.size() > 1
+        auto* first = !msg.Fetches.empty()
                 && !msg.Pending
                 && !request.ReadAhead
                 && request.Priority == NBlockIO::EPriority::Fast
@@ -1932,16 +1835,6 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
         RequestPages(ev->Sender, ev->Cookie, *msg, collection);
     }
 
-    void Handle(NSharedCache::TEvCollectionBytesChanged::TPtr& ev, const TActorContext&) {
-        const auto* msg = ev->Get();
-
-        if (Cache->AcknowledgeCollectionBytes(msg->CacheItem)) {
-            if (auto* collection = GetTrackedCollection(msg->CacheItem, msg->CollectionId)) {
-                UpdateCollectionStats(*collection);
-            }
-        }
-    }
-
     void Handle(NSharedCache::TEvCollectionReleased::TPtr& ev, const TActorContext&) {
         const auto* msg = ev->Get();
         TCacheCollectionRef collection;
@@ -2001,7 +1894,12 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
     }
 
     void Handle(NSharedCache::TEvRequestAnswered::TPtr& ev, const TActorContext&) {
-        auto requestIt = Requests.find(ev->Get()->CompletionId);
+        OnRequestAnswered(ev->Get()->CompletionId, ev->Get()->Status);
+        RetryResourceWaits();
+    }
+
+    void OnRequestAnswered(ui64 completionId, ui64 status) {
+        auto requestIt = Requests.find(completionId);
         Y_ENSURE(requestIt != Requests.end());
         const TLogoBlobID collectionId = requestIt->second.CollectionId;
         const bool collectionTracked = requestIt->second.CollectionTracked;
@@ -2012,11 +1910,10 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
             TryDropExpiredCollection(*collection);
         }
         Counters.PendingRequests->Dec();
-        if (ev->Get()->Status == NKikimrProto::ERROR) {
+        if (status == NKikimrProto::ERROR) {
             PruneQueues();
         }
-        RetryResourceWaits();
-        if (ev->Get()->Status == NKikimrProto::OK) {
+        if (status == NKikimrProto::OK) {
             Counters.SucceedRequests->Inc();
         } else {
             Counters.FailedRequests->Inc();
@@ -2058,7 +1955,6 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
         Counters.Owners->Dec();
         for (const auto& registration : entry.Collections) {
             auto* collection = registration.Ref.Get();
-            RemoveOwnerStats(*collection, ev->Sender, entry, registration);
             Y_ENSURE(collection->GetActorState()->Owners.erase(ev->Sender));
             collection->GetActorState()->StickyOwners.erase(ev->Sender);
             Counters.PageCollectionOwners->Dec();
@@ -2097,7 +1993,6 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
         Y_ENSURE(ownerIt != Owners.end());
         const auto registration = ownerIt->second.Collections.find(collectionItem);
         Y_ENSURE(registration != ownerIt->second.Collections.end());
-        RemoveOwnerStats(*collection, ev->Sender, ownerIt->second, *registration);
         collection->GetActorState()->StickyOwners.erase(ev->Sender);
         ownerIt->second.Collections.erase(registration);
         Counters.PageCollectionOwners->Dec();
@@ -2664,6 +2559,7 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
             && data.Pages.size() == pages.size();
         bool failed = false;
         ui32 published = 0;
+        bool wake = false;
         {
             auto cacheOp = Cache->BeginOperation();
             for (ui32 index = 0; index < pages.size(); ++index) {
@@ -2687,11 +2583,11 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
             }
             // Publish all ready pages to future probes and wake waiters armed during the loop
             if (published) {
-                cacheOp.Fetches().NotifyResourcesAvailable();
+                wake = Cache->ClaimResourceWake();
             }
         }
 
-        pages.FinishBatch(published);
+        const ui64 answered = pages.FinishBatch(published, SelfId());
         if (failed) {
             PruneQueues();
         }
@@ -2705,6 +2601,15 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
             RequestFromQueue(ScanRequests);
         }
 
+        if (answered) {
+            OnRequestAnswered(answered, NKikimrProto::OK);
+        }
+        if (wake) {
+            StalledInMemoryGrowth = {};
+        }
+        if (answered || wake) {
+            RetryResourceWaits();
+        }
         ActualizeCacheSizeLimit();
     }
 
@@ -3117,7 +3022,6 @@ public:
             HFunc(NSharedCache::TEvRequestAnswered, Handle);
             HFunc(NSharedCache::TEvRetryPage, Handle);
             HFunc(NSharedCache::TEvCollectionReleased, Handle);
-            HFunc(NSharedCache::TEvCollectionBytesChanged, Handle);
             HFunc(NSharedCache::TEvInMemoryPageEvicted, Handle);
             HFunc(NSharedCache::TEvResourcesAvailable, Handle);
             HFunc(NSharedCache::TEvResult, Handle);

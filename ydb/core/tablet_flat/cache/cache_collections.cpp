@@ -64,7 +64,7 @@ void TCacheCollections<TTraits>::AccountReadyPageAdmission(
 {
     UpdateResidentPageBytes(owner, type, bytes);
     UpdateReadyPageBytes(owner, type, bytes);
-    PublishResidentPageBytes(owner);
+    PublishInMemoryEligibleBytes(owner);
 }
 
 template <class TTraits>
@@ -74,7 +74,7 @@ void TCacheCollections<TTraits>::AddResidentPageBytes(
     i64 bytes) noexcept
 {
     UpdateResidentPageBytes(owner, type, bytes);
-    PublishResidentPageBytes(owner);
+    PublishInMemoryEligibleBytes(owner);
 }
 
 template <class TTraits>
@@ -93,14 +93,6 @@ void TCacheCollections<TTraits>::UpdateResidentPageBytes(
     add(owner.ResidentPageBytes_);
     if (type == NTable::NPage::EPage::BTreeIndex) {
         add(owner.BTreeIndexV1ResidentBytes_);
-    }
-}
-
-template <class TTraits>
-void TCacheCollections<TTraits>::PublishResidentPageBytes(TCollection& owner) noexcept {
-    PublishInMemoryEligibleBytes(owner);
-    if (!owner.BytesNotificationPending_.exchange(true, std::memory_order_acq_rel)) {
-        Cache_.NotifyCollectionBytesChanged(owner.Id(), owner.CacheItem);
     }
 }
 

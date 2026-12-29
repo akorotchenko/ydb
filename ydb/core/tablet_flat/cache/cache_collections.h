@@ -35,11 +35,6 @@ public:
 
     void SetSkipBTreeIndexV1Shadow(TCollection& owner, bool skip) noexcept;
 
-    Y_FORCE_INLINE void AcknowledgeBytes(TCollection& owner) noexcept {
-        // Acquire coalesced updates before sampling bytes; later updates can schedule another notification
-        owner.BytesNotificationPending_.exchange(false, std::memory_order_acq_rel);
-    }
-
     static Y_FORCE_INLINE bool WantsStickyPage(const TCollection& collection) noexcept {
         return collection.CacheMode_.load(std::memory_order_acquire) == ECacheMode::Sticky;
     }
@@ -54,7 +49,6 @@ public:
 private:
     void UpdateResidentPageBytes(TCollection& owner, NTable::NPage::EPage type, i64 bytes) noexcept;
     void UpdateReadyPageBytes(TCollection& owner, NTable::NPage::EPage type, i64 bytes) noexcept;
-    void PublishResidentPageBytes(TCollection& owner) noexcept;
 
     friend class TCacheCollectionsOperation<TTraits>;
     friend class TCacheImpl<TTraits>;

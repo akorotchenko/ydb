@@ -659,7 +659,7 @@ struct TPageRequestSlot {
         EPageFetchCompletion status,
         TPagePublication* publication = nullptr) const noexcept;
     void CompleteReady(TCachePageRef page, ui32* published) const noexcept;
-    void FinishPublished(ui32 count) const noexcept;
+    ui64 FinishPublished(ui32 count, const NActors::TActorId& currentActor = {}) const noexcept;
 };
 
 static_assert(sizeof(TPageRequestSlot) == 16);

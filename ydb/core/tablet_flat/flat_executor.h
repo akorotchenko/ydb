@@ -4,7 +4,6 @@
 #include "flat_database.h"
 #include "flat_transaction_pages.h"
 #include "flat_dbase_change.h"
-#include "flat_sausagecache_lf.h"
 #include "flat_part_store.h"
 #include "flat_part_outset.h"
 #include "flat_part_loader.h"
@@ -701,7 +700,7 @@ class TExecutor
     void Handle(NBackup::TEvSnapshotStats::TPtr &ev);
     void Handle(NBackup::TEvChangelogStats::TPtr &ev);
 
-    void UpdateUsedTabletMemory();
+    void UpdateUsedTabletMemory(const TPageCacheStats& pageStats);
     void UpdateCounters(const TActorContext &ctx);
     void ForceSendCounters();
     void UpdateYellow();

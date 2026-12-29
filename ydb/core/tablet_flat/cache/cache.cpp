@@ -103,16 +103,6 @@ void TProdTraits::NotifyCollectionReady(
     }
 }
 
-void TProdTraits::NotifyCollectionBytesChanged(
-    const TLogoBlobID& collectionId,
-    TCollectionCacheItem cacheItem) const noexcept
-{
-    if (NotificationActorSystem && NotificationActor) {
-        NotificationActorSystem->Send(
-            NotificationActor, new TEvCollectionBytesChanged(collectionId, cacheItem), 0, 0);
-    }
-}
-
 void TProdTraits::NotifyResourcesAvailable() const noexcept {
     if (NotificationActorSystem && NotificationActor) {
         NotificationActorSystem->Send(NotificationActor, new TEvResourcesAvailable, 0, 0);

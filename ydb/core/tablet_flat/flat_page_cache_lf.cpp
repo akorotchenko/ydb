@@ -333,18 +333,23 @@ public:
 
 private:
     void RegisterCollection(
-        const TIntrusiveConstPtr<NPageCollection::IPageCollection>& collection,
+        const TCacheCollectionRef& collection,
         NTable::NPage::ECacheMode mode,
         TVector<NPageCollection::TBtreeSeed> btreeSeeds,
         bool replayStickyWalk,
         TPageCacheEventSender send);
 
+    struct TRegistration {
+        TCacheCollectionRef Collection;
+        NTable::NPage::ECacheMode Mode;
+    };
+
     bool Initialized_ = false;
-    TIntrusivePtr<NSharedCache::TCollectionOwnerStats> OwnerStats_ =
-        new NSharedCache::TCollectionOwnerStats;
+    THashMap<TLogoBlobID, TRegistration> Registrations_;
 };
 
 bool TLFExecutorPageCache::PrepareRegistration() {
+    Registrations_.clear();
     const bool replayStickyWalks = Initialized_;
     Initialized_ = true;
     return replayStickyWalks;
@@ -405,7 +410,8 @@ void TLFExecutorPageCache::RegisterCollection(
     TPageCacheEventSender send)
 {
     RegisterCollection(
-        partStore.GetPageCollectionRef(slot), mode, std::move(btreeSeeds), replayStickyWalk, send);
+        CheckedCast<const NTable::TCachePartStore*>(&partStore)->PageCollections.at(slot), mode,
+        std::move(btreeSeeds), replayStickyWalk, send);
 }
 
 void TLFExecutorPageCache::RegisterPseudoCollection(
@@ -413,25 +419,32 @@ void TLFExecutorPageCache::RegisterPseudoCollection(
     TPageCacheEventSender send)
 {
     RegisterCollection(
-        partStore.GetPseudoPageCollectionRef(), NTable::NPage::ECacheMode::Regular, {}, false,
-        send);
+        CheckedCast<const NTable::TCachePartStore*>(&partStore)->Pseudo,
+        NTable::NPage::ECacheMode::Regular, {}, false, send);
 }
 
 void TLFExecutorPageCache::RegisterCollection(
-    const TIntrusiveConstPtr<NPageCollection::IPageCollection>& collection,
+    const TCacheCollectionRef& collection,
     NTable::NPage::ECacheMode mode,
     TVector<NPageCollection::TBtreeSeed> btreeSeeds,
     bool replayStickyWalk,
     TPageCacheEventSender send)
 {
+    // Each registration owns the exact collection generation used by this executor
+    auto& registration = Registrations_[collection->Id()];
+    if (!registration.Collection || registration.Collection.CacheItem() != collection.CacheItem()) {
+        registration.Collection = collection.Acquire();
+    }
+    registration.Mode = mode;
     auto event = MakeHolder<NSharedCache::TEvAttach>(
-        collection, mode, std::move(btreeSeeds), replayStickyWalk, OwnerStats_);
+        collection->PageCollection(), mode, std::move(btreeSeeds), replayStickyWalk);
     send(std::move(event));
 }
 
 THolder<NActors::IEventBase> TLFExecutorPageCache::DetachCollection(
     const TLogoBlobID& collectionId)
 {
+    Registrations_.erase(collectionId);
     return MakeHolder<NSharedCache::TEvDetach>(collectionId);
 }
 
@@ -439,13 +452,18 @@ bool TLFExecutorPageCache::ReadStats(TPageCacheStats& stats) const noexcept {
     if (!Initialized_) {
         return false;
     }
-    const auto current = OwnerStats_->Read();
-    stats = {
-        .PageCollections = current.PageCollections,
-        .SharedBodyBytes = current.SharedBodyBytes,
-        .StickyBytes = current.StickyBytes,
-        .TryKeepInMemoryBytes = current.TryKeepInMemoryBytes,
-    };
+    stats = {};
+    stats.PageCollections = Registrations_.size();
+    for (const auto& [id, registration] : Registrations_) {
+        const auto& collection = *registration.Collection;
+        const ui64 bytes = collection.ResidentPageBytes();
+        stats.SharedBodyBytes += bytes;
+        if (registration.Mode == NTable::NPage::ECacheMode::Sticky) {
+            stats.StickyBytes += bytes;
+        } else if (registration.Mode == NTable::NPage::ECacheMode::TryKeepInMemory) {
+            stats.TryKeepInMemoryBytes += collection.PageCollection()->BackingSize();
+        }
+    }
     return true;
 }
 

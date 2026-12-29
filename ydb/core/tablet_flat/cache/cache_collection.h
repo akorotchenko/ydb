@@ -23,30 +23,6 @@ class TCacheImpl;
 
 using ECacheMode = NTable::NPage::ECacheMode;
 
-struct TPageCollectionStats {
-    ui64 PageCollections = 0;
-    ui64 SharedBodyBytes = 0;
-    ui64 StickyBytes = 0;
-    ui64 TryKeepInMemoryBytes = 0;
-};
-
-// One shared accumulator per executor, updated by the cache actor's owner registration.
-struct TCollectionOwnerStats : public TThrRefBase {
-    std::atomic<ui64> PageCollections{ 0 };
-    std::atomic<ui64> SharedBodyBytes{ 0 };
-    std::atomic<ui64> StickyBytes{ 0 };
-    std::atomic<ui64> TryKeepInMemoryBytes{ 0 };
-
-    TPageCollectionStats Read() const noexcept {
-        return {
-            .PageCollections = PageCollections.load(std::memory_order_relaxed),
-            .SharedBodyBytes = SharedBodyBytes.load(std::memory_order_relaxed),
-            .StickyBytes = StickyBytes.load(std::memory_order_relaxed),
-            .TryKeepInMemoryBytes = TryKeepInMemoryBytes.load(std::memory_order_relaxed),
-        };
-    }
-};
-
 struct TCollectionActorState;
 
 class TCollection {
@@ -195,7 +171,6 @@ private:
 
     // A nonblocking publisher folds concurrent counter/mode changes into core totals.
     std::atomic<ui32> InMemoryAccountingState_{ 0 };
-    std::atomic<bool> BytesNotificationPending_{ false };
     // Only the current publisher accesses these contributions.
     ui64 ReportedInMemoryEligibleResidentBytes_ = 0;
     ui64 ReportedInMemoryEligibleReadyBytes_ = 0;

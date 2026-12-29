@@ -233,9 +233,9 @@ TPageRequestCompletion::TAction TPageRequestCompletion::FinishPage(
     return action;
 }
 
-void TPageRequestCompletion::Apply(TAction action) noexcept {
+void TPageRequestCompletion::Apply(TAction action, bool notify) noexcept {
     if (action.Reply) {
-        SendResult(TakeResult(action.Reply));
+        SendResult(TakeResult(action.Reply), notify);
     }
     if (action.ReleasePages) {
         ReleasePages();
@@ -325,11 +325,11 @@ THolder<TEvResult> TPageRequestCompletion::TakeResult(ui64 reply) noexcept {
     return result;
 }
 
-void TPageRequestCompletion::SendResult(THolder<TEvResult> result) noexcept {
+void TPageRequestCompletion::SendResult(THolder<TEvResult> result, bool notify) noexcept {
     if (!result) {
         return;
     }
-    if (Notify_) {
+    if (notify && Notify_) {
         ActorSystem_->Send(Notify_, new TEvRequestAnswered(result->Status, CompletionId_), 0, 0);
     }
     ActorSystem_->Send(ReplyTo_, result.Release(), 0, EventCookie_);
@@ -396,10 +396,18 @@ void TPageRequestSlot::CompleteReady(TCachePageRef page, ui32* published) const 
         published);
 }
 
-void TPageRequestSlot::FinishPublished(ui32 count) const noexcept {
-    if (count) {
-        Owner->Apply(Owner->FinishPage({}, count));
+ui64 TPageRequestSlot::FinishPublished(ui32 count, const NActors::TActorId& currentActor) const noexcept {
+    if (!count) {
+        return 0;
     }
+    const auto action = Owner->FinishPage({}, count);
+    const bool local = action.Reply
+        && Owner->Status(action.Reply) == NKikimrProto::OK
+        && currentActor
+        && Owner->Notify_ == currentActor
+        && Owner->CompletionId_;
+    Owner->Apply(action, !local);
+    return local ? Owner->CompletionId_ : 0;
 }
 
 void TRequestPageWaiter::Complete(

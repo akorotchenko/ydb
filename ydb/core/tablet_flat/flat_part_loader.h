@@ -2,7 +2,6 @@
 #include "defs.h"
 #include "flat_part_store.h"
 #include "flat_part_walker.h"
-#include "flat_sausagecache_lf.h"
 #include "shared_cache_events_lf.h"
 #include "shared_cache_collection_load.h"
 #include "cache/cache.h"

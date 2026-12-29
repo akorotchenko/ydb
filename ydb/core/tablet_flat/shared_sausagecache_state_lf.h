@@ -26,7 +26,6 @@ struct TCollectionActorState {
     TSet<TActorId> Owners;
     THashMap<ui64, TInMemoryPreloadRequest> InMemoryPreloadRequests;
     ui64 PendingRequests = 0;
-    ui64 ReportedResidentBytes = 0;
 };
 
 } // namespace NKikimr::NSharedCache

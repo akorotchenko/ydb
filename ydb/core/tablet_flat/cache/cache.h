@@ -214,17 +214,6 @@ public:
     bool SetCollectionPagesCacheMode(TCollectionCacheItem collection, ECacheMode mode) noexcept;
     bool SetCollectionSkipBTreeIndexV1Shadow(TCollectionCacheItem collection, bool skip) noexcept;
 
-    Y_FORCE_INLINE bool AcknowledgeCollectionBytes(TCollectionCacheItem collection) noexcept {
-        auto cacheOp = BeginOperation();
-        TOperationItemRef<TTraits> ref(
-            cacheOp, cacheOp.TryAcquireStructural(collection.CacheItem()));
-        if (auto* owner = ref ? cacheOp.Collections().PageCollection(collection) : nullptr) {
-            Collections_.AcknowledgeBytes(*owner);
-            return true;
-        }
-        return false;
-    }
-
     void RecordPageMisses(ui64 pages, ui64 bytes) noexcept {
         RequestCounters_.Add(
             TCacheRequestStats{
@@ -424,6 +413,10 @@ public:
 
     ui64 AdmissionGeneration() const noexcept {
         return Memory_.AdmissionGeneration();
+    }
+
+    Y_FORCE_INLINE bool ClaimResourceWake() noexcept {
+        return Memory_.NotifyResourcesAvailable();
     }
 
     Y_FORCE_INLINE void ArmResourceWait() noexcept {
@@ -1054,7 +1047,7 @@ private:
     TryReserve(TSpaceOperation& spaceOp, ui64 bytes, ui64 pages = 0, bool preload = false) noexcept;
 
     Y_FORCE_INLINE void NotifyResourcesAvailable() noexcept {
-        if (Memory_.NotifyResourcesAvailable()) {
+        if (ClaimResourceWake()) {
             TTraits::NotifyResourcesAvailable();
         }
     }

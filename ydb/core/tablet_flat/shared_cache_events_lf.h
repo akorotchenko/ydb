@@ -45,8 +45,8 @@ enum EEv {
     EvInMemoryPageEvicted,
     EvResourcesAvailable,
     EvCollectionReleased,
-    EvCollectionBytesChanged,
-    EvCacheReadyRequest,
+    EvCacheReadyRequest =
+        EvCollectionReleased + 2, // Preserve event IDs after retiring byte notifications
     EvCacheReady,
     EvCollectionReady,
     EvCollectionRawReady,
@@ -97,7 +97,6 @@ struct TEvAttach : public TEventLocal<TEvAttach, EvAttach> {
 
     TIntrusiveConstPtr<NPageCollection::IPageCollection> PageCollection;
     ECacheMode CacheMode;
-    TIntrusivePtr<TCollectionOwnerStats> OwnerStats;
     // Authoritative for the sender: an empty vector withdraws that owner's walks.
     TVector<TBtreeSeed> BtreeSeeds;
     // Revisit unchanged sticky seeds after the owner's private cache is recreated.
@@ -110,11 +109,9 @@ struct TEvAttach : public TEventLocal<TEvAttach, EvAttach> {
             TIntrusiveConstPtr<NPageCollection::IPageCollection> pageCollection,
             ECacheMode cacheMode,
             TVector<TBtreeSeed> btreeSeeds,
-            bool replayStickyWalk = false,
-            TIntrusivePtr<TCollectionOwnerStats> ownerStats = {})
+            bool replayStickyWalk = false)
         : PageCollection(std::move(pageCollection))
         , CacheMode(cacheMode)
-        , OwnerStats(std::move(ownerStats))
         , BtreeSeeds(std::move(btreeSeeds))
         , ReplayStickyWalk(replayStickyWalk)
     {}
@@ -464,10 +461,10 @@ private:
     bool PublishPage(ui32 index, TCachePageRef& page) noexcept;
     TAction Update(EAction action, EReplyMode replyMode) noexcept;
     TAction FinishPage(TAction action, ui32 count = 1) noexcept;
-    void Apply(TAction action) noexcept;
+    void Apply(TAction action, bool notify = true) noexcept;
     void ReleasePages() noexcept;
     THolder<TEvResult> TakeResult(ui64 reply) noexcept;
-    void SendResult(THolder<TEvResult> result) noexcept;
+    void SendResult(THolder<TEvResult> result, bool notify) noexcept;
 
 private:
     NActors::TActorSystem* const ActorSystem_;
@@ -521,18 +518,6 @@ struct TEvRequestAnswered : public TEventLocal<TEvRequestAnswered, EvRequestAnsw
 
     const ui64 Status;
     const ui64 CompletionId;
-};
-
-struct TEvCollectionBytesChanged
-    : public TEventLocal<TEvCollectionBytesChanged, EvCollectionBytesChanged>
-{
-    TLogoBlobID CollectionId;
-    TCollectionCacheItem CacheItem;
-
-    TEvCollectionBytesChanged(const TLogoBlobID& collectionId, TCollectionCacheItem cacheItem)
-        : CollectionId(collectionId)
-        , CacheItem(cacheItem)
-    {}
 };
 
 // Page items drained, or the collection metadata was reclaimed; recheck this generation.

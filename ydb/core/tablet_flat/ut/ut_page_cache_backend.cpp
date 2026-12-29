@@ -178,14 +178,15 @@ Y_UNIT_TEST_SUITE_F(TLFPageCacheBackend, ::NKikimr::NTable::NTest::TTableCacheTe
         UNIT_ASSERT(part->PageCollections[dataSlot]->GetCacheMode() == ECacheMode::TryKeepInMemory);
     }
 
-    Y_UNIT_TEST(RegistrationKeepsOwnerStatsAcrossReplayAndModeUpdates) {
+    Y_UNIT_TEST(RegistrationSamplesLocalCollectionBytesAcrossReplayAndModeUpdates) {
         auto backend = MakeLFExecutorPageCache();
         TPageCacheStats stats;
         UNIT_ASSERT(!backend->ReadStats(stats));
         UNIT_ASSERT(!backend->PrepareRegistration());
         UNIT_ASSERT(backend->ReadStats(stats));
         UNIT_ASSERT_VALUES_EQUAL(stats.PageCollections, 0);
-        auto part = MakeRegistrationPart();
+        TSharedData body;
+        auto part = MakeRegistrationPart(false, nullptr, &body);
         const auto& descriptor = part->GetPageCollectionRef(0);
         TVector<NPageCollection::TBtreeSeed> seeds{
             { .IndexCollectionId = descriptor->Label(),
@@ -208,35 +209,55 @@ Y_UNIT_TEST_SUITE_F(TLFPageCacheBackend, ::NKikimr::NTable::NTest::TTableCacheTe
         UNIT_ASSERT(attached->PageCollection.Get() == descriptor.Get());
         UNIT_ASSERT(attached->CacheMode == NTable::NPage::ECacheMode::TryKeepInMemory);
         UNIT_ASSERT(attached->BtreeSeeds == seeds);
-        UNIT_ASSERT(attached->ReplayStickyWalk && attached->OwnerStats);
+        UNIT_ASSERT(attached->ReplayStickyWalk);
         UNIT_ASSERT(pseudo->PageCollection.Get() == part->GetPseudoPageCollection());
         UNIT_ASSERT(pseudo->CacheMode == NTable::NPage::ECacheMode::Regular);
         UNIT_ASSERT(pseudo->BtreeSeeds.empty() && !pseudo->ReplayStickyWalk);
-        UNIT_ASSERT(pseudo->OwnerStats == attached->OwnerStats);
 
-        auto* owner = attached->OwnerStats.Get();
-        owner->PageCollections.store(2, std::memory_order_relaxed);
-        owner->SharedBodyBytes.store(101, std::memory_order_relaxed);
-        owner->StickyBytes.store(23, std::memory_order_relaxed);
-        owner->TryKeepInMemoryBytes.store(47, std::memory_order_relaxed);
+        UNIT_ASSERT(backend->ReadStats(stats));
+        UNIT_ASSERT_VALUES_EQUAL(stats.PageCollections, 2);
+        UNIT_ASSERT_VALUES_EQUAL(stats.SharedBodyBytes, 0);
+        UNIT_ASSERT_VALUES_EQUAL(stats.TryKeepInMemoryBytes, descriptor->BackingSize());
+        const auto location = descriptor->GetLocation(0);
+        const auto bytes = location.Size + TSharedData::OverheadSize;
+        auto page = NTable::NTest::AdmitPage(TCache::Get(), descriptor, location, std::move(body));
+        UNIT_ASSERT(page);
+        UNIT_ASSERT(backend->ReadStats(stats));
+        UNIT_ASSERT_VALUES_EQUAL(stats.SharedBodyBytes, bytes);
+        UNIT_ASSERT_VALUES_EQUAL(stats.StickyBytes, 0);
+        backend->UpdateAttachment(
+            *part, 0, NTable::NPage::ECacheMode::Sticky, {}, EAttachmentUpdate::CacheMode, send);
+        UNIT_ASSERT(backend->ReadStats(stats));
+        UNIT_ASSERT_VALUES_EQUAL(stats.PageCollections, 2);
+        UNIT_ASSERT_VALUES_EQUAL(stats.StickyBytes, bytes);
+        UNIT_ASSERT_VALUES_EQUAL(stats.TryKeepInMemoryBytes, 0);
+
         UNIT_ASSERT(backend->PrepareRegistration());
+        UNIT_ASSERT(backend->ReadStats(stats));
+        UNIT_ASSERT_VALUES_EQUAL(stats.PageCollections, 0);
+        UNIT_ASSERT_VALUES_EQUAL(stats.SharedBodyBytes, 0);
         backend->UpdateAttachment(
             *part, 0, NTable::NPage::ECacheMode::Regular, {}, EAttachmentUpdate::CacheMode, send);
         const auto* update = CheckedCast<NSharedCache::TEvAttach*>(sent.back().Get());
-        UNIT_ASSERT(update->OwnerStats.Get() == owner);
         UNIT_ASSERT(update->CacheMode == NTable::NPage::ECacheMode::Regular);
         UNIT_ASSERT(update->BtreeSeeds.empty() && !update->ReplayStickyWalk);
         UNIT_ASSERT(backend->ReadStats(stats));
-        UNIT_ASSERT_VALUES_EQUAL(stats.PageCollections, 2);
-        UNIT_ASSERT_VALUES_EQUAL(stats.SharedBodyBytes, 101);
-        UNIT_ASSERT_VALUES_EQUAL(stats.StickyBytes, 23);
-        UNIT_ASSERT_VALUES_EQUAL(stats.TryKeepInMemoryBytes, 47);
+        UNIT_ASSERT_VALUES_EQUAL(stats.PageCollections, 1);
+        UNIT_ASSERT_VALUES_EQUAL(stats.SharedBodyBytes, bytes);
+        UNIT_ASSERT_VALUES_EQUAL(stats.StickyBytes, 0);
+        UNIT_ASSERT_VALUES_EQUAL(stats.TryKeepInMemoryBytes, 0);
+        UNIT_ASSERT(
+            TCache::Get().BeginOperation().Eviction().EvictFromHot(page.CacheItem().Index()));
+        page.Drop();
+        UNIT_ASSERT(TCache::Get().ReclaimCold());
+        UNIT_ASSERT(backend->ReadStats(stats));
+        UNIT_ASSERT_VALUES_EQUAL(stats.SharedBodyBytes, 0);
         auto detach = backend->DetachCollection(descriptor->Label());
         UNIT_ASSERT(
             CheckedCast<NSharedCache::TEvDetach*>(detach.Get())->PageCollectionId
             == descriptor->Label());
-        backend.Reset();
-        UNIT_ASSERT_VALUES_EQUAL(owner->Read().SharedBodyBytes, 101);
+        UNIT_ASSERT(backend->ReadStats(stats));
+        UNIT_ASSERT_VALUES_EQUAL(stats.PageCollections, 0);
     }
 
     Y_UNIT_TEST(TransactionRequestKeepsCollectionAliveThroughSend) {
@@ -610,7 +631,7 @@ Y_UNIT_TEST_SUITE_F(TLFPageCacheBackend, ::NKikimr::NTable::NTest::TTableCacheTe
         UNIT_ASSERT(attach->CacheMode == NTable::NPage::ECacheMode::TryKeepInMemory);
         UNIT_ASSERT_VALUES_EQUAL(attach->BtreeSeeds.size(), 1);
         UNIT_ASSERT(attach->BtreeSeeds.front().Root == location);
-        UNIT_ASSERT(!attach->OwnerStats && !attach->ReplayStickyWalk);
+        UNIT_ASSERT(!attach->ReplayStickyWalk);
         UNIT_ASSERT(
             protocol.MakeReadyRequest()->Type() == NSharedCache::TEvCacheReadyRequest::EventType);
         UNIT_ASSERT(

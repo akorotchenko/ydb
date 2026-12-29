@@ -10,6 +10,7 @@
 #include <ydb/core/tablet_flat/flat_sausage_packet.h>
 #include <ydb/core/tablet_flat/flat_sausage_record.h>
 #include <ydb/core/tablet_flat/flat_sausagecache.h>
+#include <ydb/core/tablet_flat/shared_handle.h>
 #include <ydb/core/tablet_flat/test/libs/table/cache_context.h>
 #include <ydb/core/tablet_flat/test/libs/table/test_writer.h>
 
@@ -23,6 +24,8 @@ namespace NKikimr::NTabletFlatExecutor {
 namespace {
 
 using namespace NTable;
+using NSharedCache::TSharedPageHandle;
+using NSharedCache::TSharedPageGCList;
 
 constexpr ui32 DataPages = 65'536;
 constexpr ui32 SparseDataPages = 4'096;

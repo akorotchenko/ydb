@@ -1,4 +1,3 @@
-#include "flat_sausagecache_lf.h"
 #include "cache/cache.h"
 
 namespace NKikimr::NSharedCache {

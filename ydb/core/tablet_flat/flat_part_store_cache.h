@@ -1,7 +1,7 @@
 #pragma once
 
 #include "flat_part_store.h"
-#include "flat_sausagecache_lf.h"
+#include "cache/cache.h"
 
 namespace NKikimr::NTable {
 
