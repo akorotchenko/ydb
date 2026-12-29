@@ -107,7 +107,7 @@ public:
                         NSharedCache::TCache::ExpectedPageSize, 0, hazards, capacity));
             }
             auto core = NSharedCache::TCache::Create(
-                NSharedCache::TCacheSpace::Create(capacity, capacity, CacheThreads_), cacheBytes);
+                capacity, capacity, CacheThreads_, cacheBytes);
             Y_ENSURE(core);
             Y_ENSURE(core->UpdateSoftLimitOverride(0));
         } catch (...) {

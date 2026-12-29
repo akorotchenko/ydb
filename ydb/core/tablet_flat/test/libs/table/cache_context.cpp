@@ -62,7 +62,7 @@ TTableCacheContext::TTableCacheContext(const NSharedCache::TCacheCapacityConfig&
     NSharedCache::TlsCacheThreadIndex = 0;
     try {
         auto cache = NSharedCache::TCache::Create(
-            NSharedCache::TCacheSpace::Create(capacity, capacity, *Threads_), capacity.Limit);
+            capacity, capacity, *Threads_, capacity.Limit);
         Y_ENSURE(cache);
     } catch (...) {
         NSharedCache::TlsCacheThreadIndex = NSharedCache::InvalidCacheThreadIndex;

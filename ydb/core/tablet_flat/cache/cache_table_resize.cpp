@@ -40,7 +40,7 @@ typename TCacheTable::EResizeStep TCacheTable::FindSplitBoundary(
         const ui64 key0 = handle.Key0.load(std::memory_order_acquire);
         const ui64 key1 = handle.Key1.load(std::memory_order_acquire);
         const ui64 key2 = handle.Payload.LoadWord(0);
-        Cache_.InvokeHook(ECacheHookPoint::BeforeTableItemValidation, result.Item);
+        Cache().InvokeHook(ECacheHookPoint::BeforeTableItemValidation, result.Item);
         const THandleState state =
             THandleState::FromRaw(handle.State.load(std::memory_order_acquire));
         if (!result.Item.Matches(state) || state.IsFree()) {
@@ -161,7 +161,7 @@ CACHE_TEMPLATE
 typename TCacheTable::EResizeStep TCacheTable::PrepareBucketSplit(
     TSpaceOperation& spaceOp) noexcept
 {
-    const TBucketResizeState resize = Cache_.Space_->BucketResizeState();
+    const TBucketResizeState resize = Cache().Space().BucketResizeState();
     const ui32 pairCount = resize.PairCount();
     if (!resize || resize.Phase() != EBucketResizePhase::Prepared || resize.Cursor() >= pairCount) {
         return EResizeStep::Blocked;
@@ -197,7 +197,7 @@ CACHE_TEMPLATE
 typename TCacheTable::EResizeStep TCacheTable::ActivateBucketSplitOrMerge(
     TSpaceOperation& spaceOp) noexcept
 {
-    const TBucketResizeState resize = Cache_.Space_->BucketResizeState();
+    const TBucketResizeState resize = Cache().Space().BucketResizeState();
     const ui32 pairCount = resize.PairCount();
     if (!resize || resize.Phase() != EBucketResizePhase::Prepared || resize.Cursor() >= pairCount) {
         return EResizeStep::Blocked;
@@ -227,7 +227,7 @@ typename TCacheTable::EResizeStep TCacheTable::ActivateBucketSplit(
         return step;
     }
     if (boundary.Item == marker) {
-        return Cache_.Space_->AdvanceBucketResizePhase(EBucketResizePhase::Activated)
+        return Cache().Space().AdvanceBucketResizePhase(EBucketResizePhase::Activated)
             ? EResizeStep::Complete
             : EResizeStep::Blocked;
     }
@@ -259,15 +259,15 @@ typename TCacheTable::EResizeStep TCacheTable::ActivateBucketSplit(
     {
         return EResizeStep::Retry;
     }
-    Cache_.InvokeHook(ECacheHookPoint::AfterGrowthBucketPublished, marker);
+    Cache().InvokeHook(ECacheHookPoint::AfterGrowthBucketPublished, marker);
     ui64 expected = boundary.Item.Raw();
     if (!boundary.Link->compare_exchange_strong(
             expected, marker.Raw(), std::memory_order_release, std::memory_order_acquire))
     {
         return EResizeStep::Retry;
     }
-    Cache_.InvokeHook(ECacheHookPoint::AfterBucketSplitActivated, marker);
-    return Cache_.Space_->AdvanceBucketResizePhase(EBucketResizePhase::Activated)
+    Cache().InvokeHook(ECacheHookPoint::AfterBucketSplitActivated, marker);
+    return Cache().Space().AdvanceBucketResizePhase(EBucketResizePhase::Activated)
         ? EResizeStep::Complete
         : EResizeStep::Blocked;
 }
@@ -303,8 +303,8 @@ typename TCacheTable::EResizeStep TCacheTable::ActivateBucketMerge(
     {
         return EResizeStep::Retry;
     }
-    Cache_.InvokeHook(ECacheHookPoint::AfterBucketSplitActivated, marker);
-    return Cache_.Space_->AdvanceBucketResizePhase(EBucketResizePhase::Activated)
+    Cache().InvokeHook(ECacheHookPoint::AfterBucketSplitActivated, marker);
+    return Cache().Space().AdvanceBucketResizePhase(EBucketResizePhase::Activated)
         ? EResizeStep::Complete
         : EResizeStep::Blocked;
 }
@@ -313,26 +313,26 @@ CACHE_TEMPLATE
 typename TCacheTable::EResizeStep TCacheTable::PublishBucketSplit(
     TSpaceOperation& spaceOp) noexcept
 {
-    const TBucketResizeState resize = Cache_.Space_->BucketResizeState();
+    const TBucketResizeState resize = Cache().Space().BucketResizeState();
     if (!resize
         || resize.Phase() != EBucketResizePhase::Activated
         || resize.Cursor() >= resize.PairCount())
     {
         return EResizeStep::Blocked;
     }
-    if (!Cache_.Space_->PublishBucketResizeCursor(resize.Cursor() + 1)) {
+    if (!Cache().Space().PublishBucketResizeCursor(resize.Cursor() + 1)) {
         return EResizeStep::Blocked;
     }
     const THandleState markerState = THandleState::FromRaw(
         spaceOp.Handles()[ResizeMarkerIndex].State.load(std::memory_order_relaxed));
     const TCacheItem marker = TCacheItem::Make(markerState.Version(), ResizeMarkerIndex);
-    Cache_.InvokeHook(ECacheHookPoint::AfterBucketResizeCursorPublished, marker);
+    Cache().InvokeHook(ECacheHookPoint::AfterBucketResizeCursorPublished, marker);
     return EResizeStep::Complete;
 }
 
 CACHE_TEMPLATE
 typename TCacheTable::EResizeStep TCacheTable::CloseBucketSplit(TSpaceOperation& spaceOp) noexcept {
-    const TBucketResizeState resize = Cache_.Space_->BucketResizeState();
+    const TBucketResizeState resize = Cache().Space().BucketResizeState();
     if (!resize
         || resize.Direction() != EBucketResize::Shrinking
         || resize.Phase() != EBucketResizePhase::CursorPublished
@@ -354,8 +354,8 @@ typename TCacheTable::EResizeStep TCacheTable::CloseBucketSplit(TSpaceOperation&
     {
         return EResizeStep::Retry;
     }
-    Cache_.InvokeHook(ECacheHookPoint::AfterShrinkBucketClosed, marker);
-    return Cache_.Space_->AdvanceBucketResizePhase(EBucketResizePhase::Closed)
+    Cache().InvokeHook(ECacheHookPoint::AfterShrinkBucketClosed, marker);
+    return Cache().Space().AdvanceBucketResizePhase(EBucketResizePhase::Closed)
         ? EResizeStep::Complete
         : EResizeStep::Blocked;
 }
@@ -364,8 +364,8 @@ CACHE_TEMPLATE
 typename TCacheTable::EResizeStep TCacheTable::RemoveBucketSplit(
     TSpaceOperation& spaceOp) noexcept
 {
-    auto cacheOp = Cache_.BindOperation(spaceOp);
-    const TBucketResizeState resize = Cache_.Space_->BucketResizeState();
+    auto cacheOp = Cache().BindOperation(spaceOp);
+    const TBucketResizeState resize = Cache().Space().BucketResizeState();
     if (!resize
         || (resize.Direction() == EBucketResize::Shrinking
             && resize.Phase() != EBucketResizePhase::Closed)
@@ -386,7 +386,7 @@ typename TCacheTable::EResizeStep TCacheTable::RemoveBucketSplit(
     const auto unlinkMarker = [&](const TFoundItem& markerLink, TCacheItem successor,
                                   TOperationItemRef& ownerRef) noexcept
     {
-        Cache_.InvokeHook(ECacheHookPoint::BeforeBucketSplitLinkClaim, markerLink.Owner);
+        Cache().InvokeHook(ECacheHookPoint::BeforeBucketSplitLinkClaim, markerLink.Owner);
         if (!markerLink.Owner.IsNull()) {
             ownerRef.Get() = TryAcquire(spaceOp, markerLink.Owner);
             if (!ownerRef) {
@@ -396,11 +396,11 @@ typename TCacheTable::EResizeStep TCacheTable::RemoveBucketSplit(
         const TCacheItem replacement =
             successor.IsNull() ? TCacheItem::Make(markerLink.Owner.Version(), 0) : successor;
         ui64 expected = markerIdentity.Raw();
-        Cache_.InvokeHook(ECacheHookPoint::BeforeTableLinkCas, markerLink.Owner);
+        Cache().InvokeHook(ECacheHookPoint::BeforeTableLinkCas, markerLink.Owner);
         const bool removed = markerLink.Link->compare_exchange_strong(
             expected, replacement.Raw(), std::memory_order_release, std::memory_order_acquire);
         if (removed) {
-            Cache_.InvokeHook(ECacheHookPoint::AfterTableLinkCas, markerLink.Owner);
+            Cache().InvokeHook(ECacheHookPoint::AfterTableLinkCas, markerLink.Owner);
         }
         return removed ? EResizeStep::Complete : EResizeStep::Retry;
     };
@@ -425,7 +425,7 @@ typename TCacheTable::EResizeStep TCacheTable::RemoveBucketSplit(
     {
         return EResizeStep::Blocked;
     }
-    Cache_.InvokeHook(ECacheHookPoint::AfterBucketSplitOwnerCheck, markerIdentity);
+    Cache().InvokeHook(ECacheHookPoint::AfterBucketSplitOwnerCheck, markerIdentity);
     const ui32 markerBucket =
         resize.Direction() == EBucketResize::Growing ? bucket | resize.SplitBit() : bucket;
     TFoundItem markerLink;
@@ -439,11 +439,11 @@ typename TCacheTable::EResizeStep TCacheTable::RemoveBucketSplit(
             return step;
         }
     }
-    Cache_.InvokeHook(ECacheHookPoint::AfterBucketSplitRemoved, markerIdentity);
+    Cache().InvokeHook(ECacheHookPoint::AfterBucketSplitRemoved, markerIdentity);
     cacheOp.ReleaseCleanup(markerIdentity);
     const ui32 pairCount = resize.PairCount();
     if (resize.Cursor() < pairCount) {
-        return Cache_.Space_->PrepareNextBucketResizePair() ? EResizeStep::Complete
+        return Cache().Space().PrepareNextBucketResizePair() ? EResizeStep::Complete
                                                             : EResizeStep::Blocked;
     }
     return EResizeStep::Complete;

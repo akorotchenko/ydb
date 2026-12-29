@@ -57,7 +57,7 @@ TPageFetchState* TCachePageFetches<TTraits>::EnsureState(THandle& handle, TCache
     if (current) {
         return current;
     }
-    Cache_.InvokeHook(ECacheHookPoint::BeforeFetchStateAllocation, item);
+    Cache().InvokeHook(ECacheHookPoint::BeforeFetchStateAllocation, item);
     auto* candidate = new TPageFetchState(TPageCacheItem::FromValidated(item));
     candidate->Preload_.store(false, std::memory_order_relaxed);
     candidate->Ref();
@@ -108,8 +108,8 @@ bool TCachePageFetches<TTraits>::Complete(
         handle->Payload.PendingPage.Size.load(std::memory_order_relaxed) == data.size());
     auto pending = pendingBuffers ? pendingBuffers->Take(data) : TCachePendingBuffers{};
     if (!pending) {
-        pending = Cache_.TrackPendingBuffers();
-        pending.AccountBuffer(Cache_.Accounting(), data);
+        pending = Cache().TrackPendingBuffers();
+        pending.AccountBuffer(Cache().Accounting(), data);
     }
     fetch.SetReady(std::move(data), std::move(pending));
     // Drop the I/O-owner ref; the last pending releaser performs MakeReadyState.
@@ -144,7 +144,7 @@ bool TCachePageFetches<TTraits>::CompleteLazy(
             fetch->Primary_ = primary;
             return Complete(owner, *fetch, std::move(data), pendingBuffers);
         }
-        Cache_.InvokeHook(ECacheHookPoint::BeforePendingFetchRefRelease, item);
+        Cache().InvokeHook(ECacheHookPoint::BeforePendingFetchRefRelease, item);
         const auto desired = state.WithState(EHandleState::Completing).WithFrequency(0);
         if (handle.State.compare_exchange_weak(
                 raw, desired.Raw(), std::memory_order_acq_rel, std::memory_order_acquire))
@@ -153,14 +153,14 @@ bool TCachePageFetches<TTraits>::CompleteLazy(
         }
     }
 
-    Cache_.InvokeHook(ECacheHookPoint::AfterFetchCompletingClaim, item);
+    Cache().InvokeHook(ECacheHookPoint::AfterFetchCompletingClaim, item);
     // Refs can return to one after a subscriber publishes its waiter. The acquire CAS
     // observes its release and seals the handle against further pending acquisitions.
     auto* fetch = handle.Payload.PendingPage.Fetch.load(std::memory_order_acquire);
     auto pending = pendingBuffers ? pendingBuffers->Take(data) : TCachePendingBuffers{};
     if (!pending) {
-        pending = Cache_.TrackPendingBuffers();
-        pending.AccountBuffer(Cache_.Accounting(), data);
+        pending = Cache().TrackPendingBuffers();
+        pending.AccountBuffer(Cache().Accounting(), data);
     }
     if (fetch) {
         fetch->Primary_ = primary;
@@ -204,14 +204,14 @@ void TCachePageFetches<TTraits>::Release(
         const THandleState expected = THandleState::FromRaw(expectedRaw);
         Y_DEBUG_ABORT_UNLESS(
             MatchesPendingFetch(handle, expected, cacheItem, fetch) && expected.Refs() > 0);
-        Cache_.InvokeHook(ECacheHookPoint::BeforePendingFetchRefRelease, cacheItem);
+        Cache().InvokeHook(ECacheHookPoint::BeforePendingFetchRefRelease, cacheItem);
         const bool finish =
             expected.Refs() == 1 && fetch.Completion() != EPageFetchCompletion::Pending;
         if (finish
             && expected.IsStickyField()
             && fetch.Completion() != EPageFetchCompletion::Ready) {
             // List owners may need this pending predecessor while withdrawing Sticky siblings
-            Cache_.Collections_.BindOperation(spaceOp).UnlinkPendingStickyPage(cacheItem);
+            Cache().CollectionOps().BindOperation(spaceOp).UnlinkPendingStickyPage(cacheItem);
             expectedRaw = handle.State.load(std::memory_order_relaxed);
             continue;
         }
@@ -226,7 +226,7 @@ void TCachePageFetches<TTraits>::Release(
             continue;
         }
         if (finish) {
-            Cache_.InvokeHook(ECacheHookPoint::AfterFetchCompletingClaim, cacheItem);
+            Cache().InvokeHook(ECacheHookPoint::AfterFetchCompletingClaim, cacheItem);
             Finish(owner, fetch, !expected.IsWaitingForMemory());
         } else {
             // The CAS above already decremented this ref.
@@ -260,13 +260,13 @@ void TCachePageFetches<TTraits>::FinishFailed(
     handle.Payload.InitializePage({});
     ReleaseFetch(fetch);
     if (reserved) {
-        Cache_.ReleaseReservation(reservedBytes, 1);
+        Cache().ReleaseReservation(reservedBytes, 1);
     }
-    const bool begun = Cache_.Table_.TryBeginErase(spaceOp, finalizerRef.Get(), completing);
+    const bool begun = Cache().Table().TryBeginErase(spaceOp, finalizerRef.Get(), completing);
     Y_DEBUG_ABORT_UNLESS(begun);
-    Cache_.InvokeHook(ECacheHookPoint::AfterTombstoneOwnerClaim, cacheItem);
+    Cache().InvokeHook(ECacheHookPoint::AfterTombstoneOwnerClaim, cacheItem);
     const TCacheKey key = LoadCacheKey(handle, EItemKind::Page);
-    Cache_.Table_.FinishErase(spaceOp, cacheItem, key);
+    Cache().Table().FinishErase(spaceOp, cacheItem, key);
     if (primary) {
         primary->Complete(&spaceOp, TPageCacheItem::FromValidated(cacheItem), completion);
     }
@@ -323,16 +323,16 @@ void TCachePageFetches<TTraits>::FinishReady(
     const auto page = finalizerRef.CacheItem();
     THandle& handle = spaceOp.Handles()[page.Index()];
     {
-        Cache_.InvokeHook(ECacheHookPoint::BeforePageReadyState, page);
+        Cache().InvokeHook(ECacheHookPoint::BeforePageReadyState, page);
         handle.Payload.InitializePage(std::move(data));
         if (fetch) {
             ReleaseFetch(*fetch);
         }
-        TCollection* owner = Cache_.Collections_.BindOperation(spaceOp).PageCollection(handle);
-        Cache_.Memory_.CompleteReservedPage();
-        Cache_.MakeReadyState(spaceOp, page, EHandleState::Hot, owner, &inMemory, &pending);
+        TCollection* owner = Cache().CollectionOps().BindOperation(spaceOp).PageCollection(handle);
+        Cache().Memory_.CompleteReservedPage();
+        Cache().MakeReadyState(spaceOp, page, EHandleState::Hot, owner, &inMemory, &pending);
     }
-    Cache_.InvokeHook(ECacheHookPoint::BeforeReadyWaiters, page);
+    Cache().InvokeHook(ECacheHookPoint::BeforeReadyWaiters, page);
     auto* count = publication ? publication->Published : nullptr;
     const ui32 before = count ? *count : 0;
     // A sole demand requester can take the producer reference after reconciliation
@@ -347,18 +347,18 @@ void TCachePageFetches<TTraits>::FinishReady(
             waiter->Complete(
                 &spaceOp, TPageCacheItem::FromValidated(page), EPageFetchCompletion::Ready);
         });
-    Cache_.InvokeHook(ECacheHookPoint::BeforeReadyReconcile, finalizerRef.CacheItem());
-    auto eviction = Cache_.Eviction_.BindOperation(spaceOp);
+    Cache().InvokeHook(ECacheHookPoint::BeforeReadyReconcile, finalizerRef.CacheItem());
+    auto eviction = Cache().Eviction().BindOperation(spaceOp);
     eviction.ReconcileAfterReady(finalizerRef.Get(), preload);
     if constexpr (std::is_same_v<TTraits, TProdTraits>) {
         if (transfer) {
-            auto cacheOp = Cache_.BindOperation(spaceOp);
+            auto cacheOp = Cache().BindOperation(spaceOp);
             primary->CompleteReady(cacheOp.BuildPageRef(finalizerRef.Take()), count);
         }
     }
     // CompleteFetch flushes successful inline publications together
     if (!count || *count == before) {
-        Cache_.NotifyResourcesAvailable();
+        Cache().NotifyResourcesAvailable();
     }
 }
 
@@ -381,8 +381,8 @@ std::optional<ui64> TCachePageFetches<TTraits>::TryReserveBatch(
     // Reserve the missing batch as a whole; two non-transactional requests must not each
     // hold a partial batch while waiting for the other one's bytes.
     if (readAhead) {
-        Cache_.Memory_.AccountPageReservation(reservationBytes, waiting);
-    } else if (!Cache_.TryReserve(spaceOp, reservationBytes, waiting)) {
+        Cache().Memory_.AccountPageReservation(reservationBytes, waiting);
+    } else if (!Cache().TryReserve(spaceOp, reservationBytes, waiting)) {
         return std::nullopt;
     }
     // Only the fetch owner can reserve or complete these pages

@@ -30,7 +30,7 @@ void TCacheColdPolicy<TTraits>::PublishCold(
                 membership, membership | ColdTicketOwnedMask, std::memory_order_acq_rel,
                 std::memory_order_acquire))
         {
-            Cache_.InvokeHook(ECacheHookPoint::AfterColdTicketClaim, cacheItem);
+            Cache().InvokeHook(ECacheHookPoint::AfterColdTicketClaim, cacheItem);
             // A structural ref may appear after the claim; the ticket must still be delivered
             RouteCold(
                 spaceOp, tier,
@@ -71,14 +71,14 @@ void TCacheColdPolicy<TTraits>::Enqueue(
     TColdCacheItem coldItem) noexcept
 {
     tier.Rings->AddColdEntry();
-    Cache_.InvokeHook(ECacheHookPoint::BeforeColdExchange, TCacheItem::FromRaw(coldItem.Raw()));
+    Cache().InvokeHook(ECacheHookPoint::BeforeColdExchange, TCacheItem::FromRaw(coldItem.Raw()));
     const auto displaced = TColdCacheItem::FromRaw(tier.MakeColdRing().PutCold(coldItem.Raw()));
     if (displaced.IsNull()) {
         return;
     }
     tier.Rings->RemoveColdEntry();
     if (displaced != coldItem) {
-        Cache_.Eviction_.EraseCold(spaceOp, displaced, tier.Id);
+        Cache().Eviction().EraseCold(spaceOp, displaced, tier.Id);
     }
 }
 
@@ -95,10 +95,10 @@ bool TCacheColdPolicy<TTraits>::Reclaim(
         if (!tier.Rings->ColdEntries()) {
             return false;
         }
-        Cache_.InvokeHook(ECacheHookPoint::BeforeColdRingPop, TCacheItem{});
+        Cache().InvokeHook(ECacheHookPoint::BeforeColdRingPop, TCacheItem{});
         if (const ui64 raw = cold.Pop()) {
             tier.Rings->RemoveColdEntry();
-            if (Cache_.Eviction_.EraseCold(spaceOp, TColdCacheItem::FromRaw(raw), tier.Id)) {
+            if (Cache().Eviction().EraseCold(spaceOp, TColdCacheItem::FromRaw(raw), tier.Id)) {
                 return true;
             }
         }

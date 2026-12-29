@@ -76,6 +76,14 @@ using TItemResult = TTestResult<TTestCacheItemRef>;
 
 class TCacheTestAccess {
 public:
+    static auto& HotPolicy(TTestCache& cache) {
+        return cache.HotPolicy();
+    }
+
+    static auto& ColdPolicy(TTestCache& cache) {
+        return cache.ColdPolicy();
+    }
+
     static std::atomic<ui64>* SelectPopSlot(const TRingState::TRing& ring) noexcept {
         return ring.Backing_.Cursors.SelectPopSlot(ring.Slots_);
     }
@@ -324,7 +332,7 @@ public:
     }
 
     static bool AdvanceBucketResize(TTestCache& cache) noexcept {
-        return cache.Capacity_.AdvanceBucketResize();
+        return cache.Capacity().AdvanceBucketResize();
     }
 
     static bool TryReserve(TTestCache& cache, ui64 bytes, ui64 pages = 0) noexcept {
@@ -341,15 +349,15 @@ public:
     }
 
     static TSpaceMapping& BucketsMapping(TTestCache& cache) noexcept {
-        return cache.Space_->BucketsMapping_;
+        return cache.Space().BucketsMapping_;
     }
 
     static void SetCapacityTarget(TTestCache& cache, const TCacheCapacityConfig& target) noexcept {
-        cache.Capacity_.SetTarget(target);
+        cache.Capacity().SetTarget(target);
     }
 
     static TTransition& CapacityTransition(TTestCache& cache) noexcept {
-        return cache.Capacity_.Transition_;
+        return cache.Capacity().Transition_;
     }
 
     static EPrepareResult PrepareTransition(
@@ -357,11 +365,11 @@ public:
         const TCacheCapacityConfig& target,
         TTransition& transition) noexcept
     {
-        return cache.Capacity_.PrepareTransition(target, transition);
+        return cache.Capacity().PrepareTransition(target, transition);
     }
 
     static bool PrepareReceiver(TTestCache& cache, TTransition& transition) noexcept {
-        return cache.Capacity_.PrepareReceiver(transition);
+        return cache.Capacity().PrepareReceiver(transition);
     }
 
     template <class TCallback>
@@ -372,7 +380,7 @@ public:
         if (!guard || !cache.HotResize_.OwnsCapacityTransition(transition)) {
             return false;
         }
-        return cache.Space_->PrepareReceiverWithHook(
+        return cache.Space().PrepareReceiverWithHook(
             transition,
             {
                 .Context = &callback,
@@ -384,28 +392,28 @@ public:
     }
 
     static TSpaceMapping& RingMapping(TTestCache& cache, ESpaceMap mapping) noexcept {
-        return cache.Space_->RingMapping(mapping);
+        return cache.Space().RingMapping(mapping);
     }
 
     static bool PublishMigrationView(TTestCache& cache, TTransition& transition) noexcept {
-        return cache.Capacity_.PublishMigrationView(transition);
+        return cache.Capacity().PublishMigrationView(transition);
     }
 
     static bool TryDrainTransition(TTestCache& cache, TTransition& transition) noexcept {
-        return cache.Capacity_.TryDrainTransition(transition);
+        return cache.Capacity().TryDrainTransition(transition);
     }
 
     static bool PublishFinalView(TTestCache& cache, TTransition& transition) noexcept {
-        return cache.Capacity_.PublishFinalView(transition);
+        return cache.Capacity().PublishFinalView(transition);
     }
 
     static bool AppendFreeHandles(TTestCache& cache, TTransition& transition) noexcept {
-        return cache.Capacity_.AppendFreeHandles(transition);
+        return cache.Capacity().AppendFreeHandles(transition);
     }
 
     static bool FinalDrain(TTestCache& cache, TTransition& transition) noexcept {
         do {
-            if (!cache.Capacity_.FinalDrain(transition)) {
+            if (!cache.Capacity().FinalDrain(transition)) {
                 return false;
             }
         } while (transition.Phase() == ETransitionPhase::FinalDrain);
@@ -413,15 +421,15 @@ public:
     }
 
     static bool TryReleaseTransition(TTestCache& cache, TTransition& transition) noexcept {
-        return cache.Capacity_.TryReleaseTransition(transition);
+        return cache.Capacity().TryReleaseTransition(transition);
     }
 
     static bool CommitTransition(TTestCache& cache, TTransition& transition) noexcept {
-        return cache.Capacity_.CommitTransition(transition);
+        return cache.Capacity().CommitTransition(transition);
     }
 
     static bool AbandonTransition(TTestCache& cache, TTransition& transition) noexcept {
-        return cache.Capacity_.AbandonTransition(transition);
+        return cache.Capacity().AbandonTransition(transition);
     }
 
     template <class TCallback>
@@ -554,12 +562,12 @@ public:
 
     static ui32 MinimumHotSlots(TTestCache& cache) noexcept {
         return static_cast<ui32>(Min<ui64>(
-            cache.Eviction_.MinimumHotSlots(ECacheTier::Regular),
-            cache.Space_->CurrentConfiguration().Tiers[ECacheTier::Regular].HotSlots));
+            cache.Eviction().MinimumHotSlots(ECacheTier::Regular),
+            cache.Space().CurrentConfiguration().Tiers[ECacheTier::Regular].HotSlots));
     }
 
     static ui64 ColdEntries(TTestCache& cache, ECacheTier tier) noexcept {
-        return cache.Space_->ColdRingEntries(tier);
+        return cache.Space().ColdRingEntries(tier);
     }
 
     static std::array<ui64, 4> HotPolicy(TTestCache& cache, const TSpaceOperation& op) noexcept {
@@ -568,8 +576,8 @@ public:
         return {
             effective,
             minimum,
-            cache.Eviction_.ShrinkHotTarget(effective, 1, minimum),
-            cache.Eviction_.GrowHotTarget(op, ECacheTier::Regular, effective, 2),
+            cache.Eviction().ShrinkHotTarget(effective, 1, minimum),
+            cache.Eviction().GrowHotTarget(op, ECacheTier::Regular, effective, 2),
         };
     }
 
@@ -602,7 +610,7 @@ public:
         TTransition& transition,
         TCallback& callback) noexcept
     {
-        return cache.Space_->TryReleaseTransitionWithHook(
+        return cache.Space().TryReleaseTransitionWithHook(
             transition,
             {
                 .Context = &callback,
@@ -616,8 +624,8 @@ public:
     static std::pair<ui64, ui64> ColdByteWatermarks(const TTestCache& cache) noexcept {
         const ui64 budget = cache.EvictableByteBudget();
         return {
-            cache.Eviction_.FractionCeil(budget, cache.Policy_.ColdMin),
-            cache.Eviction_.FractionCeil(budget, cache.Policy_.Grow),
+            cache.Eviction().FractionCeil(budget, cache.Policy_.ColdMin),
+            cache.Eviction().FractionCeil(budget, cache.Policy_.Grow),
         };
     }
 
@@ -658,19 +666,23 @@ public:
     }
 
     static ui64 FreeCount(const TTestCache& cache) noexcept {
-        return cache.Space_->FreeRingState_->Count();
+        return cache.Space().FreeRingState_->Count();
+    }
+
+    static TCacheSpace& MutableSpace(TTestCache& cache) noexcept {
+        return cache.Space();
     }
 
     static const TCacheSpace& Space(const TTestCache& cache) noexcept {
-        return *cache.Space_;
+        return cache.Space();
     }
 
     static ui32 HazardCount(const TTestCache& cache) noexcept {
-        return cache.Space_->HazardCount_;
+        return cache.Space().HazardCount_;
     }
 
     static ui64 SpareItem(const TTestCache& cache, ui32 index) noexcept {
-        return cache.Space_->Hazards_[index].SpareItem.load(std::memory_order_relaxed);
+        return cache.Space().Hazards_[index].SpareItem.load(std::memory_order_relaxed);
     }
 
     static TSpaceState CurrentSpaceState(const TCacheSpace& space) noexcept {
@@ -678,12 +690,12 @@ public:
     }
 
     static bool AdvanceSpaceGeneration(TTestCache& cache) noexcept {
-        return cache.Space_->AdvanceSpaceGeneration();
+        return cache.Space().AdvanceSpaceGeneration();
     }
 
     static bool TryDrainBefore(TTestCache& cache, ui32 generation) noexcept {
         ui32 cursor = 0;
-        return cache.Space_->TryDrainBefore(generation, cursor);
+        return cache.Space().TryDrainBefore(generation, cursor);
     }
 
     static TBucketResizeState BucketResizeState(const TCacheSpace& space) noexcept {
@@ -711,7 +723,7 @@ public:
         hit.Drop();
         auto& handle = spaceOp.Handles()[page.Index()];
         UNIT_ASSERT(
-            !cache.Eviction_.TryEvictHot(handle, taken, owner));
+            !cache.Eviction().TryEvictHot(handle, taken, owner));
         UNIT_ASSERT_VALUES_EQUAL(HandleState(cache, page.Index()).Frequency(), 1);
     }
 
@@ -746,11 +758,11 @@ public:
     }
 
     static ETransitionPhase HardTransitionPhase(const TTestCache& cache) noexcept {
-        return cache.Capacity_.Transition_.Phase();
+        return cache.Capacity().Transition_.Phase();
     }
 
     static ui64 HardTransitionWorkIndex(const TTestCache& cache) noexcept {
-        return cache.Capacity_.Transition_.NextWorkIndex_;
+        return cache.Capacity().Transition_.NextWorkIndex_;
     }
 
     static EHotResizePhase HotResizePhase(const TTestCache& cache) noexcept {
@@ -758,7 +770,7 @@ public:
     }
 
     static bool BeginHotResize(TTestCache& cache, ui32 target) noexcept {
-        return cache.Space_->BeginHotResize(ECacheTier::Regular, target, cache.HotResize_);
+        return cache.Space().BeginHotResize(ECacheTier::Regular, target, cache.HotResize_);
     }
 
     static bool DrainHotResize(TTestCache& cache) noexcept {
@@ -878,12 +890,12 @@ public:
     }
 
     static bool BeginBucketResize(TTestCache& cache, ui8 newAddressBits) {
-        return cache.Space_->BeginBucketResize(newAddressBits);
+        return cache.Space().BeginBucketResize(newAddressBits);
     }
 
     static EResizeStep PrepareBucketSplitStep(TTestCache& cache) {
         auto spaceOp = cache.BeginOperation();
-        return cache.Table_.PrepareBucketSplit(spaceOp);
+        return cache.Table().PrepareBucketSplit(spaceOp);
     }
 
     static bool PrepareBucketSplit(TTestCache& cache) {
@@ -892,7 +904,7 @@ public:
 
     static EResizeStep ActivateBucketSplitStep(TTestCache& cache) {
         auto spaceOp = cache.BeginOperation();
-        return cache.Table_.ActivateBucketSplitOrMerge(spaceOp);
+        return cache.Table().ActivateBucketSplitOrMerge(spaceOp);
     }
 
     static bool ActivateBucketSplitOrMerge(TTestCache& cache) {
@@ -901,17 +913,17 @@ public:
 
     static bool PublishBucketSplit(TTestCache& cache) {
         auto spaceOp = cache.BeginOperation();
-        return cache.Table_.PublishBucketSplit(spaceOp) == EResizeStep::Complete;
+        return cache.Table().PublishBucketSplit(spaceOp) == EResizeStep::Complete;
     }
 
     static bool CloseBucketSplit(TTestCache& cache) {
         auto spaceOp = cache.BeginOperation();
-        return cache.Table_.CloseBucketSplit(spaceOp) == EResizeStep::Complete;
+        return cache.Table().CloseBucketSplit(spaceOp) == EResizeStep::Complete;
     }
 
     static EResizeStep RemoveBucketSplitStep(TTestCache& cache) {
         auto operation = cache.BeginOperation();
-        return cache.Table_.RemoveBucketSplit(operation);
+        return cache.Table().RemoveBucketSplit(operation);
     }
 
     static bool RemoveBucketSplit(TTestCache& cache) {
@@ -919,7 +931,7 @@ public:
     }
 
     static bool FinishBucketResize(TTestCache& cache) {
-        return cache.Space_->FinishBucketResize();
+        return cache.Space().FinishBucketResize();
     }
 
     static EResizeStep
@@ -927,7 +939,7 @@ public:
     {
         auto operation = cache.BeginOperation();
         TCacheTableImpl<TTestTraits>::TFoundItem result;
-        const auto step = cache.Table_.FindSplitBoundary(
+        const auto step = cache.Table().FindSplitBoundary(
             operation.SpaceOperation(), bucket, splitBit, true, result);
         firstSuffix = result.Item;
         return step;
@@ -936,7 +948,7 @@ public:
     static void FinishErase(TTestCache& cache, TCacheItem cacheItem, const TCacheKey& key) {
         auto operation = cache.BeginOperation();
         TOperationItemRef<TTestTraits> ownerRef(operation, cacheItem);
-        cache.Table_.FinishErase(operation, ownerRef.CacheItem(), key);
+        cache.Table().FinishErase(operation, ownerRef.CacheItem(), key);
     }
 
     static void InstallHooks(TTestCache& cache, TTestTraits* hooks) noexcept {
@@ -951,7 +963,7 @@ public:
             .Item = terminal,
             .Owner = owner,
         };
-        return cache.Table_.ValidateTerminalOwner(spaceOp, orderedLink);
+        return cache.Table().ValidateTerminalOwner(spaceOp, orderedLink);
     }
 
     static bool AcquireAfterGenerationChange(
@@ -966,9 +978,9 @@ public:
             const auto collection =
                 TCollectionCacheItem::FromValidated(TCacheItem::FromRaw(key.Word(0)));
             Y_ABORT_UNLESS(
-                cache.Table_.FindPage(operation, collection, key.Word(1), found)
+                cache.Table().FindPage(operation, collection, key.Word(1), found)
                 == ECacheResultStatus::Hit);
-            UNIT_ASSERT(cache.Space_->AdvanceSpaceGeneration());
+            UNIT_ASSERT(cache.Space().AdvanceSpaceGeneration());
             const auto status = operation.TryAcquire(found, false, ref);
             Y_ABORT_UNLESS(
                 status
@@ -985,7 +997,7 @@ public:
         const auto collection =
             TCollectionCacheItem::FromValidated(TCacheItem::FromRaw(key.Word(0)));
         Y_ABORT_UNLESS(
-            cache.Table_.FindPage(operation, collection, key.Word(1), found)
+            cache.Table().FindPage(operation, collection, key.Word(1), found)
             == ECacheResultStatus::Hit);
         TTestCacheItemRef ref;
         Y_ABORT_UNLESS(
@@ -998,7 +1010,7 @@ public:
         TCacheItem cacheItem) noexcept
     {
         auto operation = cache.BeginOperation();
-        return cache.Table_.TryAcquireTombstone(operation, cacheItem);
+        return cache.Table().TryAcquireTombstone(operation, cacheItem);
     }
 
     static TItemResult
@@ -1723,11 +1735,10 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
             UNIT_ASSERT(TryCalculateCacheFootprint(
                 reservedAddressBits, 4096, 0, hazards, ReservedCapacity));
             Threads = MakeHolder<TCacheThreadSubSystem>(hazards);
-            auto space = TCacheSpace::Create(Capacity, ReservedCapacity, *Threads);
-            UNIT_ASSERT(space);
-            Space = space.Get();
-            Cache = TTestCache::Create(std::move(space), hardLimit ? hardLimit : Capacity.Limit);
+            Cache = TTestCache::Create(
+                Capacity, ReservedCapacity, *Threads, hardLimit ? hardLimit : Capacity.Limit);
             UNIT_ASSERT(Cache);
+            Space = &TCacheTestAccess::MutableSpace(*Cache);
             TCacheThreadTestAccess::SetTestCache(*Cache, hazards - 1);
         }
 
@@ -2323,7 +2334,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         TTestCachePageRef held;
         const auto page = InsertOwnedSizedPage(cache, collection, 1, 64, 'p', held);
         bool sticky = true;
-        const auto& data = held.GetData(cache, sticky);
+        const auto& data = cache.GetData(held, sticky);
         UNIT_ASSERT(!sticky && data.size() == 64);
         UNIT_ASSERT(TCacheTestAccess::RelocatePage(cache, page));
         UNIT_ASSERT(cache.SetCollectionPagesCacheMode(collection, ECacheMode::Sticky));
@@ -2331,7 +2342,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         UNIT_ASSERT(cache.Find(collection, 1, replacement) == ECacheResultStatus::Hit);
         UNIT_ASSERT(replacement.CacheItem() != page);
         UNIT_ASSERT(TCacheTestAccess::MakePageSticky(cache, replacement.CacheItem()));
-        UNIT_ASSERT(&held.GetData(cache, sticky) == &data);
+        UNIT_ASSERT(&cache.GetData(held, sticky) == &data);
         UNIT_ASSERT(sticky && held.IsSticky(cache));
     }
 
@@ -8888,7 +8899,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         const auto page = InsertOwnedSizedPage(*fixture.Cache, collection, 0, size, 'a', held);
         UNIT_ASSERT(TCacheTestAccess::EvictFromHot(*fixture.Cache, page));
         held.Drop();
-        TCacheColdPolicy<TTestTraits> policy(*fixture.Cache);
+        auto& policy = TCacheTestAccess::ColdPolicy(*fixture.Cache);
         TCacheTestAccess::WithSpace(*fixture.Cache, [&](TSpaceOperation& spaceOp) {
             const auto& keep = spaceOp.View().Tiers[ECacheTier::InMemory];
             UNIT_ASSERT_VALUES_EQUAL(keep.MakeColdRing().Capacity(), 1);
@@ -14024,7 +14035,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         const auto page = InsertReadyPage(*fixture.Cache, key);
         const auto before = TCacheTestAccess::HandleState(*fixture.Cache, page.Index());
         UNIT_ASSERT(before.IsHot());
-        TCacheHotPolicy<TTestTraits> policy(*fixture.Cache);
+        auto& policy = TCacheTestAccess::HotPolicy(*fixture.Cache);
         std::array<std::atomic<ui64>, 64> slots{};
         TCacheTierRings rings;
         const TCacheTierView wrong{
@@ -14048,7 +14059,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         const auto page = InsertReadyPage(*fixture.Cache, key);
         const auto before = TCacheTestAccess::HandleState(*fixture.Cache, page.Index());
         UNIT_ASSERT(before.IsHot());
-        TCacheHotPolicy<TTestTraits> policy(*fixture.Cache);
+        auto& policy = TCacheTestAccess::HotPolicy(*fixture.Cache);
         std::array<std::atomic<ui64>, 64> slots{};
         TCacheTierRings rings;
         std::atomic<ui64> limit = slots.size();
@@ -14091,7 +14102,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
 
     Y_UNIT_TEST(HotPolicyUsesTheSuppliedTierView) {
         TFixture fixture;
-        TCacheHotPolicy<TTestTraits> policy(*fixture.Cache);
+        auto& policy = TCacheTestAccess::HotPolicy(*fixture.Cache);
         std::array<std::atomic<ui64>, 64> firstSlots{};
         std::array<std::atomic<ui64>, 32> secondSlots{};
         TCacheTierRings firstRings;
@@ -14628,7 +14639,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         const auto page = held.CacheItem();
         held.Drop();
         const auto ticket = MakeColdItem(*fixture.Cache, page.Index());
-        TCacheColdPolicy<TTestTraits> policy(*fixture.Cache);
+        auto& policy = TCacheTestAccess::ColdPolicy(*fixture.Cache);
         std::array<std::atomic<ui64>, 4> slots{};
         TCacheTierRings rings;
         const TCacheTierView wrong{
@@ -14659,7 +14670,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         held.Drop();
         const auto ticket = TColdCacheItem::Make(
             TCacheTestAccess::ColdVersion(*fixture.Cache, page.Index()), page.Index());
-        TCacheColdPolicy<TTestTraits> policy(*fixture.Cache);
+        auto& policy = TCacheTestAccess::ColdPolicy(*fixture.Cache);
         std::array<std::atomic<ui64>, 4> firstSlots{};
         std::array<std::atomic<ui64>, 8> secondSlots{};
         TCacheTierRings firstRings;
@@ -14698,7 +14709,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         std::array<TColdCacheItem, 6> tickets;
         TCacheTierRings rings;
         const TCacheTierView tier{ &rings, {}, { slots.data(), sizeof(slots), slots.size() } };
-        TCacheColdPolicy<TTestTraits> policy(cache);
+        auto& policy = TCacheTestAccess::ColdPolicy(cache);
         const auto isEmpty = [](const std::atomic<ui64>& slot) {
             return slot.load(std::memory_order_relaxed) == 0;
         };
@@ -14744,7 +14755,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         reader.Drop();
         UNIT_ASSERT(
             TCacheTestAccess::ColdVersion(*fixture.Cache, page.Index()) != oldTicket.ColdVersion());
-        TCacheColdPolicy<TTestTraits> policy(*fixture.Cache);
+        auto& policy = TCacheTestAccess::ColdPolicy(*fixture.Cache);
         std::array<std::atomic<ui64>, 4> slots{};
         TCacheTierRings rings;
         const TCacheTierView tier{ &rings, {}, { slots.data(), sizeof(slots), slots.size() } };
@@ -14839,7 +14850,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         UNIT_ASSERT(TCacheTestAccess::HandleState(*fixture.Cache, replacement.Index()).IsCold());
         const ui64 entries = fixture.Cache->ColdRingEntries();
         const ui32 membership = TCacheTestAccess::ColdVersion(*fixture.Cache, replacement.Index());
-        TCacheColdPolicy<TTestTraits> policy(*fixture.Cache);
+        auto& policy = TCacheTestAccess::ColdPolicy(*fixture.Cache);
         TCacheTestAccess::WithSpace(*fixture.Cache, [&](TSpaceOperation& spaceOp) {
             policy.PublishCold(
                 spaceOp, spaceOp.View().Tiers[ECacheTier::Regular], page.CacheItem());
@@ -19596,9 +19607,8 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         TActorSystemStub context;
         TCacheCapacityConfig capacity;
         UNIT_ASSERT(TryCalculateCacheFootprint(11, 4096, 0, 1, capacity));
-        auto [spaceThreads, space] = TCacheThreadTestAccess::MakeSpace(capacity, capacity, 1);
-        UNIT_ASSERT(space);
-        auto cache = TCache::Create(std::move(space), capacity.Limit);
+        TCacheThreadSubSystem threads(1);
+        auto cache = TCache::Create(capacity, capacity, threads, capacity.Limit);
         UNIT_ASSERT(cache);
         Y_ABORT_UNLESS(!NSharedCache::HasCacheThreadIndex());
         NSharedCache::TlsCacheThreadIndex = 0;

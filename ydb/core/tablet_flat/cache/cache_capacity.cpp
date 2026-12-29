@@ -11,32 +11,32 @@ EPrepareResult TCacheCapacity<TTraits>::PrepareTransition(
     TTransition& transition) noexcept
 {
     Y_ABORT_UNLESS(transition.Phase() == ETransitionPhase::Idle);
-    auto hotResizeGuard = Cache_.HotResize_.TryLock();
-    if (!hotResizeGuard || !Cache_.HotResize_.ClaimCapacityTransition(transition)) {
+    auto hotResizeGuard = Cache().HotResize_.TryLock();
+    if (!hotResizeGuard || !Cache().HotResize_.ClaimCapacityTransition(transition)) {
         return EPrepareResult::Rejected;
     }
-    const ui64 currentStaticBytes = Cache_.Space_->CurrentConfiguration().StaticBytes;
+    const ui64 currentStaticBytes = Cache().Space().CurrentConfiguration().StaticBytes;
     const ui64 staticDeltaBytes =
         target.StaticBytes > currentStaticBytes ? target.StaticBytes - currentStaticBytes : 0;
     if (staticDeltaBytes != 0) {
-        Cache_.Memory_.PrepareStaticResize(staticDeltaBytes);
+        Cache().Memory_.PrepareStaticResize(staticDeltaBytes);
     }
-    const EPrepareResult result = Cache_.Space_->PrepareTransition(target, transition);
+    const EPrepareResult result = Cache().Space().PrepareTransition(target, transition);
     if (result != EPrepareResult::Rejected) {
         return result;
     }
     if (staticDeltaBytes != 0) {
-        Cache_.Memory_.CancelStaticResize(staticDeltaBytes);
+        Cache().Memory_.CancelStaticResize(staticDeltaBytes);
     }
-    Cache_.HotResize_.ReleaseCapacityTransition(transition);
+    Cache().HotResize_.ReleaseCapacityTransition(transition);
     return EPrepareResult::Rejected;
 }
 
 template <class TTraits>
 bool TCacheCapacity<TTraits>::PrepareReceiver(TTransition& transition) noexcept {
-    if (auto guard = Cache_.HotResize_.TryLock()) {
-        if (Cache_.HotResize_.OwnsCapacityTransition(transition)) {
-            return Cache_.Space_->PrepareReceiver(transition);
+    if (auto guard = Cache().HotResize_.TryLock()) {
+        if (Cache().HotResize_.OwnsCapacityTransition(transition)) {
+            return Cache().Space().PrepareReceiver(transition);
         }
     }
     return false;
@@ -44,9 +44,9 @@ bool TCacheCapacity<TTraits>::PrepareReceiver(TTransition& transition) noexcept 
 
 template <class TTraits>
 bool TCacheCapacity<TTraits>::PublishMigrationView(TTransition& transition) noexcept {
-    if (auto hotResizeGuard = Cache_.HotResize_.TryLock()) {
-        if (Cache_.HotResize_.OwnsCapacityTransition(transition)) {
-            return Cache_.Space_->PublishMigrationView(transition);
+    if (auto hotResizeGuard = Cache().HotResize_.TryLock()) {
+        if (Cache().HotResize_.OwnsCapacityTransition(transition)) {
+            return Cache().Space().PublishMigrationView(transition);
         }
     }
     return false;
@@ -55,34 +55,34 @@ bool TCacheCapacity<TTraits>::PublishMigrationView(TTransition& transition) noex
 template <class TTraits>
 bool TCacheCapacity<TTraits>::PublishFinalView(TTransition& transition) noexcept {
     bool published = false;
-    if (auto hotResizeGuard = Cache_.HotResize_.TryLock()) {
-        if (!Cache_.HotResize_.OwnsCapacityTransition(transition)) {
+    if (auto hotResizeGuard = Cache().HotResize_.TryLock()) {
+        if (!Cache().HotResize_.OwnsCapacityTransition(transition)) {
             return false;
         }
-        if (Cache_.HotResize_.Phase() == EHotResizePhase::Cut) {
-            auto spaceOp = Cache_.Space_->BeginOperation();
-            Cache_.Eviction_.BindOperation(spaceOp).DrainHotResize();
+        if (Cache().HotResize_.Phase() == EHotResizePhase::Cut) {
+            auto spaceOp = Cache().Space().BeginOperation();
+            Cache().Eviction().BindOperation(spaceOp).DrainHotResize();
         }
-        if (Cache_.HotResize_.Phase() != EHotResizePhase::Idle) {
+        if (Cache().HotResize_.Phase() != EHotResizePhase::Idle) {
             return false;
         }
-        published = Cache_.Space_->PublishFinalView(transition);
+        published = Cache().Space().PublishFinalView(transition);
     }
     if (published
         && transition.TargetConfiguration().HandleCount()
             > transition.OldConfiguration().HandleCount())
     {
-        Cache_.NotifyResourcesAvailable();
+        Cache().NotifyResourcesAvailable();
     }
     return published;
 }
 
 template <class TTraits>
 bool TCacheCapacity<TTraits>::AppendFreeHandles(TTransition& transition) noexcept {
-    if (!Cache_.Space_->AppendFreeHandles(transition)) {
+    if (!Cache().Space().AppendFreeHandles(transition)) {
         return false;
     }
-    Cache_.NotifyResourcesAvailable();
+    Cache().NotifyResourcesAvailable();
     return true;
 }
 
@@ -92,13 +92,13 @@ bool TCacheCapacity<TTraits>::StartTransition() noexcept {
         return false;
     }
     TierRebalanceRequested_.exchange(false, std::memory_order_acq_rel);
-    const bool inMemoryActive = Cache_.Eviction_.HasInMemoryWork();
+    const bool inMemoryActive = Cache().Eviction().HasInMemoryWork();
     TargetInMemoryActive_.store(inMemoryActive, std::memory_order_relaxed);
-    const auto minimums = Cache_.Policy_.HotMinimums(inMemoryActive);
-    const auto& current = Cache_.Space_->CurrentConfiguration();
-    const ui64 budget = Cache_.Eviction_.EvictableByteBudget();
+    const auto minimums = Cache().Policy_.HotMinimums(inMemoryActive);
+    const auto& current = Cache().Space().CurrentConfiguration();
+    const ui64 budget = Cache().Eviction().EvictableByteBudget();
     const double share = budget
-        ? static_cast<double>(Min(budget, Cache_.Eviction_.InMemoryAllocation()))
+        ? static_cast<double>(Min(budget, Cache().Eviction().InMemoryAllocation()))
             / static_cast<double>(budget)
         : 0.0;
     const ui64 hot = Target_.HotSlotCount();
@@ -108,10 +108,10 @@ bool TCacheCapacity<TTraits>::StartTransition() noexcept {
         hot - minimums[ECacheTier::Regular]);
     // Cold must also accommodate Hot demotion from the admitted Keep working set
     const ui64 inMemoryPages =
-        Min(Cache_.Memory_.InMemoryOwnedPages(),
-            Cache_.Memory_.Residency.Hot(ECacheTier::InMemory).Pages()
-                + Cache_.Memory_.Residency.Cold(ECacheTier::InMemory).Pages()
-                + Cache_.Memory_.Residency.Tier(ECacheTier::InMemory).Pending.Pages());
+        Min(Cache().Memory_.InMemoryOwnedPages(),
+            Cache().Memory_.Residency.Hot(ECacheTier::InMemory).Pages()
+                + Cache().Memory_.Residency.Cold(ECacheTier::InMemory).Pages()
+                + Cache().Memory_.Residency.Tier(ECacheTier::InMemory).Pending.Pages());
     const ui64 inMemoryCold =
         std::clamp<ui64>(Max(static_cast<ui64>(cold * share), inMemoryPages), 1, cold - 1);
     Target_.Tiers = {
@@ -126,7 +126,7 @@ bool TCacheCapacity<TTraits>::StartTransition() noexcept {
     const ui8 nextBits = growing ? current.AddressBits + 1 : current.AddressBits - 1;
     TCacheCapacityConfig next;
     if (!TryCalculateCacheFootprint(
-            nextBits, current.ExpectedPageSize, current.FixedBytes, Cache_.Space_->HazardCount(),
+            nextBits, current.ExpectedPageSize, current.FixedBytes, Cache().Space().HazardCount(),
             next))
     {
         return false;
@@ -146,15 +146,15 @@ bool TCacheCapacity<TTraits>::StartTransition() noexcept {
         },
         TCacheTierCapacity{ nextInMemoryHot, nextInMemoryCold },
     };
-    next.Limit = Cache_.Memory_.HardLimit();
+    next.Limit = Cache().Memory_.HardLimit();
     return PrepareTransition(next, Transition_) == EPrepareResult::Prepared;
 }
 
 template <class TTraits>
 bool TCacheCapacity<TTraits>::FinalDrain(TTransition& transition) noexcept {
-    auto spaceOp = Cache_.Space_->BeginOperation();
-    auto evictionOp = Cache_.Eviction_.BindOperation(spaceOp);
-    return Cache_.Space_->FinalDrain(
+    auto spaceOp = Cache().Space().BeginOperation();
+    auto evictionOp = Cache().Eviction().BindOperation(spaceOp);
+    return Cache().Space().FinalDrain(
         transition,
         [&](ECacheTier tier, EHotLevel level, ui64 raw) noexcept {
             evictionOp.RouteHot(tier, level, TCacheItem::FromRaw(raw));
@@ -167,8 +167,8 @@ bool TCacheCapacity<TTraits>::FinalDrain(TTransition& transition) noexcept {
 
 template <class TTraits>
 bool TCacheCapacity<TTraits>::CommitTransition(TTransition& transition) noexcept {
-    auto hotResizeGuard = Cache_.HotResize_.TryLock();
-    if (!hotResizeGuard || !Cache_.HotResize_.OwnsCapacityTransition(transition)) {
+    auto hotResizeGuard = Cache().HotResize_.TryLock();
+    if (!hotResizeGuard || !Cache().HotResize_.OwnsCapacityTransition(transition)) {
         return false;
     }
     const ui64 oldStaticBytes = transition.OldConfiguration().StaticBytes;
@@ -176,44 +176,44 @@ bool TCacheCapacity<TTraits>::CommitTransition(TTransition& transition) noexcept
     const ui64 targetLimit = transition.TargetConfiguration().Limit;
     const ui64 targetHandleCount = transition.TargetConfiguration().HandleCount();
     const bool commitTargetLimit = &transition != &Transition_;
-    if (!Cache_.Space_->CommitTransition(transition)) {
+    if (!Cache().Space().CommitTransition(transition)) {
         return false;
     }
 
-    Cache_.Memory_.CommitStaticResize(oldStaticBytes, targetStaticBytes);
+    Cache().Memory_.CommitStaticResize(oldStaticBytes, targetStaticBytes);
     if (commitTargetLimit) {
         TargetHandleCount_.store(targetHandleCount, std::memory_order_relaxed);
-        Cache_.Memory_.SetHardLimit(targetLimit);
+        Cache().Memory_.SetHardLimit(targetLimit);
     }
-    Cache_.HotResize_.ReleaseCapacityTransition(transition);
+    Cache().HotResize_.ReleaseCapacityTransition(transition);
     hotResizeGuard = {};
-    Cache_.RefreshSoftLimit();
-    Cache_.NotifyResourcesAvailable();
+    Cache().RefreshSoftLimit();
+    Cache().NotifyResourcesAvailable();
     return true;
 }
 
 template <class TTraits>
 bool TCacheCapacity<TTraits>::AbandonTransition(TTransition& transition) noexcept {
-    auto hotResizeGuard = Cache_.HotResize_.TryLock();
-    if (!hotResizeGuard || !Cache_.HotResize_.OwnsCapacityTransition(transition)) {
+    auto hotResizeGuard = Cache().HotResize_.TryLock();
+    if (!hotResizeGuard || !Cache().HotResize_.OwnsCapacityTransition(transition)) {
         return false;
     }
     const bool canCancel = transition.CanCancel();
     const ui64 oldStaticBytes = transition.OldConfiguration().StaticBytes;
     const ui64 targetStaticBytes = transition.TargetConfiguration().StaticBytes;
-    if (!Cache_.Space_->AbandonTransition(transition)) {
+    if (!Cache().Space().AbandonTransition(transition)) {
         return false;
     }
     if (canCancel) {
         if (targetStaticBytes > oldStaticBytes) {
             const ui64 delta = targetStaticBytes - oldStaticBytes;
-            Cache_.Memory_.CancelStaticResize(delta);
+            Cache().Memory_.CancelStaticResize(delta);
         }
-        Cache_.HotResize_.ReleaseCapacityTransition(transition);
+        Cache().HotResize_.ReleaseCapacityTransition(transition);
         hotResizeGuard = {};
-        Cache_.NotifyResourcesAvailable();
+        Cache().NotifyResourcesAvailable();
     } else {
-        Cache_.HotResize_.CloseCapacityTransition(transition);
+        Cache().HotResize_.CloseCapacityTransition(transition);
     }
     return true;
 }
@@ -222,9 +222,9 @@ template <class TTraits>
 EShrinkCutStatus TCacheCapacity<TTraits>::ReclaimShrinkCut() noexcept {
     TTransition& transition = Transition_;
     const ui64 allocationLimit = transition.TargetConfiguration().HandleCount();
-    const TCacheItem spare = Cache_.Space_->TakeSpareForShrink(allocationLimit);
+    const TCacheItem spare = Cache().Space().TakeSpareForShrink(allocationLimit);
     if (!spare.IsNull()) {
-        auto spaceOp = Cache_.Space_->BeginOperation();
+        auto spaceOp = Cache().Space().BeginOperation();
         Y_DEBUG_ABORT_UNLESS(spaceOp.Contains(spare) && spare.Index() >= allocationLimit);
         THandle& handle = spaceOp.Handles()[spare.Index()];
         const THandleState expected =
@@ -236,7 +236,7 @@ EShrinkCutStatus TCacheCapacity<TTraits>::ReclaimShrinkCut() noexcept {
         return EShrinkCutStatus::Progress;
     }
 
-    auto spaceOp = Cache_.Space_->BeginOperation();
+    auto spaceOp = Cache().Space().BeginOperation();
     const ui64 handleCount = spaceOp.HandleCount();
     ui64& index = transition.NextWorkIndex_;
     if (index < allocationLimit || index > handleCount) {
@@ -245,7 +245,7 @@ EShrinkCutStatus TCacheCapacity<TTraits>::ReclaimShrinkCut() noexcept {
     }
     const ui64 end = Min(handleCount, index + CacheTransitionWorkBatch);
     while (index < end) {
-        switch (Cache_.ReclaimShrinkHandle(spaceOp, static_cast<ui32>(index))) {
+        switch (Cache().ReclaimShrinkHandle(spaceOp, static_cast<ui32>(index))) {
             case EShrinkCutStatus::Progress:
                 return EShrinkCutStatus::Progress;
             case EShrinkCutStatus::Blocked:
@@ -268,27 +268,27 @@ EShrinkCutStatus TCacheCapacity<TTraits>::ReclaimShrinkCut() noexcept {
 template <class TTraits>
 bool TCacheCapacity<TTraits>::AdvanceBucketResize() noexcept {
     using EResizeStep = typename TCacheTableImpl<TTraits>::EResizeStep;
-    const TSpaceState spaceState = Cache_.Space_->CurrentSpaceState();
+    const TSpaceState spaceState = Cache().Space().CurrentSpaceState();
     if (!spaceState.Resizing()) {
         return false;
     }
 
-    const TBucketResizeState resize = Cache_.Space_->BucketResizeState();
-    auto spaceOp = Cache_.Space_->BeginOperation();
+    const TBucketResizeState resize = Cache().Space().BucketResizeState();
+    auto spaceOp = Cache().Space().BeginOperation();
     switch (resize.Phase()) {
         case EBucketResizePhase::Prepared: {
-            const auto step = Cache_.Table_.PrepareBucketSplit(spaceOp);
+            const auto step = Cache().Table().PrepareBucketSplit(spaceOp);
             return step == EResizeStep::Complete
-                ? Cache_.Table_.ActivateBucketSplitOrMerge(spaceOp) != EResizeStep::Blocked
+                ? Cache().Table().ActivateBucketSplitOrMerge(spaceOp) != EResizeStep::Blocked
                 : step == EResizeStep::Retry;
         }
 
         case EBucketResizePhase::Activated:
-            return Cache_.Table_.PublishBucketSplit(spaceOp) != EResizeStep::Blocked;
+            return Cache().Table().PublishBucketSplit(spaceOp) != EResizeStep::Blocked;
 
         case EBucketResizePhase::CursorPublished:
             if (resize.Direction() == EBucketResize::Shrinking) {
-                return Cache_.Table_.CloseBucketSplit(spaceOp) != EResizeStep::Blocked;
+                return Cache().Table().CloseBucketSplit(spaceOp) != EResizeStep::Blocked;
             }
             break;
 
@@ -299,11 +299,11 @@ bool TCacheCapacity<TTraits>::AdvanceBucketResize() noexcept {
             return false;
     }
 
-    const auto step = Cache_.Table_.RemoveBucketSplit(spaceOp);
+    const auto step = Cache().Table().RemoveBucketSplit(spaceOp);
     if (step != EResizeStep::Complete) {
         return step == EResizeStep::Retry;
     }
-    return resize.Cursor() != resize.PairCount() || Cache_.Space_->FinishBucketResize();
+    return resize.Cursor() != resize.PairCount() || Cache().Space().FinishBucketResize();
 }
 
 template <class TTraits>
@@ -329,13 +329,13 @@ bool TCacheCapacity<TTraits>::RunMaintenance() noexcept {
             return TryDrainTransition(Transition_);
 
         case ETransitionPhase::Migrate: {
-            const TSpaceState state = Cache_.Space_->CurrentSpaceState();
+            const TSpaceState state = Cache().Space().CurrentSpaceState();
             if (state.Resizing()) {
                 return AdvanceBucketResize();
             }
             const ui8 targetAddressBits = Transition_.TargetConfiguration().AddressBits;
             if (state.AddressBits() != targetAddressBits) {
-                return Cache_.Space_->BeginBucketResize(targetAddressBits);
+                return Cache().Space().BeginBucketResize(targetAddressBits);
             }
             if (Transition_.OldConfiguration().AddressBits > targetAddressBits) {
                 switch (ReclaimShrinkCut()) {

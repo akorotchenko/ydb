@@ -34,7 +34,7 @@ TCacheKey LoadCacheKey(const THandle& handle, EItemKind kind) noexcept {
 
 CACHE_TEMPLATE
 TCacheItemRef TCacheTable::TryAcquire(TSpaceOperation& spaceOp, TCacheItem cacheItem) noexcept {
-    auto cacheOp = Cache_.BindOperation(spaceOp);
+    auto cacheOp = Cache().BindOperation(spaceOp);
     return cacheOp.TryAcquireStructural(cacheItem);
 }
 
@@ -74,7 +74,7 @@ CACHE_TEMPLATE
 Y_FORCE_INLINE typename TCacheTable::TBucketRoute TCacheTable::SelectResizeBucket(
     ui32 hash) const noexcept
 {
-    const TBucketResizeState resize = Cache_.Space_->BucketResizeState();
+    const TBucketResizeState resize = Cache().Space().BucketResizeState();
     const ui32 splitBit = resize.SplitBit();
     const ui32 base = hash & (splitBit - 1);
     const bool suffix = (hash & splitBit) != 0;
@@ -165,7 +165,7 @@ bool TCacheTable::InsertAt(
 {
     TSpaceState spaceState = insertPosition.SpaceState;
     TBucketResizeState resizeState = insertPosition.ResizeState;
-    if (!Cache_.Space_->RefreshBucketRoute(spaceState, resizeState)) {
+    if (!Cache().Space().RefreshBucketRoute(spaceState, resizeState)) {
         insertPosition.OwnerRef.Drop(spaceOp);
         return false;
     }
@@ -184,11 +184,11 @@ bool TCacheTable::InsertAt(
         insertPosition.Item.IsNull() ? TCacheItem::Make(state.Version(), 0) : insertPosition.Item;
     handle.Next.store(successor.Raw(), std::memory_order_release);
     ui64 expectedRaw = insertPosition.Item.Raw();
-    Cache_.InvokeHook(ECacheHookPoint::BeforeTableLinkCas, insertPosition.Owner);
+    Cache().InvokeHook(ECacheHookPoint::BeforeTableLinkCas, insertPosition.Owner);
     const bool inserted = insertPosition.Link->compare_exchange_strong(
         expectedRaw, candidate.Raw(), std::memory_order_release, std::memory_order_relaxed);
     if (inserted) {
-        Cache_.InvokeHook(ECacheHookPoint::AfterTableLinkCas, insertPosition.Owner);
+        Cache().InvokeHook(ECacheHookPoint::AfterTableLinkCas, insertPosition.Owner);
         insertPosition.Item = candidate;
         insertPosition.State = state;
         insertPosition.Equal = true;
@@ -231,7 +231,7 @@ restart:
 
         THandle& handle = spaceOp.Handles()[current.Index()];
         const TCacheItem next = TCacheItem::FromRaw(handle.Next.load(std::memory_order_acquire));
-        Cache_.InvokeHook(ECacheHookPoint::BeforeTableItemValidation, current);
+        Cache().InvokeHook(ECacheHookPoint::BeforeTableItemValidation, current);
         const THandleState state =
             THandleState::FromRaw(handle.State.load(std::memory_order_relaxed));
         if (!current.Matches(state) || state.IsFree()) {
@@ -249,9 +249,9 @@ TCacheItemRef TCacheTable::TryAcquireTombstone(
     TSpaceOperation& spaceOp,
     TCacheItem cacheItem) noexcept
 {
-    auto ref = Cache_.Items_.BindOperation(spaceOp).TryAcquireRetiredItemRef(cacheItem);
+    auto ref = Cache().Items().BindOperation(spaceOp).TryAcquireRetiredItemRef(cacheItem);
     if (ref) {
-        Cache_.InvokeHook(ECacheHookPoint::AfterTombstoneHelperClaim, cacheItem);
+        Cache().InvokeHook(ECacheHookPoint::AfterTombstoneHelperClaim, cacheItem);
     }
     return ref;
 }
@@ -295,7 +295,7 @@ bool TCacheTable::FindLink(
                 return true;
             }
         }
-        if (Cache_.Space_->RefreshBucketRoute(spaceState, route.Resize)) {
+        if (Cache().Space().RefreshBucketRoute(spaceState, route.Resize)) {
             return false;
         }
     }
@@ -307,7 +307,7 @@ bool TCacheTable::UnlinkTombstone(
     const TCacheKey& key,
     TSpaceOperation& spaceOp) noexcept
 {
-    auto cacheOp = Cache_.BindOperation(spaceOp);
+    auto cacheOp = Cache().BindOperation(spaceOp);
     const TCacheItem successor = FreezeNext(spaceOp, cacheItem).WithoutFrozen();
     TCacheItem leftmostTombstone;
     TCacheItem rightmostTombstone;
@@ -408,7 +408,7 @@ bool TCacheTable::UnlinkTombstone(
                 }
                 current = next;
             }
-            Cache_.NotifyResourcesAvailable();
+            Cache().NotifyResourcesAvailable();
             return true;
         }
     }
@@ -453,12 +453,12 @@ void TCacheTable::PublishPageReplacement(
             }
 
             ui64 expectedRaw = source.Raw();
-            Cache_.InvokeHook(ECacheHookPoint::BeforeTableLinkCas, orderedLink.Owner);
+            Cache().InvokeHook(ECacheHookPoint::BeforeTableLinkCas, orderedLink.Owner);
             replaced = orderedLink.Link->compare_exchange_strong(
                 expectedRaw, replacement.Raw(), std::memory_order_release,
                 std::memory_order_relaxed);
             if (replaced) {
-                Cache_.InvokeHook(ECacheHookPoint::AfterTableLinkCas, orderedLink.Owner);
+                Cache().InvokeHook(ECacheHookPoint::AfterTableLinkCas, orderedLink.Owner);
             }
         }
         if (replaced) {
@@ -513,7 +513,7 @@ bool TCacheTable::TryBeginErase(
         return false;
     }
     owner = TCacheItemRef(cacheItem);
-    auto* collection = Cache_.Items_.RetirePayload(
+    auto* collection = Cache().Items().RetirePayload(
         spaceOp, spaceOp.Handles()[cacheItem.Index()], expected, desired);
     if (pageCollection) {
         *pageCollection = collection;
@@ -551,7 +551,7 @@ bool TCacheTable::TryBeginErase(
         expected = THandleState::FromRaw(expectedRaw);
         return false;
     }
-    Cache_.Items_.RetirePayload(spaceOp, handle, expected, desired);
+    Cache().Items().RetirePayload(spaceOp, handle, expected, desired);
     return true;
 }
 

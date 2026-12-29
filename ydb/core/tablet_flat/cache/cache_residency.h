@@ -10,7 +10,7 @@
 namespace NKikimr::NSharedCache {
 
 // State transitions can overtake category accounting, temporarily making these estimates negative.
-class TCacheCategoryUsage {
+class alignas(64) TCacheCategoryUsage {
 public:
     i64 BytesEstimate() const noexcept {
         return Bytes_.load(std::memory_order_relaxed);

@@ -379,8 +379,8 @@ void TRequestPageWaiter::CompleteRequestPage(
             if (!publication->Op.AcquirePage(page, result)) {
                 completion = EPageFetchCompletion::Failed;
             }
-        } else if (TCache* cache = TCache::TryGet(); cache && spaceOp) {
-            auto cacheOp = cache->BindOperation(*spaceOp);
+        } else if (spaceOp) {
+            auto cacheOp = TCache::BindOperation(*spaceOp);
             if (!cacheOp.AcquirePage(page, result)) {
                 completion = EPageFetchCompletion::Failed;
             }

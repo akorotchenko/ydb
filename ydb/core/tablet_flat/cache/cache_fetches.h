@@ -39,12 +39,8 @@ class TCachePageFetches {
 public:
     using TOperation = TCachePageFetchesOperation<TTraits>;
 
-    explicit TCachePageFetches(TCacheImpl<TTraits>& cache) noexcept
-        : Cache_(cache)
-    {}
-
     Y_FORCE_INLINE TOperation BindOperation(TSpaceOperation& spaceOp) noexcept {
-        return { Cache_, spaceOp };
+        return { spaceOp };
     }
 
     Y_FORCE_INLINE void DeletePendingFetch(THandle& handle) noexcept {
@@ -60,7 +56,7 @@ public:
 
     Y_FORCE_INLINE void ReleaseFetch(TPageFetchState& fetch) noexcept {
         fetch.InMemoryReservation_.Reset();
-        fetch.PendingBuffers_.Reset(Cache_.Accounting());
+        fetch.PendingBuffers_.Reset(Cache().Accounting());
         fetch.UnRef();
     }
 
@@ -127,7 +123,13 @@ private:
         const TFetchBatchSize* measured = nullptr) noexcept;
 
 private:
-    TCacheImpl<TTraits>& Cache_;
+    Y_FORCE_INLINE TCacheImpl<TTraits>& Cache() noexcept {
+        return static_cast<TCacheImpl<TTraits>&>(*this);
+    }
+
+    Y_FORCE_INLINE const TCacheImpl<TTraits>& Cache() const noexcept {
+        return static_cast<const TCacheImpl<TTraits>&>(*this);
+    }
 };
 
 // Leave operation constructors implicitly instantiated
@@ -141,7 +143,7 @@ public:
         NActors::TSharedData&& data,
         TCachePendingBuffers* pendingBuffers) noexcept
     {
-        return Cache_.Fetches_.CompleteLazy(
+        return Cache().FetchOps().CompleteLazy(
             owner, primary, publication, std::move(data), pendingBuffers);
     }
 
@@ -151,7 +153,7 @@ public:
         NActors::TSharedData&& data,
         TCachePendingBuffers* pendingBuffers) noexcept
     {
-        return Cache_.Fetches_.Complete(owner, fetch, std::move(data), pendingBuffers);
+        return Cache().FetchOps().Complete(owner, fetch, std::move(data), pendingBuffers);
     }
 
     Y_FORCE_INLINE bool Fail(
@@ -159,18 +161,18 @@ public:
             TPageFetchState& fetch,
             bool retry = false) noexcept
     {
-        return Cache_.Fetches_.Fail(owner, fetch, retry);
+        return Cache().FetchOps().Fail(owner, fetch, retry);
     }
 
     Y_FORCE_INLINE void Release(
         TOperationItemRef<TTraits>& owner,
         TPageFetchState& fetch) noexcept
     {
-        Cache_.Fetches_.Release(owner, fetch);
+        Cache().FetchOps().Release(owner, fetch);
     }
 
     Y_FORCE_INLINE void NotifyResourcesAvailable() noexcept {
-        Cache_.NotifyResourcesAvailable();
+        Cache().NotifyResourcesAvailable();
     }
 
     Y_FORCE_INLINE std::optional<ui64> TryReserveBatch(
@@ -178,7 +180,7 @@ public:
         bool readAhead = false,
         const TFetchBatchSize* measured = nullptr) noexcept
     {
-        return Cache_.Fetches_.TryReserveBatch(SpaceOp_, pages, readAhead, measured);
+        return Cache().FetchOps().TryReserveBatch(SpaceOp_, pages, readAhead, measured);
     }
 
 private:
@@ -186,15 +188,15 @@ private:
     friend class TCacheImpl<TTraits>;
     friend class TCacheOperationView<TTraits>;
 
-    Y_FORCE_INLINE TCachePageFetchesOperation(
-            TCacheImpl<TTraits>& cache,
-            TSpaceOperation& spaceOp) noexcept
-        : Cache_(cache)
-        , SpaceOp_(spaceOp)
+    Y_FORCE_INLINE TCachePageFetchesOperation(TSpaceOperation& spaceOp) noexcept
+        : SpaceOp_(spaceOp)
     {}
 
 private:
-    TCacheImpl<TTraits>& Cache_;
+    Y_FORCE_INLINE TCacheImpl<TTraits>& Cache() const noexcept {
+        return TCacheImpl<TTraits>::FromSpace(*SpaceOp_.View().Space);
+    }
+
     TSpaceOperation& SpaceOp_;
 };
 
@@ -248,8 +250,8 @@ public:
             return false;
         }
         // A pending reference may still be in transit to the actor
-        if (Page_ && (FetchState_ || TCacheImpl<TTraits>::TryGet())) {
-            Materialize().RetryOnDrop_ = true;
+        if (auto* cache = TCacheImpl<TTraits>::TryGet(); Page_ && cache) {
+            Materialize(*cache).RetryOnDrop_ = true;
         }
         Drop();
         return true;
@@ -260,7 +262,7 @@ public:
         TFetchBatchSize& total,
         TFunctionRef<void(const TPageFetchWaiter&)> visitor) const noexcept
     {
-        const auto& handle = cache.Space_->OwnedHandle(Page_.CacheItem());
+        const auto& handle = cache.Space().OwnedHandle(Page_.CacheItem());
         const auto* fetch = AddPendingSize(handle, total);
         VisitActiveWaiters(fetch, visitor);
     }
@@ -345,16 +347,15 @@ private:
         if (!cache) {
             return nullptr;
         }
-        const auto& handle = cache->Space_->OwnedHandle(Page_.CacheItem());
+        const auto& handle = cache->Space().OwnedHandle(Page_.CacheItem());
         return handle.Payload.PendingPage.Fetch.load(std::memory_order_acquire);
     }
 
-    TPageFetchState& Materialize() noexcept {
+    TPageFetchState& Materialize(TCacheImpl<TTraits>& cache) noexcept {
         if (!FetchState_) {
-            auto& cache = TCacheImpl<TTraits>::Get();
             const auto item = Page_.CacheItem();
-            auto& handle = cache.Space_->OwnedHandle(item);
-            FetchState_ = cache.Fetches_.EnsureState(handle, item);
+            auto& handle = cache.Space().OwnedHandle(item);
+            FetchState_ = cache.FetchOps().EnsureState(handle, item);
             FetchState_->RetryOnDrop_ = !Primary_;
             FetchState_->Primary_ = std::move(Primary_);
         }
@@ -384,7 +385,7 @@ Y_FORCE_INLINE const THandle& TPageFetchImpl<TTraits>::PendingHandle(const TCach
     Y_DEBUG_ABORT_UNLESS(Page_);
     const TCacheItem cacheItem = Page_.CacheItem();
     // The fetch owner retains its pending handle reference until completion or failure
-    const THandle& handle = cache.Space_->OwnedHandle(cacheItem);
+    const THandle& handle = cache.Space().OwnedHandle(cacheItem);
     Y_DEBUG_ABORT_UNLESS([&] {
         const THandleState state =
             THandleState::FromRaw(handle.State.load(std::memory_order_acquire));
@@ -426,7 +427,7 @@ Y_FORCE_INLINE std::optional<ui64> TPageFetchImpl<TTraits>::ReservedSize() const
         return std::nullopt;
     }
     const auto item = Page_.CacheItem();
-    const auto& handle = TCacheImpl<TTraits>::Get().Space_->OwnedHandle(item);
+    const auto& handle = TCacheImpl<TTraits>::Get().Space().OwnedHandle(item);
     const auto state = THandleState::FromRaw(handle.State.load(std::memory_order_acquire));
     if (!Page_.Matches(state) || !state.IsBegin()
         || (FetchState_ && handle.Payload.PendingPage.Fetch != FetchState_.Get()))
@@ -480,7 +481,7 @@ Y_FORCE_INLINE void TPageFetchImpl<TTraits>::Drop() noexcept {
         return;
     }
     auto cacheOp = cache->BeginOperation();
-    const bool retry = Materialize().RetryOnDrop_;
+    const bool retry = Materialize(*cache).RetryOnDrop_;
     TOperationItemRef<TTraits> owner(cacheOp.SpaceOperation(), std::exchange(Page_, {}).CacheItem());
     cacheOp.Fetches().Fail(owner, *FetchState_, retry);
     FetchState_.Drop();
@@ -493,7 +494,7 @@ Y_FORCE_INLINE bool TPageFetchImpl<TTraits>::FailReady(
     if (!Page_) {
         return false;
     }
-    auto& fetch = Materialize();
+    auto& fetch = Materialize(cacheOp.Cache());
     TOperationItemRef<TTraits> owner(cacheOp.SpaceOperation(), std::exchange(Page_, {}).CacheItem());
     const bool failed = cacheOp.Fetches().Fail(owner, fetch);
     FetchState_.Drop();

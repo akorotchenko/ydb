@@ -36,7 +36,7 @@ public:
     {
         Y_ABORT_UNLESS(completion == EPageFetchCompletion::Ready);
         Y_DEBUG_ABORT_UNLESS(spaceOp);
-        auto cacheOp = TCache::Get().BindOperation(*spaceOp);
+        auto cacheOp = TCache::BindOperation(*spaceOp);
         // Acquire before the fetch releases its owner, so admission cannot race eviction.
         Y_ABORT_UNLESS(cacheOp.AcquirePage(item, Page));
     }
@@ -134,19 +134,14 @@ void TProdTraits::NotifyResourcesAvailable() const noexcept {
 #define TOperationItemRef TOperationItemRef<TTraits>
 
 CACHE_TEMPLATE
-TCache::TCacheImpl(THolder<TCacheSpace> space, ui64 hardLimit, TTraits traits)
+TCache::TCacheImpl(
+    const TCacheCapacityConfig& current,
+    const TCacheCapacityConfig& reserved,
+    ui64 hardLimit,
+    TTraits traits)
     : TTraits(std::move(traits))
-    , Space_(std::move(space))
-    , Table_(*this)
-    , Memory_(
-          Space_->CurrentConfiguration().StaticBytes,
-          hardLimit,
-          Space_->ReservedConfiguration().Limit)
-    , Items_(*this)
-    , Collections_(*this)
-    , Eviction_(*this)
-    , Capacity_(*this)
-    , Fetches_(*this)
+    , TCacheCapacity<TTraits>(current)
+    , Memory_(current.StaticBytes, hardLimit, reserved.Limit)
     , HotResize_(
           {
               .Context = this,
@@ -155,23 +150,22 @@ TCache::TCacheImpl(THolder<TCacheSpace> space, ui64 hardLimit, TTraits traits)
                       static_cast<TCache*>(context)->NotifyResourcesAvailable();
                   },
           })
-{
-    Space_->HazardDrainNotify_ = {
-        .Context = this,
-        .Function =
-            [](void* context) noexcept {
-                static_cast<TCache*>(context)->NotifyResourcesAvailable();
-            },
-    };
-    RefreshSoftLimit();
-}
+{}
 
 CACHE_TEMPLATE
-TIntrusivePtr<TCache> TCache::Create(THolder<TCacheSpace> space, ui64 hardLimit, TTraits traits) {
-    if (!space || hardLimit == 0 || hardLimit > space->ReservedConfiguration().Limit) {
+TIntrusivePtr<TCache> TCache::Create(
+    const TCacheCapacityConfig& current,
+    const TCacheCapacityConfig& reserved,
+    const TCacheThreadSubSystem& threads,
+    ui64 hardLimit,
+    TTraits traits)
+{
+    if (current.AddressBits < MinCacheAddressBits || current.AddressBits > MaxCacheAddressBits
+        || hardLimit == 0 || hardLimit > reserved.Limit)
+    {
         return {};
     }
-    for (const auto& tier : space->CurrentConfiguration().Tiers) {
+    for (const auto& tier : current.Tiers) {
         if (!THotRingLayout{ tier.HotSlots }.IsValid() || tier.ColdSlots == 0) {
             return {};
         }
@@ -186,9 +180,20 @@ TIntrusivePtr<TCache> TCache::Create(THolder<TCacheSpace> space, ui64 hardLimit,
         && Policy_.ResizeStep <= 1.0
         && Policy_.MinHotSlots > 0
         && Policy_.MinResizeStep > 0
-        && Policy_.MinHotSlots <= space->CurrentConfiguration().HotSlotCount()
+        && Policy_.MinHotSlots <= current.HotSlotCount()
         && CacheHotLayoutIsValid(Policy_.MinHotSlots));
-    TIntrusivePtr<TCache> cache(new TCache(std::move(space), hardLimit, std::move(traits)));
+    TIntrusivePtr<TCache> cache(new TCache(current, reserved, hardLimit, std::move(traits)));
+    if (!cache->Space().Initialize(current, reserved, threads)) {
+        return {};
+    }
+    cache->Space().HazardDrainNotify_ = {
+        .Context = cache.Get(),
+        .Function =
+            [](void* context) noexcept {
+                static_cast<TCache*>(context)->NotifyResourcesAvailable();
+            },
+    };
+    cache->RefreshSoftLimit();
     if (!TTraits::InstallCache(cache.Get())) {
         return {};
     }
@@ -198,9 +203,12 @@ TIntrusivePtr<TCache> TCache::Create(THolder<TCacheSpace> space, ui64 hardLimit,
 CACHE_TEMPLATE
 TCache::~TCacheImpl()
 {
+    if (!NewestViewOwner_) {
+        return;
+    }
     // The actor system may already be destroyed when terminal sweeping releases payloads
     Memory_.DisarmResourceWait();
-    const TSpaceView& space = Space_->SpaceView(Space_->CurrentSpaceState());
+    const TSpaceView& space = Space().SpaceView(Space().CurrentSpaceState());
     // Release every page payload and pending fetch before destroying collection metadata.
     for (ui64 index = 2; index < space.HandleCount; ++index) {
         THandle& handle = space.Handles[index];
@@ -215,10 +223,10 @@ TCache::~TCacheImpl()
             // The actor system may already be gone; final cleanup cannot deliver completions.
             if (TPageFetchState* fetch = handle.Payload.PendingPage.Fetch) {
                 fetch->AbandonWaiters();
-                Fetches_.DeletePendingFetch(handle, *fetch);
+                FetchOps().DeletePendingFetch(handle, *fetch);
             }
         } else if (state.IsReady() || state.IsTombstone()) {
-            Items_.DeletePayload(handle, state.Kind(), state.State());
+            Items().DeletePayload(handle, state.Kind(), state.State());
         }
     }
     for (ui64 index = 2; index < space.HandleCount; ++index) {
@@ -226,7 +234,7 @@ TCache::~TCacheImpl()
         const THandleState state =
             THandleState::FromRaw(handle.State.load(std::memory_order_relaxed));
         if (state.IsCollectionKind() && (state.IsReady() || state.IsTombstone())) {
-            Items_.DeletePayload(handle, state.Kind(), state.State());
+            Items().DeletePayload(handle, state.Kind(), state.State());
         }
     }
 }
@@ -330,7 +338,7 @@ bool TCache::SetCollectionSkipBTreeIndexV1Shadow(
     if (!owner) {
         return false;
     }
-    Collections_.SetSkipBTreeIndexV1Shadow(*owner, skip);
+    CollectionOps().SetSkipBTreeIndexV1Shadow(*owner, skip);
     return true;
 }
 
@@ -444,7 +452,7 @@ bool TCache::MakeReady(
     auto cacheOp = BeginOperation();
     TOperationItemRef publisher(cacheOp, cacheOp.TryAcquireStructural(collection.CacheItem()));
     Y_DEBUG_ABORT_UNLESS(publisher);
-    if (!cacheOp.MakeReady(&Collections_.Registry(), collection.CacheItem(), std::move(value))) {
+    if (!cacheOp.MakeReady(&CollectionOps().Registry(), collection.CacheItem(), std::move(value))) {
         return false;
     }
     ready = cacheOp.BuildCollectionRef(publisher.Take());
@@ -458,7 +466,7 @@ bool TCache::TryDetachReleasedCollection(const TCacheCollectionRef& collection) 
     }
     auto cacheOp = BeginOperation();
     return cacheOp.Collections().DetachReleased(
-        Collections_.Registry(), collection.CacheItem().CacheItem());
+        CollectionOps().Registry(), collection.CacheItem().CacheItem());
 }
 
 CACHE_TEMPLATE
@@ -534,12 +542,12 @@ void TCache::MakeReadyState(
             && mode == ECacheMode::TryKeepInMemory
             && pageOwner->IsInMemoryEligiblePage(handle.Metadata.Type);
         if (!sticky && wantsInMemory && !inMemory) {
-            inMemory = Memory_.TryReserveInMemory(bytes, Eviction_.InMemoryLimit());
+            inMemory = Memory_.TryReserveInMemory(bytes, Eviction().InMemoryLimit());
         }
         const bool useInMemory = !sticky
             && wantsInMemory
             && inMemory
-            && !Memory_.InMemoryOverLimit(Eviction_.InMemoryLimit());
+            && !Memory_.InMemoryOverLimit(Eviction().InMemoryLimit());
         const ECacheTier tier = useInMemory ? ECacheTier::InMemory : ECacheTier::Regular;
         bool hot = readyState != EHandleState::Cold && readyState != EHandleState::InMemoryCold;
         if (wantsInMemory && !useInMemory && !sticky) {
@@ -576,7 +584,7 @@ void TCache::MakeReadyState(
             usage.AddBytes(static_cast<i64>(bytes));
             usage.AddPage(initial.Kind());
             if (pageOwner) {
-                Collections_.AccountReadyPageAdmission(
+                CollectionOps().AccountReadyPageAdmission(
                     *pageOwner, handle.Metadata.Type, static_cast<i64>(bytes));
             }
             Memory_.CompleteReservedBytes(bytes);
@@ -598,7 +606,7 @@ void TCache::MakeReadyState(
         }
         if (useInMemory) {
             inMemory.Commit();
-            Capacity_.RequestTierRebalance();
+            Capacity().RequestTierRebalance();
         } else {
             inMemory.Reset();
         }
@@ -629,7 +637,7 @@ bool TCache::IsPageSticky(TPageCacheItem page) const noexcept {
     // The caller's owner protects the handle and its retained replacement chain
     TCacheItem item = page.CacheItem();
     for (;;) {
-        const THandle& handle = Space_->OwnedHandle(item);
+        const THandle& handle = Space().OwnedHandle(item);
         const THandleState state =
             THandleState::FromRaw(handle.State.load(std::memory_order_acquire));
         if (!item.Matches(state) || !state.IsPageKind()) {
@@ -846,7 +854,7 @@ bool TCache::PrepareCandidate(TSpaceOperation& spaceOp, TPageInsertCandidate& ca
         && owner->IsInMemoryEligiblePage(candidate.Type);
     if (wantsInMemory && !candidate.InMemoryReservation) {
         candidate.InMemoryReservation = candidate.Admission == EPageAdmission::Preload
-            ? Memory_.TryReserveInMemory(reservedBytes, Eviction_.InMemoryLimit())
+            ? Memory_.TryReserveInMemory(reservedBytes, Eviction().InMemoryLimit())
             : cacheOp.Eviction().ReserveInMemoryForDemand(reservedBytes);
         if (!candidate.InMemoryReservation && candidate.Admission == EPageAdmission::Preload) {
             cacheOp.Items().DiscardCandidate(
@@ -855,7 +863,7 @@ bool TCache::PrepareCandidate(TSpaceOperation& spaceOp, TPageInsertCandidate& ca
         }
     }
     if (candidate.InMemoryReservation) {
-        Fetches_.EnsureState(initialized, cacheItem)->InMemoryReservation_ =
+        FetchOps().EnsureState(initialized, cacheItem)->InMemoryReservation_ =
             std::move(candidate.InMemoryReservation);
     }
     candidate.CacheItem = cacheItem;
@@ -953,7 +961,7 @@ ECacheResultStatus TCache::FindOrInsertPage(
             if (status == ECacheResultStatus::Pending) {
                 TCollection* collection = cacheOp.Collections().PageCollection(handle);
                 if (candidate.Sticky == EStickyState::Sticky
-                    || (collection && Collections_.WantsStickyPage(*collection)))
+                    || (collection && CollectionOps().WantsStickyPage(*collection)))
                 {
                     cacheOp.Collections().MakePageSticky(cacheItem);
                 }
@@ -970,7 +978,7 @@ ECacheResultStatus TCache::FindOrInsertPage(
                 return status;
             }
             if (!pageFetch) {
-                pageFetch = Fetches_.EnsureState(handle, cacheItem);
+                pageFetch = FetchOps().EnsureState(handle, cacheItem);
             }
             if (pending) {
                 pageFetch->RetryOnDrop_ = true;
@@ -1073,7 +1081,7 @@ bool TCache::AllocatePageBatch(
             if (candidate.Prepare && collection.IsInMemoryEligiblePage(candidate.Type)) {
                 const ui64 bytes = TCacheItems<TTraits>::AccountedPageBytes(candidate.Size);
                 candidate.InMemoryReservation = admission == EPageAdmission::Preload
-                    ? Memory_.TryReserveInMemory(bytes, Eviction_.InMemoryLimit())
+                    ? Memory_.TryReserveInMemory(bytes, Eviction().InMemoryLimit())
                     : cacheOp.Eviction().ReserveInMemoryForDemand(bytes);
                 if (!candidate.InMemoryReservation && admission == EPageAdmission::Preload) {
                     return false;
@@ -1260,7 +1268,7 @@ bool TCache::FindOrInsertBatch(
             status = insert(candidates[index]);
         }
         if (status == ECacheResultStatus::Hit) {
-            if (request.Sticky || Collections_.WantsStickyPage(owner)) {
+            if (request.Sticky || CollectionOps().WantsStickyPage(owner)) {
                 cacheOp.Collections().MakePageSticky(page.CacheItem().CacheItem());
             }
             request.SetHit(std::move(page));
@@ -1294,7 +1302,7 @@ ECacheResultStatus TCache::FindOrInsert(
     TCollectionValueCandidate candidate(collection, value);
     auto cacheOp = BeginOperation();
     return FindOrInsertCollection(
-        cacheOp.SpaceOperation(), &Collections_.Registry(), candidate, inserted, hit);
+        cacheOp.SpaceOperation(), &CollectionOps().Registry(), candidate, inserted, hit);
 }
 
 CACHE_TEMPLATE
@@ -1305,7 +1313,7 @@ TCollection* TCache::TryAdmitCollectionForActor(
     // The descriptor may be borrowed from the previous owner.
     auto previousOwner = std::move(owner);
     auto cacheOp = BeginOperation();
-    auto& registry = Collections_.Registry();
+    auto& registry = CollectionOps().Registry();
     THolder<TCollection> value;
     TActorCollectionCandidate candidate(collection, value);
     TOperationItemRef ref(cacheOp);
@@ -1342,8 +1350,8 @@ ECacheResultStatus TCache::AdmitCollection(
     TCollectionValueCandidate candidate(collection, value);
     for (;;) {
         TCollectionCacheItem inserted;
-        const auto status =
-            FindOrInsertCollection(spaceOp, &Collections_.Registry(), candidate, inserted, ready);
+        const auto status = FindOrInsertCollection(
+            spaceOp, &CollectionOps().Registry(), candidate, inserted, ready);
         if (status == ECacheResultStatus::NoResource) {
             return status;
         }
@@ -1359,7 +1367,7 @@ ECacheResultStatus TCache::AdmitCollection(
                 spaceOp, cacheOp.TryAcquireStructural(inserted.CacheItem()));
             Y_DEBUG_ABORT_UNLESS(publisher);
             Y_ENSURE(cacheOp.MakeReady(
-                &Collections_.Registry(), inserted.CacheItem(), std::move(value)));
+                &CollectionOps().Registry(), inserted.CacheItem(), std::move(value)));
             ready = cacheOp.BuildCollectionRef(publisher.Take());
         } else {
             Y_ENSURE(status == ECacheResultStatus::Hit);
@@ -1455,7 +1463,7 @@ Y_FORCE_INLINE bool TCache::TryBorrowAttachedCollection(
     auto* collection = handle.Payload.Collection.Value.load();
     Y_DEBUG_ABORT_UNLESS(collection);
     Y_DEBUG_ABORT_UNLESS(
-        collection->Registry_.load(std::memory_order_acquire) == &Collections_.Registry());
+        collection->Registry_.load(std::memory_order_acquire) == &CollectionOps().Registry());
     candidate.Borrowed = collection;
     return true;
 }
@@ -1564,7 +1572,7 @@ bool TCache::TryReserve(TSpaceOperation& spaceOp, ui64 bytes, ui64 pages, bool p
             if (preload) {
                 return false;
             }
-            Eviction_.MarkSoftLimitPressure();
+            Eviction().MarkSoftLimitPressure();
             const bool reclaimed = cacheOp.Eviction().Reclaim(bytes);
             if (reclaimed) {
                 InvokeHook(ECacheHookPoint::AfterAdmissionReclaimStep, TCacheItem{});
@@ -1588,7 +1596,7 @@ bool TCache::UpdateHardLimit(ui64 limit) noexcept {
         return false;
     }
 
-    const TCacheCapacityConfig& current = Space_->CurrentConfiguration();
+    const TCacheCapacityConfig& current = Space().CurrentConfiguration();
     TCacheCapacityConfig target;
     ui8 minimumAddressBits = MinCacheAddressBits;
     while (TCacheCapacityConfig{ .AddressBits = minimumAddressBits }.HotSlotCount()
@@ -1597,24 +1605,24 @@ bool TCache::UpdateHardLimit(ui64 limit) noexcept {
         ++minimumAddressBits;
     }
     if (!TryCalculateCacheCapacity(
-            limit, current.ExpectedPageSize, current.FixedBytes, Space_->HazardCount(), target)
+            limit, current.ExpectedPageSize, current.FixedBytes, Space().HazardCount(), target)
         || target.AddressBits < minimumAddressBits)
     {
         if (!TryCalculateCacheFootprint(
                 minimumAddressBits, current.ExpectedPageSize, current.FixedBytes,
-                Space_->HazardCount(), target))
+                Space().HazardCount(), target))
         {
             return false;
         }
     }
-    if (target.AddressBits > Space_->ReservedConfiguration().AddressBits) {
+    if (target.AddressBits > Space().ReservedConfiguration().AddressBits) {
         return false;
     }
     target.Limit = limit;
 
-    Capacity_.SetTarget(target);
+    Capacity().SetTarget(target);
     Memory_.SetHardLimit(limit);
-    Capacity_.StartTransition();
+    Capacity().StartTransition();
     return true;
 }
 
@@ -1651,7 +1659,7 @@ typename TCache::TInMemoryTierRoom TCache::InMemoryTierRoom(TSpaceOperation& spa
         + layout.Ring(EHotLevel::L0).Size
         + layout.Ring(EHotLevel::L1).Size;
     const ui64 pageLimit = Min(slots, Memory_.InMemoryPageLimit());
-    const ui64 byteLimit = Eviction_.InMemoryLimit();
+    const ui64 byteLimit = Eviction().InMemoryLimit();
     return {
         byteLimit - Min(byteLimit, Memory_.InMemoryOwnedBytes()),
         pageLimit - Min(pageLimit, Memory_.InMemoryOwnedPages()),
@@ -1676,7 +1684,7 @@ bool TCache::ReclaimForAdmission(ui64 bytes) noexcept {
 CACHE_TEMPLATE
 bool TCache::RunMaintenance(TInMemoryReclaimScan* inMemoryTrim) noexcept {
     Y_DEBUG_ABORT_UNLESS(CurrentLimit() <= HardLimit());
-    if (Eviction_.NeedsInMemoryTrim()) {
+    if (Eviction().NeedsInMemoryTrim()) {
         auto cacheOp = BeginOperation();
         if (cacheOp.Eviction().TrimInMemory(inMemoryTrim)) {
             return true;
@@ -1685,7 +1693,7 @@ bool TCache::RunMaintenance(TInMemoryReclaimScan* inMemoryTrim) noexcept {
         inMemoryTrim->Reset();
     }
     // Give a growing tier its assigned storage before migrating its existing resident pages
-    if (Capacity_.NeedsMaintenance() && Capacity_.RunMaintenance()) {
+    if (Capacity().NeedsMaintenance() && Capacity().RunMaintenance()) {
         return true;
     }
     return false;

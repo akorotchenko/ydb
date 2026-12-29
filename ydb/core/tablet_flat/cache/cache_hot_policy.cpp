@@ -12,7 +12,7 @@ TCacheItem TCacheHotPolicy<TTraits>::PutHot(
 {
     const auto exchange =
         tier.MakeHotRing(level).PutAndPopWithHook(cacheItem.Raw(), [&]() noexcept {
-            Cache_.InvokeHook(ECacheHookPoint::BeforeHotExchange, cacheItem);
+            Cache().InvokeHook(ECacheHookPoint::BeforeHotExchange, cacheItem);
         });
     // The operation protects the mapping; a concurrent cut may still exclude this slot.
     if (!tier.IsAllowedHotSlot(exchange.Slot)) {
@@ -20,7 +20,7 @@ TCacheItem TCacheHotPolicy<TTraits>::PutHot(
         if (exchange.Slot->compare_exchange_strong(
                 expected, 0, std::memory_order_relaxed, std::memory_order_relaxed))
         {
-            Cache_.Eviction_.EvictFromHot(spaceOp, cacheItem, tier.Id);
+            Cache().Eviction().EvictFromHot(spaceOp, cacheItem, tier.Id);
         }
     }
     return TCacheItem::FromRaw(exchange.Previous);
@@ -70,8 +70,8 @@ void TCacheHotPolicy<TTraits>::ProcessHot(
         THandleState state;
         ui8 frequency;
         const bool regular = tier.Id == ECacheTier::Regular
-            && !Cache_.Eviction_.HasInMemoryWork()
-            && !Cache_.InMemoryEligibleReadyBytes();
+            && !Cache().Eviction().HasInMemoryWork()
+            && !Cache().InMemoryEligibleReadyBytes();
         if (regular && !TakeHotFrequency(handle, cacheItem, tier.Id, state, frequency)) {
             return;
         }
@@ -82,7 +82,7 @@ void TCacheHotPolicy<TTraits>::ProcessHot(
             && state.IsPageKind()
             && !state.Refs()
             && state.Sticky() == EStickyState::None
-            && Cache_.SoftLimit()
+            && Cache().SoftLimit()
             && !(handle.ColdVersion.load(std::memory_order_relaxed) & ColdTicketOwnedMask);
         if (idlePage) {
             // Pair with Hot publication. The exact CAS validates the speculative size;
@@ -93,35 +93,35 @@ void TCacheHotPolicy<TTraits>::ProcessHot(
             ui64 raw = state.Raw();
             if (handle.State.compare_exchange_strong(
                     raw, cold.Raw(), std::memory_order_acq_rel, std::memory_order_relaxed)) {
-                Cache_.InvokeHook(ECacheHookPoint::AfterHotEvictionPublished, cacheItem);
+                Cache().InvokeHook(ECacheHookPoint::AfterHotEvictionPublished, cacheItem);
                 const ui64 bytes = TCacheItems<TTraits>::AccountedPageBytes(size);
-                Cache_.Eviction_.AccountHotDemotion(state, bytes);
-                Cache_.Memory_.Residency.UpdateColdReclaimable(bytes, state, cold);
+                Cache().Eviction().AccountHotDemotion(state, bytes);
+                Cache().Memory_.Residency.UpdateColdReclaimable(bytes, state, cold);
                 // Promotion advances membership. Publish only the still-current Cold ticket
-                Cache_.Eviction_.PublishCold(spaceOp, cacheItem, tier.Id);
-                Cache_.NotifyResourcesAvailable();
+                Cache().Eviction().PublishCold(spaceOp, cacheItem, tier.Id);
+                Cache().NotifyResourcesAvailable();
                 return;
             }
         } else if (!regular || (!frequency && level == EHotLevel::L0)) {
             evictionRef.Get() =
-                Cache_.Items_.BindOperation(spaceOp).TryAcquireHotItemRef(cacheItem, tier.Id);
+                Cache().Items().BindOperation(spaceOp).TryAcquireHotItemRef(cacheItem, tier.Id);
             if (!evictionRef) {
                 return;
             }
-            const bool changed = Cache_.Eviction_.ReconcilePage(spaceOp, evictionRef.Get());
+            const bool changed = Cache().Eviction().ReconcilePage(spaceOp, evictionRef.Get());
             if (evictionRef.CacheItem() != cacheItem) {
                 const auto current = THandleState::FromRaw(
                     spaceOp.Handles()[evictionRef.CacheItem().Index()].State.load(
                         std::memory_order_acquire));
                 if (changed && current.IsHot()) {
-                    Cache_.Eviction_.RouteOwnedHot(spaceOp, evictionRef.Get(), level);
+                    Cache().Eviction().RouteOwnedHot(spaceOp, evictionRef.Get(), level);
                 }
                 return;
             }
             const auto reconciled =
                 THandleState::FromRaw(handle.State.load(std::memory_order_acquire));
             if (reconciled.IsHot() && reconciled.Tier() != tier.Id) {
-                Cache_.Eviction_.RouteOwnedHot(spaceOp, evictionRef.Get(), level);
+                Cache().Eviction().RouteOwnedHot(spaceOp, evictionRef.Get(), level);
                 return;
             }
 
@@ -144,7 +144,7 @@ void TCacheHotPolicy<TTraits>::ProcessHot(
                 level = EHotLevel::L0;
             } else {
                 // A failed idle CAS requeues the token without consuming a concurrent hit
-                if (!idlePage && Cache_.Eviction_.TryEvictHot(handle, state, evictionRef)) {
+                if (!idlePage && Cache().Eviction().TryEvictHot(handle, state, evictionRef)) {
                     return;
                 }
 
@@ -157,7 +157,7 @@ void TCacheHotPolicy<TTraits>::ProcessHot(
         evictionRef.Drop();
         const auto displaced = PutHot(spaceOp, tier, level, cacheItem);
         // The last ref may have notified while this token was still outside the ring
-        Cache_.NotifyResourcesAvailable();
+        Cache().NotifyResourcesAvailable();
         if (displaced.IsNull()) {
             return;
         }

@@ -48,10 +48,10 @@ bool TCacheMetadataRequest::TryComplete() noexcept {
 }
 
 TCacheMetadataFetches::TCacheMetadataFetches(
-    TCache& cache,
+    TCacheAccounting accounting,
     const TActorId& owner,
     TCollectionLoadLimits limits)
-    : Cache_(cache)
+    : Accounting_(accounting)
     , Owner_(owner)
     , Limits_(limits)
 {
@@ -60,7 +60,7 @@ TCacheMetadataFetches::TCacheMetadataFetches(
 
 TCacheMetadataFetches::~TCacheMetadataFetches() {
     for (auto& [_, job] : Jobs_) {
-        job.RawBuffers.Reset(Cache_.Accounting());
+        job.RawBuffers.Reset(Accounting_);
     }
 }
 
@@ -180,7 +180,7 @@ void TCacheMetadataFetches::WakeParserWaits() {
     }
 }
 
-void TCacheMetadataFetches::Pump() {
+void TCacheMetadataFetches::Pump(TCache& cache) {
     auto waiting = std::exchange(ResourceWaits_, {});
     for (const auto& id : waiting) {
         Queue(id);
@@ -194,7 +194,7 @@ void TCacheMetadataFetches::Pump() {
         }
         if (load) {
             load->Queued = false;
-            Advance(*load);
+            Advance(cache, *load);
         }
     }
 }
@@ -226,12 +226,12 @@ bool TCacheMetadataFetches::CheckWaiters(TLoad& load) {
     return true;
 }
 
-bool TCacheMetadataFetches::RejectOversizedWaiters(TLoad& load) {
-    const ui64 capacity = Cache_.TargetHandleCount() - 2;
+bool TCacheMetadataFetches::RejectOversizedWaiters(TCache& cache, TLoad& load) {
+    const ui64 capacity = cache.TargetHandleCount() - 2;
     for (auto& waiter : load.Waiters) {
         const auto& workingSet = waiter.Request->WorkingSet;
         const ui64 required = workingSet ? workingSet->CollectionCount() : 0;
-        if (required > capacity && capacity == Cache_.TargetHandleCount() - 2) {
+        if (required > capacity && capacity == cache.TargetHandleCount() - 2) {
             Reply(
                 waiter, NKikimrProto::ERROR, {},
                 TStringBuilder()
@@ -242,7 +242,7 @@ bool TCacheMetadataFetches::RejectOversizedWaiters(TLoad& load) {
     return CheckWaiters(load);
 }
 
-void TCacheMetadataFetches::Advance(TLoad& load) {
+void TCacheMetadataFetches::Advance(TCache& cache, TLoad& load) {
     if (load.Retained) {
         if (CheckWaiters(load)) {
             Deliver(load);
@@ -257,7 +257,7 @@ void TCacheMetadataFetches::Advance(TLoad& load) {
         return;
     }
     if (!load.Canonical) {
-        switch (Cache_.FindCollection(load.CollectionId.Label(), load.Canonical)) {
+        switch (cache.FindCollection(load.CollectionId.Label(), load.Canonical)) {
             case ECacheCollectionLookupStatus::Pending:
                 ResourceWaits_.insert(load.CollectionId.Label());
                 return;
@@ -303,10 +303,10 @@ void TCacheMetadataFetches::Advance(TLoad& load) {
         .BackingSize =
             job.Candidate->PageCollection()->BackingSize(),
     };
-    switch (Cache_.FindOrInsert(location, inserted, canonical)) {
+    switch (cache.FindOrInsert(location, inserted, canonical)) {
         case ECacheResultStatus::Inserted: {
             // The holder was allocated before inserting the short-lived publisher
-            Y_ENSURE(Cache_.MakeReady(inserted, std::move(job.Candidate), load.Canonical));
+            Y_ENSURE(cache.MakeReady(inserted, std::move(job.Candidate), load.Canonical));
             load.Working = false;
             ReleaseJob(load.Id);
             Queue(load);
@@ -321,7 +321,7 @@ void TCacheMetadataFetches::Advance(TLoad& load) {
             Queue(load);
             return;
         case ECacheResultStatus::NoResource:
-            if (!RejectOversizedWaiters(load)) {
+            if (!RejectOversizedWaiters(cache, load)) {
                 return;
             }
             ResourceWaits_.insert(load.CollectionId.Label());
@@ -504,7 +504,7 @@ void TCacheMetadataFetches::RawReady(const TActorId& sender, const TEvCollection
     }
 }
 
-void TCacheMetadataFetches::Data(const TActorId& sender, TEvCollectionData& result) {
+void TCacheMetadataFetches::Data(TCache& cache, const TActorId& sender, TEvCollectionData& result) {
     auto* job = Job(sender, result.LoadId);
     if (!job || job->Terminal) {
         return;
@@ -519,11 +519,11 @@ void TCacheMetadataFetches::Data(const TActorId& sender, TEvCollectionData& resu
         }
         // Allocate before starting publication
         job->Candidate =
-            Cache_.PrepareCollection(std::move(result.PageCollection), ECacheMode::Regular);
+            cache.PrepareCollection(std::move(result.PageCollection), ECacheMode::Regular);
         job->RawBuffers = std::move(result.RawBuffers);
         Queue(*load);
     } else {
-        result.RawBuffers.Reset(Cache_.Accounting());
+        result.RawBuffers.Reset(cache.Accounting());
         result.PageCollection.Reset();
         ReleaseJob(result.LoadId);
     }
@@ -548,7 +548,7 @@ void TCacheMetadataFetches::ReleaseJob(ui64 loadId) {
     } else {
         UnknownBytes_ -= job.Bytes;
     }
-    job.RawBuffers.Reset(Cache_.Accounting());
+    job.RawBuffers.Reset(Accounting_);
     Jobs_.erase(it);
     WakeWorkWaits();
 }

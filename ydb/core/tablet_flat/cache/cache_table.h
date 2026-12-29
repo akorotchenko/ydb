@@ -145,10 +145,6 @@ public: // Cache table operations
         TBucketResizeState ResizeState;
     };
 
-    explicit TCacheTableImpl(TCacheImpl<TTraits>& cache) noexcept
-        : Cache_(cache)
-    {}
-
     Y_FORCE_INLINE ECacheResultStatus FindPage(
         TSpaceOperation& spaceOp,
         TCollectionCacheItem collection,
@@ -351,7 +347,13 @@ private: // Resize helpers
     bool SplitMarkerIsSoleOwner(const TSpaceOperation& spaceOp, TCacheItem marker) const noexcept;
 
 private: // Data members
-    TCacheImpl<TTraits>& Cache_;
+    Y_FORCE_INLINE TCacheImpl<TTraits>& Cache() noexcept {
+        return static_cast<TCacheImpl<TTraits>&>(*this);
+    }
+
+    Y_FORCE_INLINE const TCacheImpl<TTraits>& Cache() const noexcept {
+        return static_cast<const TCacheImpl<TTraits>&>(*this);
+    }
 };
 
 using TCacheTable = TCacheTableImpl<>;
@@ -442,7 +444,7 @@ restart:
         const ui64 key2 = handle.Payload.LoadWord(0);
         const ui16 hashHigh16 =
             sameLow16HashBits ? handle.Metadata.HashHigh16.load(std::memory_order_acquire) : 0;
-        Cache_.InvokeHook(ECacheHookPoint::BeforeTableItemValidation, result.Item);
+        Cache().InvokeHook(ECacheHookPoint::BeforeTableItemValidation, result.Item);
         const THandleState state =
             THandleState::FromRaw(handle.State.load(std::memory_order_acquire));
         if (Y_UNLIKELY(!result.Item.Matches(state) || state.IsFree())) {
@@ -525,7 +527,7 @@ TCacheTableImpl<TTraits>::ResolveBucketMiss(
     TBucketRoute& route,
     const TFoundItem& link) const noexcept
 {
-    if (!Cache_.Space_->RefreshBucketRoute(spaceState, route.Resize)) {
+    if (!Cache().Space().RefreshBucketRoute(spaceState, route.Resize)) {
         return EBucketRouteResult::Retry;
     }
     if constexpr (ResizeActive) {
@@ -554,7 +556,7 @@ TCacheTableImpl<TTraits>::FindRoute(
             spaceOp, key, hash, route.Bucket, route.FollowsSplitSuffix, sameLow16HashBits,
             result))
     {
-        Cache_.Space_->RefreshBucketRoute(spaceState, route.Resize);
+        Cache().Space().RefreshBucketRoute(spaceState, route.Resize);
         return EBucketRouteResult::Retry;
     }
     if (Y_LIKELY(result.Equal)) {
@@ -596,7 +598,7 @@ Y_FORCE_INLINE ECacheResultStatus TCacheTableImpl<TTraits>::FindOrInsert(
         } else {
             TOperationItemRef<TTraits> ownerRef(spaceOp);
             if (!found.Owner.IsNull()) {
-                Cache_.InvokeHook(ECacheHookPoint::BeforeInsertOwnerAcquire, found.Owner);
+                Cache().InvokeHook(ECacheHookPoint::BeforeInsertOwnerAcquire, found.Owner);
                 ownerRef.Get() = TryAcquire(spaceOp, found.Owner);
                 if (!ownerRef) {
                     continue;
@@ -614,7 +616,7 @@ Y_FORCE_INLINE ECacheResultStatus TCacheTableImpl<TTraits>::FindOrInsert(
             found.OwnerRef = ownerRef.Take();
             found.SpaceState = spaceState;
             found.ResizeState = route.Resize;
-            Cache_.InvokeHook(ECacheHookPoint::AfterInsertPositionFound, found.Owner);
+            Cache().InvokeHook(ECacheHookPoint::AfterInsertPositionFound, found.Owner);
             return ECacheResultStatus::Miss;
         }
     }

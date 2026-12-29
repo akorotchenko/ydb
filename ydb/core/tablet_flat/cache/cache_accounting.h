@@ -31,7 +31,7 @@ private:
     std::atomic<ui64> MetadataBuffers_{ 0 };
     std::atomic<ui64> Metadata_{ 0 };
     std::atomic<ui64> Collections_{ 0 };
-    std::atomic<ui64> PendingBuffers_{ 0 };
+    alignas(64) std::atomic<ui64> PendingBuffers_{ 0 };
 };
 
 class TCacheAccounting;

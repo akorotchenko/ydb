@@ -20,12 +20,8 @@ class TCacheCollections {
 public:
     using TOperation = TCacheCollectionsOperation<TTraits>;
 
-    explicit TCacheCollections(TCacheImpl<TTraits>& cache) noexcept
-        : Cache_(cache)
-    {}
-
     Y_FORCE_INLINE TOperation BindOperation(TSpaceOperation& spaceOp) noexcept {
-        return { Cache_, spaceOp };
+        return { spaceOp };
     }
 
     void AccountReadyPageAdmission(TCollection& owner, NTable::NPage::EPage type, i64 bytes) noexcept;
@@ -54,9 +50,9 @@ private:
     friend class TCacheImpl<TTraits>;
 
     Y_FORCE_INLINE typename TCacheItems<TTraits>::TOperation Items(
-        TSpaceOperation& spaceOp) const noexcept
+        TSpaceOperation& spaceOp) noexcept
     {
-        return Cache_.Items_.BindOperation(spaceOp);
+        return Cache().Items().BindOperation(spaceOp);
     }
 
     TCollectionRegistry& Registry() noexcept {
@@ -190,7 +186,13 @@ private:
         TFunctionRef<void(TCollection&)> callback) noexcept;
 
 private:
-    TCacheImpl<TTraits>& Cache_;
+    Y_FORCE_INLINE TCacheImpl<TTraits>& Cache() noexcept {
+        return static_cast<TCacheImpl<TTraits>&>(*this);
+    }
+
+    Y_FORCE_INLINE const TCacheImpl<TTraits>& Cache() const noexcept {
+        return static_cast<const TCacheImpl<TTraits>&>(*this);
+    }
     TIntrusivePtr<TCollectionRegistry> CollectionRegistry_ = new TCollectionRegistry;
 };
 
@@ -199,34 +201,34 @@ template <class TTraits>
 class TCacheCollectionsOperation {
 public:
     Y_FORCE_INLINE TCollection* PageCollection(const THandle& page) noexcept {
-        return Cache_.Collections_.PageCollection(SpaceOp_, page);
+        return Cache().CollectionOps().PageCollection(SpaceOp_, page);
     }
 
     Y_FORCE_INLINE TCollection* PageCollection(TCollectionCacheItem item) noexcept {
-        return Cache_.Collections_.PageCollection(SpaceOp_, item);
+        return Cache().CollectionOps().PageCollection(SpaceOp_, item);
     }
 
     Y_FORCE_INLINE void AddPageReference(TCollection& owner) noexcept {
-        Cache_.Collections_.AddPageReference(SpaceOp_, owner);
+        Cache().CollectionOps().AddPageReference(SpaceOp_, owner);
     }
 
     Y_FORCE_INLINE void DropPageReference(TCollection& owner) noexcept {
-        Cache_.Collections_.DropPageReference(SpaceOp_, owner);
+        Cache().CollectionOps().DropPageReference(SpaceOp_, owner);
     }
 
     Y_FORCE_INLINE void DropPageItemRef(THandle& page) noexcept {
-        Cache_.Collections_.DropPageItemRef(SpaceOp_, page);
+        Cache().CollectionOps().DropPageItemRef(SpaceOp_, page);
     }
 
     Y_FORCE_INLINE TCacheItemRefImpl<TTraits> AcquireSticky(
         TCollectionCacheItem item,
         TCollection*& value) noexcept
     {
-        return Cache_.Collections_.AcquireSticky(SpaceOp_, item, value);
+        return Cache().CollectionOps().AcquireSticky(SpaceOp_, item, value);
     }
 
     Y_FORCE_INLINE void DrainStickyPages(TCollection& collection) noexcept {
-        Cache_.Collections_.DrainStickyPages(SpaceOp_, collection);
+        Cache().CollectionOps().DrainStickyPages(SpaceOp_, collection);
     }
 
     Y_FORCE_INLINE void MergeRetainedStickyPages(
@@ -234,7 +236,7 @@ public:
         ui32 retainedHead,
         ui32 retainedTail) noexcept
     {
-        Cache_.Collections_.MergeRetainedStickyPages(
+        Cache().CollectionOps().MergeRetainedStickyPages(
             SpaceOp_, collection, retainedHead, retainedTail);
     }
 
@@ -242,35 +244,35 @@ public:
         TCacheItem item,
         TCacheItemRefImpl<TTraits>& collectionRef) noexcept
     {
-        return Cache_.Collections_.LinkStickyPage(SpaceOp_, item, collectionRef);
+        return Cache().CollectionOps().LinkStickyPage(SpaceOp_, item, collectionRef);
     }
 
     Y_FORCE_INLINE void UnlinkPendingStickyPage(TCacheItem item) noexcept {
-        Cache_.Collections_.UnlinkPendingStickyPage(SpaceOp_, item);
+        Cache().CollectionOps().UnlinkPendingStickyPage(SpaceOp_, item);
     }
 
     Y_FORCE_INLINE bool MakePageSticky(TCacheItem item) noexcept {
-        return Cache_.Collections_.MakePageSticky(SpaceOp_, item);
+        return Cache().CollectionOps().MakePageSticky(SpaceOp_, item);
     }
 
     Y_FORCE_INLINE bool UnstickyCutPages(TCacheItem item, ui64 allocationLimit) noexcept {
-        return Cache_.Collections_.UnstickyCutPages(SpaceOp_, item, allocationLimit);
+        return Cache().CollectionOps().UnstickyCutPages(SpaceOp_, item, allocationLimit);
     }
 
     Y_FORCE_INLINE bool SetPagesCacheMode(TCollection& collection, ECacheMode mode) noexcept {
-        return Cache_.Collections_.SetPagesCacheMode(SpaceOp_, collection, mode);
+        return Cache().CollectionOps().SetPagesCacheMode(SpaceOp_, collection, mode);
     }
 
     Y_FORCE_INLINE bool Detach(TCollectionRegistry& registry, TCacheItem item) noexcept {
-        return Cache_.Collections_.Detach(SpaceOp_, registry, item);
+        return Cache().CollectionOps().Detach(SpaceOp_, registry, item);
     }
 
     Y_FORCE_INLINE bool DetachReleased(TCollectionRegistry& registry, TCacheItem item) noexcept {
-        return Cache_.Collections_.DetachReleased(SpaceOp_, registry, item);
+        return Cache().CollectionOps().DetachReleased(SpaceOp_, registry, item);
     }
 
     Y_FORCE_INLINE bool Erase(TCollectionRegistry* expectedRegistry, TCacheItem item) noexcept {
-        return Cache_.Collections_.Erase(SpaceOp_, expectedRegistry, item);
+        return Cache().CollectionOps().Erase(SpaceOp_, expectedRegistry, item);
     }
 
     Y_FORCE_INLINE bool MoveRegistry(
@@ -278,41 +280,42 @@ public:
         TCollectionRegistry& destination,
         TCacheItem item) noexcept
     {
-        return Cache_.Collections_.MoveRegistry(SpaceOp_, source, destination, item);
+        return Cache().CollectionOps().MoveRegistry(SpaceOp_, source, destination, item);
     }
 
     Y_FORCE_INLINE bool Attach(TCollectionRegistry& registry, TCacheItem item) noexcept {
-        return Cache_.Collections_.Attach(SpaceOp_, registry, item);
+        return Cache().CollectionOps().Attach(SpaceOp_, registry, item);
     }
 
     Y_FORCE_INLINE bool Attach(TCollectionCacheItem item) noexcept {
         return SpaceOp_.Contains(item.CacheItem())
-            && Attach(Cache_.Collections_.Registry(), item.CacheItem());
+            && Attach(Cache().CollectionOps().Registry(), item.CacheItem());
     }
 
     Y_FORCE_INLINE bool Link(TCollectionRegistry& registry, TCacheItem item) noexcept {
-        return Cache_.Collections_.Link(SpaceOp_, registry, item);
+        return Cache().CollectionOps().Link(SpaceOp_, registry, item);
     }
 
     Y_FORCE_INLINE bool
     Unlink(TCollectionRegistry& registry, TCacheItem item, EHandleState expectedState) noexcept
     {
-        return Cache_.Collections_.Unlink(SpaceOp_, registry, item, expectedState);
+        return Cache().CollectionOps().Unlink(SpaceOp_, registry, item, expectedState);
     }
 
     Y_FORCE_INLINE bool Unlink(TCollectionRegistry& registry, TCacheItem item) noexcept {
-        return Cache_.Collections_.Unlink(SpaceOp_, registry, item);
+        return Cache().CollectionOps().Unlink(SpaceOp_, registry, item);
     }
 
     Y_FORCE_INLINE void Unlink(
         TCollectionRegistry& registry,
         TOperationItemRef<TTraits>& owner) noexcept
     {
-        Cache_.Collections_.Unlink(registry, owner);
+        Cache().CollectionOps().Unlink(registry, owner);
     }
 
     Y_FORCE_INLINE void ForEach(TFunctionRef<void(TCollection&)> callback) noexcept {
-        Cache_.Collections_.ForEach(SpaceOp_, *Cache_.Collections_.CollectionRegistry_, callback);
+        Cache().CollectionOps().ForEach(
+            SpaceOp_, *Cache().CollectionOps().CollectionRegistry_, callback);
     }
 
 private:
@@ -320,15 +323,15 @@ private:
     friend class TCacheImpl<TTraits>;
     friend class TCacheOperationView<TTraits>;
 
-    Y_FORCE_INLINE TCacheCollectionsOperation(
-            TCacheImpl<TTraits>& cache,
-            TSpaceOperation& spaceOp) noexcept
-        : Cache_(cache)
-        , SpaceOp_(spaceOp)
+    Y_FORCE_INLINE TCacheCollectionsOperation(TSpaceOperation& spaceOp) noexcept
+        : SpaceOp_(spaceOp)
     {}
 
 private:
-    TCacheImpl<TTraits>& Cache_;
+    Y_FORCE_INLINE TCacheImpl<TTraits>& Cache() const noexcept {
+        return TCacheImpl<TTraits>::FromSpace(*SpaceOp_.View().Space);
+    }
+
     TSpaceOperation& SpaceOp_;
 };
 

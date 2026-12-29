@@ -1,6 +1,7 @@
 #pragma once
 
 #include "shared_cache_collection_load.h"
+#include "cache/cache_accounting.h"
 
 #include <util/generic/deque.h>
 #include <util/generic/hash.h>
@@ -17,7 +18,10 @@ struct TCollectionLoadLimits {
 
 class TCacheMetadataFetches {
 public:
-    TCacheMetadataFetches(TCache& cache, const TActorId& owner, TCollectionLoadLimits limits = {});
+    TCacheMetadataFetches(
+        TCacheAccounting accounting,
+        const TActorId& owner,
+        TCollectionLoadLimits limits = {});
     ~TCacheMetadataFetches();
 
     void Request(const TActorId& sender, ui64 cookie, const TEvCollectionRequest& message);
@@ -25,10 +29,10 @@ public:
     void CancelRequests(const TActorId& owner, const TLogoBlobID& collectionId = {});
     void Ready(const TLogoBlobID& id);
     void RawReady(const TActorId& sender, const TEvCollectionRawReady& result);
-    void Data(const TActorId& sender, TEvCollectionData& result);
+    void Data(TCache& cache, const TActorId& sender, TEvCollectionData& result);
 
     // The owner arms the resource gate before Pump and disarms it only when both wait queues are empty
-    void Pump();
+    void Pump(TCache& cache);
     void Stop();
 
     bool HasResourceWaits() const noexcept {
@@ -75,9 +79,9 @@ private:
     void Queue(const TLogoBlobID& id);
     void WakeWorkWaits();
     void WakeParserWaits();
-    void Advance(TLoad& load);
+    void Advance(TCache& cache, TLoad& load);
     bool CheckWaiters(TLoad& load);
-    bool RejectOversizedWaiters(TLoad& load);
+    bool RejectOversizedWaiters(TCache& cache, TLoad& load);
     void Deliver(TLoad& load);
     void Retain(TLoad& load);
     void Forget(const TLoad& load, const TWaiter& waiter);
@@ -97,7 +101,7 @@ private:
     TJob* Job(const TActorId& worker, ui64 loadId);
 
 private:
-    TCache& Cache_;
+    TCacheAccounting Accounting_;
     const TActorId Owner_;
     const TCollectionLoadLimits Limits_;
     THashMap<TLogoBlobID, TLoad> Loads_;

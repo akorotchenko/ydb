@@ -92,7 +92,7 @@ public:
 
     template <class TTraits>
     static TSpaceHazard& Hazard(const TCacheImpl<TTraits>& cache, ui32 index = 0) {
-        return Hazard(*cache.Space_, index);
+        return Hazard(cache.Space(), index);
     }
 
     template <class TTraits>
@@ -101,7 +101,7 @@ public:
     }
 
     static void SetTestCache(TCacheImpl<TTestTraits>& cache, ui32 index = 0) noexcept {
-        Y_ABORT_UNLESS(index < cache.Space_->HazardCount_);
+        Y_ABORT_UNLESS(index < cache.Space().HazardCount_);
         TTestTraits::CurrentCache = &cache;
         TlsCacheThreadIndex = index;
     }

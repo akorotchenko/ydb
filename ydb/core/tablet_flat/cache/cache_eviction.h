@@ -46,14 +46,8 @@ class TCacheEviction {
 public:
     using TOperation = TCacheEvictionOperation<TTraits>;
 
-    explicit TCacheEviction(TCacheImpl<TTraits>& cache) noexcept
-        : Cache_(cache)
-        , HotPolicy_(cache)
-        , ColdPolicy_(cache)
-    {}
-
     Y_FORCE_INLINE TOperation BindOperation(TSpaceOperation& spaceOp) noexcept {
-        return { Cache_, spaceOp };
+        return { spaceOp };
     }
 
     // Policy resizing and maintenance
@@ -80,17 +74,17 @@ public:
     }
 
     bool NeedsInMemoryTrim() const noexcept {
-        return Cache_.Memory_.InMemoryOverLimit(InMemoryAllocation());
+        return Cache().Memory_.InMemoryOverLimit(InMemoryAllocation());
     }
 
     bool HasInMemoryWork() const noexcept {
         return InMemoryRequestedBytes_.load(std::memory_order_relaxed) != 0
-            || Cache_.Memory_.InMemoryOwnedPages() != 0;
+            || Cache().Memory_.InMemoryOwnedPages() != 0;
     }
 
     ui64 EvictableByteBudget() const noexcept {
-        const ui64 softLimit = Cache_.RetentionLimit();
-        return softLimit - Min(softLimit, Cache_.Memory_.Residency.Sticky().Bytes());
+        const ui64 softLimit = Cache().RetentionLimit();
+        return softLimit - Min(softLimit, Cache().Memory_.Residency.Sticky().Bytes());
     }
 
 private:
@@ -114,7 +108,8 @@ private:
     Y_FORCE_INLINE bool CanReTier(THandleState source) const noexcept {
         return source.IsPageKind()
             && (source.Tier() != ECacheTier::Regular
-                || (HasInMemoryWork() && Cache_.Memory_.CanReserveInMemory(1, 1, InMemoryLimit())));
+                || (HasInMemoryWork()
+                    && Cache().Memory_.CanReserveInMemory(1, 1, InMemoryLimit())));
     }
 
     bool TryReTier(TSpaceOperation& spaceOp, TCacheItem item, THandleState source) noexcept;
@@ -159,7 +154,7 @@ private:
         EHotLevel level,
         TCacheItem item) noexcept
     {
-        HotPolicy_.ProcessHot(spaceOp, spaceOp.View().Tiers[tier], level, item);
+        Cache().HotPolicy().ProcessHot(spaceOp, spaceOp.View().Tiers[tier], level, item);
     }
 
     bool EvictFromHot(TSpaceOperation& spaceOp, ui32 index) noexcept;
@@ -170,7 +165,7 @@ private:
         TSpaceOperation& spaceOp,
         ECacheTier tier = ECacheTier::Regular) noexcept
     {
-        return HotPolicy_.ProcessBatch(spaceOp, spaceOp.View().Tiers[tier]);
+        return Cache().HotPolicy().ProcessBatch(spaceOp, spaceOp.View().Tiers[tier]);
     }
 
     // Cold routing and reclamation
@@ -184,20 +179,20 @@ private:
     Y_FORCE_INLINE void
     PublishCold(TSpaceOperation& spaceOp, TCacheItem item, ECacheTier tier) noexcept
     {
-        ColdPolicy_.PublishCold(spaceOp, spaceOp.View().Tiers[tier], item);
+        Cache().ColdPolicy().PublishCold(spaceOp, spaceOp.View().Tiers[tier], item);
     }
 
     Y_FORCE_INLINE void
     RouteCold(TSpaceOperation& spaceOp, ECacheTier tier, TColdCacheItem item) noexcept
     {
-        ColdPolicy_.RouteCold(spaceOp, spaceOp.View().Tiers[tier], item);
+        Cache().ColdPolicy().RouteCold(spaceOp, spaceOp.View().Tiers[tier], item);
     }
 
     Y_FORCE_INLINE bool ReclaimCold(
         TSpaceOperation& spaceOp,
         ECacheTier tier = ECacheTier::Regular) noexcept
     {
-        return ColdPolicy_.Reclaim(spaceOp, spaceOp.View().Tiers[tier]);
+        return Cache().ColdPolicy().Reclaim(spaceOp, spaceOp.View().Tiers[tier]);
     }
 
     // Policy resizing and maintenance
@@ -230,7 +225,7 @@ private:
     ReclaimToLimits(TSpaceOperation& spaceOp, ui64 softLimit, ui32 step, ui64 bytes = 0) noexcept;
 
     Y_FORCE_INLINE ui32 MinimumHotSlots(ECacheTier tier) const noexcept {
-        return Cache_.Policy_.HotMinimums(HasInMemoryWork())[tier];
+        return Cache().Policy_.HotMinimums(HasInMemoryWork())[tier];
     }
 
     ui32 ShrinkHotTarget(ui32 effectiveHotSlots, ui32 step, ui32 minimum) const noexcept;
@@ -248,9 +243,13 @@ private:
 
 private:
     // Dependencies
-    TCacheImpl<TTraits>& Cache_;
-    TCacheHotPolicy<TTraits> HotPolicy_;
-    TCacheColdPolicy<TTraits> ColdPolicy_;
+    Y_FORCE_INLINE TCacheImpl<TTraits>& Cache() noexcept {
+        return static_cast<TCacheImpl<TTraits>&>(*this);
+    }
+
+    Y_FORCE_INLINE const TCacheImpl<TTraits>& Cache() const noexcept {
+        return static_cast<const TCacheImpl<TTraits>&>(*this);
+    }
 
     // Controller state
     std::atomic<ui64> InMemoryRequestedBytes_{ 0 };
@@ -267,109 +266,109 @@ class TCacheEvictionOperation {
 public:
     // Placement reconciliation
     Y_FORCE_INLINE bool WantsInMemoryPage(const THandle& page) noexcept {
-        return Cache_.Eviction_.WantsInMemoryPage(SpaceOp_, page);
+        return Cache().Eviction().WantsInMemoryPage(SpaceOp_, page);
     }
 
     Y_FORCE_INLINE bool ReconcilePage(TCacheItemRefImpl<TTraits>& owner) noexcept {
-        return Cache_.Eviction_.ReconcilePage(SpaceOp_, owner);
+        return Cache().Eviction().ReconcilePage(SpaceOp_, owner);
     }
 
     Y_FORCE_INLINE bool TouchPage(TCacheItemRefImpl<TTraits>& owner) noexcept {
-        return Cache_.Eviction_.TouchPage(SpaceOp_, owner);
+        return Cache().Eviction().TouchPage(SpaceOp_, owner);
     }
 
     Y_FORCE_INLINE TInMemoryReservation ReserveInMemoryForDemand(ui64 bytes) noexcept {
-        return Cache_.Eviction_.ReserveInMemoryForDemand(SpaceOp_, bytes);
+        return Cache().Eviction().ReserveInMemoryForDemand(SpaceOp_, bytes);
     }
 
     // Hot routing and eviction
     Y_FORCE_INLINE void RouteHot(EHotLevel level, TCacheItem item) noexcept {
-        Cache_.Eviction_.RouteHot(SpaceOp_, level, item);
+        Cache().Eviction().RouteHot(SpaceOp_, level, item);
     }
 
     Y_FORCE_INLINE void RouteHot(ECacheTier tier, EHotLevel level, TCacheItem item) noexcept {
-        Cache_.Eviction_.RouteHot(SpaceOp_, tier, level, item);
+        Cache().Eviction().RouteHot(SpaceOp_, tier, level, item);
     }
 
     Y_FORCE_INLINE void
     RoutePublishedHot(TCacheItem item, ECacheTier tier, EHotLevel level) noexcept {
-        Cache_.Eviction_.RoutePublishedHot(SpaceOp_, item, tier, level);
+        Cache().Eviction().RoutePublishedHot(SpaceOp_, item, tier, level);
     }
 
     Y_FORCE_INLINE void ReconcileAfterReady(
         TCacheItemRefImpl<TTraits>& owner,
         bool preload) noexcept
     {
-        Cache_.Eviction_.ReconcileAfterReady(SpaceOp_, owner, preload);
+        Cache().Eviction().ReconcileAfterReady(SpaceOp_, owner, preload);
     }
 
     Y_FORCE_INLINE void RouteOwnedHot(TCacheItemRefImpl<TTraits>& owner, EHotLevel level) noexcept {
-        Cache_.Eviction_.RouteOwnedHot(SpaceOp_, owner, level);
+        Cache().Eviction().RouteOwnedHot(SpaceOp_, owner, level);
     }
 
     Y_FORCE_INLINE void ProcessHot(EHotLevel level, TCacheItem item) noexcept {
-        Cache_.Eviction_.ProcessHot(SpaceOp_, ECacheTier::Regular, level, item);
+        Cache().Eviction().ProcessHot(SpaceOp_, ECacheTier::Regular, level, item);
     }
 
     Y_FORCE_INLINE bool EvictFromHot(ui32 index) noexcept {
-        return Cache_.Eviction_.EvictFromHot(SpaceOp_, index);
+        return Cache().Eviction().EvictFromHot(SpaceOp_, index);
     }
 
     Y_FORCE_INLINE bool EvictFromHot(TCacheItem item) noexcept {
-        return Cache_.Eviction_.EvictFromHot(SpaceOp_, item, ECacheTier::Regular);
+        return Cache().Eviction().EvictFromHot(SpaceOp_, item, ECacheTier::Regular);
     }
 
     Y_FORCE_INLINE bool PromoteCold(TCacheItem item, bool force = false) noexcept {
-        return Cache_.Eviction_.PromoteCold(SpaceOp_, item, force);
+        return Cache().Eviction().PromoteCold(SpaceOp_, item, force);
     }
 
     Y_FORCE_INLINE bool ProcessHotAtMinimum(ECacheTier tier = ECacheTier::Regular) noexcept {
-        return Cache_.Eviction_.ProcessHotAtMinimum(SpaceOp_, tier);
+        return Cache().Eviction().ProcessHotAtMinimum(SpaceOp_, tier);
     }
 
     // Cold routing and reclamation
     Y_FORCE_INLINE void FinishPageErase(TCacheItem item) noexcept {
-        Cache_.InvokeHook(ECacheHookPoint::AfterTombstoneOwnerClaim, item);
+        Cache().InvokeHook(ECacheHookPoint::AfterTombstoneOwnerClaim, item);
         auto& handle = SpaceOp_.Handles()[item.Index()];
-        auto* owner = Cache_.Collections_.BindOperation(SpaceOp_).PageCollection(handle);
-        Cache_.Eviction_.FinishErase(SpaceOp_, item, EItemKind::Page, owner);
+        auto* owner = Cache().CollectionOps().BindOperation(SpaceOp_).PageCollection(handle);
+        Cache().Eviction().FinishErase(SpaceOp_, item, EItemKind::Page, owner);
     }
 
     Y_FORCE_INLINE bool EraseCold(TColdCacheItem item, ECacheTier expectedTier) noexcept {
-        return Cache_.Eviction_.EraseCold(SpaceOp_, item, expectedTier);
+        return Cache().Eviction().EraseCold(SpaceOp_, item, expectedTier);
     }
 
     Y_FORCE_INLINE void RouteCold(ECacheTier tier, TColdCacheItem item) noexcept {
-        Cache_.Eviction_.RouteCold(SpaceOp_, tier, item);
+        Cache().Eviction().RouteCold(SpaceOp_, tier, item);
     }
 
     Y_FORCE_INLINE void PublishCold(TCacheItem cacheItem, ECacheTier tier) noexcept {
-        Cache_.Eviction_.PublishCold(SpaceOp_, cacheItem, tier);
+        Cache().Eviction().PublishCold(SpaceOp_, cacheItem, tier);
     }
 
     Y_FORCE_INLINE bool ReclaimCold(ECacheTier tier = ECacheTier::Regular) noexcept {
-        return Cache_.Eviction_.ReclaimCold(SpaceOp_, tier);
+        return Cache().Eviction().ReclaimCold(SpaceOp_, tier);
     }
 
     // Policy resizing and maintenance
     Y_FORCE_INLINE bool TrimInMemory(TInMemoryReclaimScan* scan = nullptr) noexcept {
-        return Cache_.Eviction_.TrimInMemory(SpaceOp_, scan);
+        return Cache().Eviction().TrimInMemory(SpaceOp_, scan);
     }
 
     Y_FORCE_INLINE bool Reclaim(ui64 bytes = 0) noexcept {
-        return Cache_.Eviction_.Reclaim(SpaceOp_, bytes);
+        return Cache().Eviction().Reclaim(SpaceOp_, bytes);
     }
 
     Y_FORCE_INLINE bool ReclaimToLimits(ui64 softLimit, ui32 step, ui64 bytes = 0) noexcept {
-        return Cache_.Eviction_.ReclaimToLimits(SpaceOp_, softLimit, step, bytes);
+        return Cache().Eviction().ReclaimToLimits(SpaceOp_, softLimit, step, bytes);
     }
 
     Y_FORCE_INLINE bool EnforceCurrentLimit(ui64 bytes = 0, bool forceShrinkHot = false) noexcept {
-        return Cache_.Eviction_.EnforceCurrentLimit(SpaceOp_, bytes, forceShrinkHot);
+        return Cache().Eviction().EnforceCurrentLimit(SpaceOp_, bytes, forceShrinkHot);
     }
 
     Y_FORCE_INLINE bool DrainHotResize() noexcept {
-        return Cache_.Eviction_.DrainHotResize(SpaceOp_);
+        return Cache().Eviction().DrainHotResize(SpaceOp_);
     }
 
 private:
@@ -377,15 +376,15 @@ private:
     friend class TCacheImpl<TTraits>;
     friend class TCacheOperationView<TTraits>;
 
-    Y_FORCE_INLINE TCacheEvictionOperation(
-            TCacheImpl<TTraits>& cache,
-            TSpaceOperation& spaceOp) noexcept
-        : Cache_(cache)
-        , SpaceOp_(spaceOp)
+    Y_FORCE_INLINE TCacheEvictionOperation(TSpaceOperation& spaceOp) noexcept
+        : SpaceOp_(spaceOp)
     {}
 
 private:
-    TCacheImpl<TTraits>& Cache_;
+    Y_FORCE_INLINE TCacheImpl<TTraits>& Cache() const noexcept {
+        return TCacheImpl<TTraits>::FromSpace(*SpaceOp_.View().Space);
+    }
+
     TSpaceOperation& SpaceOp_;
 };
 

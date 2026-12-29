@@ -11,10 +11,6 @@ class TSpaceOperation;
 template <class TTraits>
 class TCacheHotPolicy {
 public:
-    explicit TCacheHotPolicy(TCacheImpl<TTraits>& cache) noexcept
-        : Cache_(cache)
-    {}
-
     TCacheItem PutHot(
         TSpaceOperation& spaceOp,
         const TCacheTierView& tier,
@@ -50,7 +46,13 @@ private:
         ui8& frequency) noexcept;
 
 private:
-    TCacheImpl<TTraits>& Cache_;
+    Y_FORCE_INLINE TCacheImpl<TTraits>& Cache() noexcept {
+        return static_cast<TCacheImpl<TTraits>&>(*this);
+    }
+
+    Y_FORCE_INLINE const TCacheImpl<TTraits>& Cache() const noexcept {
+        return static_cast<const TCacheImpl<TTraits>&>(*this);
+    }
 };
 
 } // namespace NKikimr::NSharedCache

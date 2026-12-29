@@ -29,7 +29,7 @@ struct TCacheRequestStats {
     }
 };
 
-class TCacheRequestCounters {
+class alignas(64) TCacheRequestCounters {
 public:
     TCacheRequestStats Snapshot() const noexcept {
         return {

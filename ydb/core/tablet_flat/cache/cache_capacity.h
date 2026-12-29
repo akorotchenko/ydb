@@ -15,10 +15,9 @@ enum class EShrinkCutStatus {
 template <class TTraits>
 class TCacheCapacity {
 public:
-    explicit TCacheCapacity(TCacheImpl<TTraits>& cache) noexcept
-        : Cache_(cache)
-        , TargetHandleCount_(cache.Space_->CurrentConfiguration().HandleCount())
-        , Target_(cache.Space_->CurrentConfiguration())
+    explicit TCacheCapacity(const TCacheCapacityConfig& config) noexcept
+        : TargetHandleCount_(config.HandleCount())
+        , Target_(config)
     {}
 
     Y_FORCE_INLINE void SetTarget(const TCacheCapacityConfig& target) noexcept {
@@ -35,11 +34,11 @@ public:
 
     bool NeedsMaintenance() const noexcept {
         return Transition_.Phase() != ETransitionPhase::Idle
-            || Cache_.Space_->CurrentConfiguration().HandleCount() != TargetHandleCount()
-            || Cache_.Space_->CurrentConfiguration().Tiers != Target_.Tiers
+            || Cache().Space().CurrentConfiguration().HandleCount() != TargetHandleCount()
+            || Cache().Space().CurrentConfiguration().Tiers != Target_.Tiers
             || TierRebalanceRequested_.load(std::memory_order_acquire)
             || TargetInMemoryActive_.load(std::memory_order_relaxed)
-            != Cache_.Eviction_.HasInMemoryWork();
+            != Cache().Eviction().HasInMemoryWork();
     }
 
     ui64 TargetHandleCount() const noexcept {
@@ -58,7 +57,7 @@ private:
     bool PublishMigrationView(TTransition& transition) noexcept;
 
     Y_FORCE_INLINE bool TryDrainTransition(TTransition& transition) noexcept {
-        return Cache_.Space_->TryDrainTransition(transition);
+        return Cache().Space().TryDrainTransition(transition);
     }
 
     bool PublishFinalView(TTransition& transition) noexcept;
@@ -66,7 +65,7 @@ private:
     bool FinalDrain(TTransition& transition) noexcept;
 
     Y_FORCE_INLINE bool TryReleaseTransition(TTransition& transition) noexcept {
-        return Cache_.Space_->TryReleaseTransition(transition);
+        return Cache().Space().TryReleaseTransition(transition);
     }
 
     bool CommitTransition(TTransition& transition) noexcept;
@@ -80,7 +79,13 @@ private:
 
 private:
     // Dependencies
-    TCacheImpl<TTraits>& Cache_;
+    Y_FORCE_INLINE TCacheImpl<TTraits>& Cache() noexcept {
+        return static_cast<TCacheImpl<TTraits>&>(*this);
+    }
+
+    Y_FORCE_INLINE const TCacheImpl<TTraits>& Cache() const noexcept {
+        return static_cast<const TCacheImpl<TTraits>&>(*this);
+    }
 
     // Capacity state
     std::atomic<ui64> TargetHandleCount_;

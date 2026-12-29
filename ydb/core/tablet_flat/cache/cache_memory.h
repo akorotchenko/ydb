@@ -205,19 +205,19 @@ protected:
     }
 
 private: // Data members
-    std::atomic<ui64> ResidentBytes_{ 0 };
-    std::atomic<ui64> StaticBytes_{ 0 };
+    alignas(64) std::atomic<ui64> ResidentBytes_{ 0 };
+    alignas(64) std::atomic<ui64> StaticBytes_{ 0 };
     std::atomic<ui64> StaticDeltaBytes_{ 0 };
-    std::atomic<ui64> OverallUsage_{ 0 };
-    std::atomic<ui64> PageUsage_{ 0 };
-    std::atomic<ui64> RetainedBytes_{ 0 };
-    std::atomic<ui64> StickyOwnedBytes_{ 0 };
-    std::atomic<ui64> InMemoryPageLimit_{ 0 };
-    std::atomic<ui64> InMemoryOwnedBytes_{ 0 };
+    alignas(64) std::atomic<ui64> OverallUsage_{ 0 };
+    alignas(64) std::atomic<ui64> PageUsage_{ 0 };
+    alignas(64) std::atomic<ui64> RetainedBytes_{ 0 };
+    alignas(64) std::atomic<ui64> StickyOwnedBytes_{ 0 };
+    alignas(64) std::atomic<ui64> InMemoryPageLimit_{ 0 };
+    alignas(64) std::atomic<ui64> InMemoryOwnedBytes_{ 0 };
     std::atomic<ui64> InMemoryOwnedPages_{ 0 };
-    std::atomic<ui64> InMemoryEligibleResidentBytes_{ 0 };
+    alignas(64) std::atomic<ui64> InMemoryEligibleResidentBytes_{ 0 };
     std::atomic<ui64> InMemoryEligibleReadyBytes_{ 0 };
-    std::atomic<ui64> CurrentLimit_{ 0 };
+    alignas(64) std::atomic<ui64> CurrentLimit_{ 0 };
     std::atomic<ui64> SoftLimitOverride_{ Max<ui64>() };
     std::atomic<ui64> SoftLimit_{ 0 };
     std::atomic<ui64> HardLimit_{ 0 };
@@ -225,7 +225,7 @@ private: // Data members
     static constexpr ui64 ResourceWaitArmedMask = 1;
     static constexpr ui64 ResourceWaitGenerationStep = 2;
     // Bit 0 arms the shared retry event; bits 1..63 count claimed notifications
-    std::atomic<ui64> ResourceWaitState_{ 0 };
+    alignas(64) std::atomic<ui64> ResourceWaitState_{ 0 };
 };
 
 class TTestCacheBudget : public TCacheBudget {

@@ -142,14 +142,30 @@ class TRequestPageWaiter;
 class TCompactedPageWaiter;
 
 template <class TTraits = TProdTraits>
-class TCacheImpl : public TThrRefBase, private TTraits {
+class TCacheImpl
+    : public TThrRefBase
+    , private TTraits
+    , private TCacheSpace
+    , private TCacheTableImpl<TTraits>
+    , private TCacheItems<TTraits>
+    , private TCacheCollections<TTraits>
+    , private TCacheEviction<TTraits>
+    , private TCacheCapacity<TTraits>
+    , private TCachePageFetches<TTraits>
+    , private TCacheHotPolicy<TTraits>
+    , private TCacheColdPolicy<TTraits>
+{
 public:
     static constexpr ui64 ExpectedPageSize = 7_KB;
     // Null handle, resize marker and collection metadata
     static constexpr ui64 RequestHandleOverhead = 3;
 
-    static TIntrusivePtr<TCacheImpl>
-    Create(THolder<TCacheSpace> space, ui64 hardLimit, TTraits traits = {});
+    static TIntrusivePtr<TCacheImpl> Create(
+        const TCacheCapacityConfig& current,
+        const TCacheCapacityConfig& reserved,
+        const TCacheThreadSubSystem& threads,
+        ui64 hardLimit,
+        TTraits traits = {});
 
     ~TCacheImpl() override;
 
@@ -192,7 +208,7 @@ public:
         TCollectionCacheItem collection,
         THolder<TCollection>&& value) noexcept
     {
-        return MakeReady(Collections_.Registry(), collection, std::move(value));
+        return MakeReady(CollectionOps().Registry(), collection, std::move(value));
     }
 
     bool MakeReady(
@@ -204,7 +220,7 @@ public:
     bool TryDetachReleasedCollection(const TCacheCollectionRefImpl<TTraits>& collection) noexcept;
 
     Y_FORCE_INLINE bool DetachCollection(TCollectionCacheItem collection) noexcept {
-        return DetachCollection(Collections_.Registry(), collection);
+        return DetachCollection(CollectionOps().Registry(), collection);
     }
 
     Y_FORCE_INLINE bool EraseCollection(TCollectionCacheItem collection) noexcept {
@@ -230,7 +246,7 @@ public:
             TIntrusivePtr<TPageFetchWaiter> waiter) noexcept
     {
         const auto item = pending.CacheItem();
-        auto* fetch = Fetches_.EnsureState(Space_->OwnedHandle(item), item);
+        auto* fetch = FetchOps().EnsureState(Space().OwnedHandle(item), item);
         Y_ABORT_UNLESS(fetch->Subscribe(std::move(waiter)));
         InvokeHook(ECacheHookPoint::AfterFetchWaiterSubscribed, item);
     }
@@ -238,7 +254,7 @@ public:
     NTable::NPage::TPageLocation PendingLocation(
             const TCacheItemRefImpl<TTraits>& pending) const noexcept
     {
-        const auto& handle = Space_->OwnedHandle(pending.CacheItem());
+        const auto& handle = Space().OwnedHandle(pending.CacheItem());
         return {
             NTable::NPage::TPageOffset::FromRaw(handle.Key1.load(std::memory_order_relaxed)),
             handle.Payload.PendingPage.Size.load(std::memory_order_relaxed),
@@ -246,6 +262,32 @@ public:
             handle.Metadata.Crc32,
         };
     }
+
+    Y_FORCE_INLINE const NActors::TSharedData& GetData(
+            const TCachePageRefImpl<TTraits>& page) const noexcept
+    {
+        return page.Borrow().WithHandle(
+            *this, [](const THandle& handle) -> const NActors::TSharedData& {
+                return handle.Payload.Page;
+            });
+    }
+
+    Y_FORCE_INLINE const NActors::TSharedData& GetData(
+            const TCachePageRefImpl<TTraits>& page,
+            bool& sticky) const noexcept
+    {
+        return page.Borrow().WithHandle(
+            *this, [&](const THandle& handle) -> const NActors::TSharedData& {
+                const auto state =
+                    THandleState::FromRaw(handle.State.load(std::memory_order_acquire));
+                sticky = state.IsReplacing() || state.IsReplaced() ? IsPageSticky(page.CacheItem())
+                                                                   : state.IsSticky();
+                return handle.Payload.Page;
+            });
+    }
+
+    const NActors::TSharedData& GetData(const TCachePageRefImpl<TTraits>&&) const = delete;
+    const NActors::TSharedData& GetData(const TCachePageRefImpl<TTraits>&&, bool&) const = delete;
 
     Y_FORCE_INLINE ECacheResultStatus
     Find(TCollectionCacheItem collection, ui64 offset, TCachePageRefImpl<TTraits>& page) noexcept;
@@ -257,7 +299,7 @@ public:
     Y_FORCE_INLINE ECacheCollectionLookupStatus
     FindCollection(const TLogoBlobID& id, TCacheCollectionRefImpl<TTraits>& collection) noexcept
     {
-        return FindCollection(Collections_.Registry(), id, collection);
+        return FindCollection(CollectionOps().Registry(), id, collection);
     }
 
     // The callback may detach the current collection. Registry mutations remain serialized by its owner.
@@ -313,7 +355,7 @@ public:
         TCollectionCacheItem& inserted,
         TCacheCollectionRefImpl<TTraits>& hit) noexcept
     {
-        return FindOrInsert(Collections_.Registry(), collection, inserted, hit);
+        return FindOrInsert(CollectionOps().Registry(), collection, inserted, hit);
     }
 
     // Prepares a Regular holder only on a miss, before publishing the pending entry
@@ -343,12 +385,12 @@ public:
         TInMemoryReclaimScan* scan = nullptr) noexcept
     {
         auto op = BeginOperation();
-        return Eviction_.ReclaimRegularForInMemory(op.SpaceOperation(), bytes, stepBytes, scan);
+        return Eviction().ReclaimRegularForInMemory(op.SpaceOperation(), bytes, stepBytes, scan);
     }
 
     bool ReclaimStaleInMemory(ui64 bytes, TInMemoryReclaimScan* scan = nullptr) noexcept {
         auto op = BeginOperation();
-        return Eviction_.ReclaimStaleInMemory(op.SpaceOperation(), bytes, scan);
+        return Eviction().ReclaimStaleInMemory(op.SpaceOperation(), bytes, scan);
     }
 
     bool ReclaimRegularTo(
@@ -357,11 +399,11 @@ public:
         TInMemoryReclaimScan* scan = nullptr) noexcept
     {
         auto op = BeginOperation();
-        return Eviction_.ReclaimRegularTo(op.SpaceOperation(), regularTarget, stepBytes, scan);
+        return Eviction().ReclaimRegularTo(op.SpaceOperation(), regularTarget, stepBytes, scan);
     }
 
     void SetInMemoryAllocation(ui64 bytes) noexcept {
-        Eviction_.SetInMemoryAllocation(bytes);
+        Eviction().SetInMemoryAllocation(bytes);
     }
 
     void SetPreloadPayloadLimit(ui64 bytes) noexcept {
@@ -373,7 +415,7 @@ public:
     }
 
     bool NeedsInMemoryTrim() const noexcept {
-        return Eviction_.NeedsInMemoryTrim();
+        return Eviction().NeedsInMemoryTrim();
     }
 
     ui64 InMemoryTierReadyBytes() const noexcept {
@@ -471,16 +513,16 @@ public:
 
     // Serialized controller access, like UpdateHardLimit and RunMaintenance.
     bool NeedsCapacityMaintenance() const noexcept {
-        return Capacity_.NeedsMaintenance();
+        return Capacity().NeedsMaintenance();
     }
 
     ui64 TargetHandleCount() const noexcept {
-        return Capacity_.TargetHandleCount();
+        return Capacity().TargetHandleCount();
     }
 
     // Serialized controller access; workers use their active space view.
     ui64 PhysicalHandleCount() const noexcept {
-        return Space_->CurrentConfiguration().HandleCount();
+        return Space().CurrentConfiguration().HandleCount();
     }
 
     ui64 ReservationLimit() const noexcept {
@@ -507,7 +549,7 @@ public:
     }
 
     ui64 ColdRingEntries() const noexcept {
-        return Space_->ColdRingEntries(ECacheTier::Regular);
+        return Space().ColdRingEntries(ECacheTier::Regular);
     }
 
     ui64 StickyPages() const noexcept {
@@ -602,15 +644,15 @@ public:
     }
 
     Y_FORCE_INLINE bool UpdateInMemoryLimit(ui64 limit) noexcept {
-        return Eviction_.UpdateInMemoryLimit(limit);
+        return Eviction().UpdateInMemoryLimit(limit);
     }
 
     ui64 EvictableByteBudget() const noexcept {
-        return Eviction_.EvictableByteBudget();
+        return Eviction().EvictableByteBudget();
     }
 
     ui64 InMemoryLimit() const noexcept {
-        return Eviction_.InMemoryLimit();
+        return Eviction().InMemoryLimit();
     }
 
     ui64 InMemoryOwnedBytes() const noexcept {
@@ -655,7 +697,11 @@ public:
 private:
     using TOperationView = TCacheOperationView<TTraits>;
 
-    Y_FORCE_INLINE TOperationView BindOperation(TSpaceOperation& spaceOp) noexcept;
+    static Y_FORCE_INLINE TCacheImpl& FromSpace(TCacheSpace& space) noexcept {
+        return static_cast<TCacheImpl&>(space);
+    }
+
+    static Y_FORCE_INLINE TOperationView BindOperation(TSpaceOperation& spaceOp) noexcept;
 
     friend class TCacheTestAccess;
     friend class TCacheThreadTestAccess;
@@ -701,7 +747,11 @@ private:
         static_cast<TTraits&>(*this) = std::move(hooks);
     }
 
-    explicit TCacheImpl(THolder<TCacheSpace> space, ui64 hardLimit, TTraits traits);
+    TCacheImpl(
+        const TCacheCapacityConfig& current,
+        const TCacheCapacityConfig& reserved,
+        ui64 hardLimit,
+        TTraits traits);
 
     using EAcquireStatus = typename TCacheItems<TTraits>::EAcquireStatus;
 
@@ -1192,9 +1242,9 @@ private:
     Y_FORCE_INLINE void RefreshSoftLimit() noexcept {
         const ui64 softLimit =
             Memory_.RefreshSoftLimit(Policy_.CurrentLimitGap, Policy_.MinCurrentLimitGap);
-        Eviction_.RefreshInMemoryLimits();
+        Eviction().RefreshInMemoryLimits();
         if (RetainedBytes() >= softLimit) {
-            Eviction_.MarkSoftLimitPressure();
+            Eviction().MarkSoftLimitPressure();
         }
     }
 
@@ -1215,18 +1265,83 @@ private:
     bool ReclaimCollectionPagesForShrink(TSpaceOperation& spaceOp, TCacheItem collection) noexcept;
 
 private:
-    THolder<TCacheSpace> Space_;
-    TCacheTableImpl<TTraits> Table_;
-    std::conditional_t<std::is_same_v<TTraits, TTestTraits>, TTestCacheBudget, TCacheBudget>
+    Y_FORCE_INLINE TCacheTableImpl<TTraits>& Table() noexcept {
+        return *this;
+    }
+
+    Y_FORCE_INLINE const TCacheTableImpl<TTraits>& Table() const noexcept {
+        return *this;
+    }
+
+    Y_FORCE_INLINE TCacheItems<TTraits>& Items() noexcept {
+        return *this;
+    }
+
+    Y_FORCE_INLINE const TCacheItems<TTraits>& Items() const noexcept {
+        return *this;
+    }
+
+    Y_FORCE_INLINE TCacheCollections<TTraits>& CollectionOps() noexcept {
+        return *this;
+    }
+
+    Y_FORCE_INLINE const TCacheCollections<TTraits>& CollectionOps() const noexcept {
+        return *this;
+    }
+
+    Y_FORCE_INLINE TCacheEviction<TTraits>& Eviction() noexcept {
+        return *this;
+    }
+
+    Y_FORCE_INLINE const TCacheEviction<TTraits>& Eviction() const noexcept {
+        return *this;
+    }
+
+    Y_FORCE_INLINE TCacheCapacity<TTraits>& Capacity() noexcept {
+        return *this;
+    }
+
+    Y_FORCE_INLINE const TCacheCapacity<TTraits>& Capacity() const noexcept {
+        return *this;
+    }
+
+    Y_FORCE_INLINE TCachePageFetches<TTraits>& FetchOps() noexcept {
+        return *this;
+    }
+
+    Y_FORCE_INLINE const TCachePageFetches<TTraits>& FetchOps() const noexcept {
+        return *this;
+    }
+
+    Y_FORCE_INLINE TCacheHotPolicy<TTraits>& HotPolicy() noexcept {
+        return *this;
+    }
+
+    Y_FORCE_INLINE const TCacheHotPolicy<TTraits>& HotPolicy() const noexcept {
+        return *this;
+    }
+
+    Y_FORCE_INLINE TCacheColdPolicy<TTraits>& ColdPolicy() noexcept {
+        return *this;
+    }
+
+    Y_FORCE_INLINE const TCacheColdPolicy<TTraits>& ColdPolicy() const noexcept {
+        return *this;
+    }
+
+    TCacheSpace& Space() noexcept {
+        return *this;
+    }
+
+    const TCacheSpace& Space() const noexcept {
+        return *this;
+    }
+
+    alignas(64) std::conditional_t<std::is_same_v<TTraits, TTestTraits>, TTestCacheBudget, TCacheBudget>
         Memory_;
     TCacheRequestCounters RequestCounters_;
     std::atomic<ui64> PreloadPayloadLimit_{ Max<ui64>() };
     mutable TCacheAccount Account_;
-    TCacheItems<TTraits> Items_;
-    TCacheCollections<TTraits> Collections_;
-    TCacheEviction<TTraits> Eviction_;
-    TCacheCapacity<TTraits> Capacity_;
-    TCachePageFetches<TTraits> Fetches_;
     THotResize HotResize_;
     TCacheItem ShrinkDependencyCollection_;
     ui64 ShrinkDependencyCursor_ = 2;
@@ -1245,6 +1360,10 @@ public: // Cache table operations
     using EResizeStep = typename TCacheTableImpl<TTraits>::EResizeStep;
     using EAcquireStatus = typename TCacheImpl<TTraits>::EAcquireStatus;
 
+    Y_FORCE_INLINE TCacheImpl<TTraits>& Cache() const noexcept {
+        return TCacheImpl<TTraits>::FromSpace(*SpaceOp_.View().Space);
+    }
+
     Y_FORCE_INLINE TSpaceOperation& SpaceOperation() const noexcept {
         return SpaceOp_;
     }
@@ -1252,7 +1371,7 @@ public: // Cache table operations
     Y_FORCE_INLINE ECacheResultStatus
     FindPage(TCollectionCacheItem collection, ui64 offset, NDetail::TFoundItem& found) noexcept
     {
-        return Cache_.Table_.FindPage(SpaceOp_, collection, offset, found);
+        return Cache().Table().FindPage(SpaceOp_, collection, offset, found);
     }
 
     Y_FORCE_INLINE ECacheResultStatus FindPage(
@@ -1261,7 +1380,7 @@ public: // Cache table operations
         ui32 hash,
         NDetail::TFoundItem& found) noexcept
     {
-        return Cache_.Table_.FindPage(SpaceOp_, collection, offset, hash, found);
+        return Cache().Table().FindPage(SpaceOp_, collection, offset, hash, found);
     }
 
     Y_FORCE_INLINE ECacheResultStatus FindPage(
@@ -1289,12 +1408,12 @@ public: // Cache table operations
             Y_FORCE_INLINE ECacheResultStatus
             operator()(NDetail::TFoundItem& found) const noexcept
             {
-                return CacheOp.Cache_.Table_.FindPage(
+                return CacheOp.Cache().Table().FindPage(
                     CacheOp.SpaceOp_, Collection, Offset, Hash, found);
             }
         };
 
-        return Cache_.Find(*this, TLookup{ *this, collection, offset, hash }, ref, preload);
+        return Cache().Find(*this, TLookup{ *this, collection, offset, hash }, ref, preload);
     }
 
     // An owning presence probe for optional loads, using free in-memory credit without reheating
@@ -1309,7 +1428,7 @@ public: // Cache table operations
     Y_FORCE_INLINE ECacheResultStatus
     FindCollection(const TLogoBlobID& id, NDetail::TFoundItem& found) noexcept
     {
-        return Cache_.Table_.FindCollection(SpaceOp_, id, found);
+        return Cache().Table().FindCollection(SpaceOp_, id, found);
     }
 
     Y_FORCE_INLINE ECacheResultStatus
@@ -1326,7 +1445,7 @@ public: // Cache table operations
             }
         };
 
-        return Cache_.Find(*this, TLookup{ *this, id }, ref);
+        return Cache().Find(*this, TLookup{ *this, id }, ref);
     }
 
     template <class TKeyedCandidate>
@@ -1334,15 +1453,16 @@ public: // Cache table operations
     FindForInsert(const TKeyedCandidate& candidate, TInsertPosition& found) noexcept
     {
         if constexpr (TKeyedCandidate::IsPageKind()) {
-            return Cache_.Table_.FindPageForInsert(SpaceOp_, candidate.Key, candidate.Hash, found);
+            return Cache().Table().FindPageForInsert(
+                SpaceOp_, candidate.Key, candidate.Hash, found);
         } else {
-            return Cache_.Table_.FindCollectionForInsert(
+            return Cache().Table().FindCollectionForInsert(
                 SpaceOp_, candidate.Key, candidate.Hash, found);
         }
     }
 
     Y_FORCE_INLINE bool InsertAt(TInsertPosition& position, TCacheItem candidate) noexcept {
-        return Cache_.Table_.InsertAt(SpaceOp_, position, candidate);
+        return Cache().Table().InsertAt(SpaceOp_, position, candidate);
     }
 
     Y_FORCE_INLINE void DropInsertOwner(TInsertPosition& position) noexcept {
@@ -1354,18 +1474,18 @@ public: // Cache table operations
         THandleState& expected,
         TCacheItemRefImpl<TTraits>& owner) noexcept
     {
-        return Cache_.Table_.TryBeginErase(SpaceOp_, item, expected, owner);
+        return Cache().Table().TryBeginErase(SpaceOp_, item, expected, owner);
     }
 
     Y_FORCE_INLINE bool TryBeginErase(
         TCacheItemRefImpl<TTraits>& owner,
         THandleState& expected) noexcept
     {
-        return Cache_.Table_.TryBeginErase(SpaceOp_, owner, expected);
+        return Cache().Table().TryBeginErase(SpaceOp_, owner, expected);
     }
 
     Y_FORCE_INLINE void FinishErase(TCacheItem item, const TCacheKey& key) noexcept {
-        Cache_.Table_.FinishErase(SpaceOp_, item, key);
+        Cache().Table().FinishErase(SpaceOp_, item, key);
     }
 
 public: // Cache helpers
@@ -1374,7 +1494,7 @@ public: // Cache helpers
         TIntrusiveConstPtr<NPageCollection::IPageCollection> collection,
         TCacheCollectionRefImpl<TTraits>& ready)
     {
-        return Cache_.AdmitCollection(SpaceOp_, std::move(collection), ready);
+        return Cache().AdmitCollection(SpaceOp_, std::move(collection), ready);
     }
 
     Y_FORCE_INLINE TCachePageRefImpl<TTraits> AdmitPage(
@@ -1384,7 +1504,7 @@ public: // Cache helpers
         bool sticky = false)
         requires std::is_same_v<TTraits, TProdTraits>
     {
-        return Cache_.AdmitPage(
+        return Cache().AdmitPage(
             SpaceOp_, collection, location, std::move(data), sticky, EPageAdmission::Bounded);
     }
 
@@ -1395,7 +1515,7 @@ public: // Cache helpers
         bool sticky = false)
         requires std::is_same_v<TTraits, TProdTraits>
     {
-        return Cache_.AdmitPage(
+        return Cache().AdmitPage(
             SpaceOp_, collection, location, std::move(data), sticky, EPageAdmission::Written);
     }
 
@@ -1404,11 +1524,11 @@ public: // Cache helpers
     }
 
     Y_FORCE_INLINE bool ReclaimSpareHandle() noexcept {
-        return Cache_.ReclaimSpareHandle(SpaceOp_);
+        return Cache().ReclaimSpareHandle(SpaceOp_);
     }
 
     Y_FORCE_INLINE typename TCacheImpl<TTraits>::TInMemoryTierRoom InMemoryTierRoom() noexcept {
-        return Cache_.InMemoryTierRoom(SpaceOp_);
+        return Cache().InMemoryTierRoom(SpaceOp_);
     }
 
     Y_FORCE_INLINE EAcquireStatus TryAcquire(
@@ -1425,11 +1545,11 @@ public: // Cache helpers
     }
 
     Y_FORCE_INLINE void ReleaseCleanup(TCacheItem item) noexcept {
-        Cache_.ReleaseCleanup(SpaceOp_, item);
+        Cache().ReleaseCleanup(SpaceOp_, item);
     }
 
     Y_FORCE_INLINE typename TCachePageFetches<TTraits>::TOperation Fetches() noexcept {
-        return { Cache_, SpaceOp_ };
+        return { SpaceOp_ };
     }
 
     Y_FORCE_INLINE TCacheItem Allocate() noexcept {
@@ -1453,7 +1573,7 @@ public: // Cache helpers
         TCacheItem cacheItem,
         THolder<TCollection>&& value) noexcept
     {
-        return Cache_.MakeReady(SpaceOp_, registry, cacheItem, std::move(value));
+        return Cache().MakeReady(SpaceOp_, registry, cacheItem, std::move(value));
     }
 
     Y_FORCE_INLINE void MakeReadyState(
@@ -1461,7 +1581,7 @@ public: // Cache helpers
         EHandleState readyState = EHandleState::Hot,
         TCollection* pageOwner = nullptr) noexcept
     {
-        Cache_.MakeReadyState(SpaceOp_, cacheItem, readyState, pageOwner);
+        Cache().MakeReadyState(SpaceOp_, cacheItem, readyState, pageOwner);
     }
 
     Y_FORCE_INLINE ECacheResultStatus FindOrInsertPage(
@@ -1474,7 +1594,7 @@ public: // Cache helpers
             TCacheItemRefImpl<TTraits>& pending)
     {
         TPageInsertCandidate candidate(collection.CacheItem, offset, hash, resolveLocation);
-        const auto status = Cache_.FindOrInsertPage(SpaceOp_, candidate, {}, hit, fetch, &pending);
+        const auto status = Cache().FindOrInsertPage(SpaceOp_, candidate, {}, hit, fetch, &pending);
         if (status == ECacheResultStatus::Hit) {
             ApplyPageStickiness(collection, hit);
         }
@@ -1487,7 +1607,7 @@ public: // Cache helpers
         TCachePageRefImpl<TTraits>& hit,
         TPageFetchImpl<TTraits>& fetch) noexcept
     {
-        return Cache_.FindOrInsertPage(SpaceOp_, candidate, std::move(waiter), hit, fetch);
+        return Cache().FindOrInsertPage(SpaceOp_, candidate, std::move(waiter), hit, fetch);
     }
 
     Y_FORCE_INLINE bool FindOrInsertBatch(
@@ -1496,7 +1616,7 @@ public: // Cache helpers
         bool recordStats = true,
         bool waitForMemory = false) noexcept
     {
-        return Cache_.FindOrInsertBatch(
+        return Cache().FindOrInsertBatch(
             SpaceOp_, collection, requests, recordStats, waitForMemory, EPageAdmission::Bounded);
     }
 
@@ -1504,7 +1624,7 @@ public: // Cache helpers
         TCollectionCacheItem collection,
         TArrayRef<TCachePageRequestImpl<TTraits>> requests) noexcept
     {
-        return Cache_.FindOrInsertBatch(
+        return Cache().FindOrInsertBatch(
             SpaceOp_, collection, requests, false, false, EPageAdmission::Written);
     }
 
@@ -1514,30 +1634,30 @@ public: // Cache helpers
         TCollectionCacheItem& inserted,
         TCacheCollectionRefImpl<TTraits>& hit) noexcept
     {
-        return Cache_.FindOrInsertCollection(SpaceOp_, registry, collection, inserted, hit);
+        return Cache().FindOrInsertCollection(SpaceOp_, registry, collection, inserted, hit);
     }
 
     Y_FORCE_INLINE bool AttachCollection(
         TCollectionRegistry& registry,
         const TCacheItemRefImpl<TTraits>& ref) noexcept
     {
-        return Cache_.AttachCollection(SpaceOp_, registry, ref);
+        return Cache().AttachCollection(SpaceOp_, registry, ref);
     }
 
     template <class TKeyedCandidate>
     Y_FORCE_INLINE ECacheResultStatus
     FindOrInsert(TKeyedCandidate& candidate, TCacheItemRefImpl<TTraits>& ref) noexcept(
-        noexcept(Cache_.FindOrInsert(SpaceOp_, candidate, ref)))
+        noexcept(Cache().FindOrInsert(SpaceOp_, candidate, ref)))
     {
-        return Cache_.FindOrInsert(SpaceOp_, candidate, ref);
+        return Cache().FindOrInsert(SpaceOp_, candidate, ref);
     }
 
     Y_FORCE_INLINE bool TryReserve(ui64 bytes, ui64 pages = 0) noexcept {
-        return Cache_.TryReserve(SpaceOp_, bytes, pages);
+        return Cache().TryReserve(SpaceOp_, bytes, pages);
     }
 
     Y_FORCE_INLINE bool TryReservePreload(ui64 bytes, ui64 pages = 0) noexcept {
-        return Cache_.TryReserve(SpaceOp_, bytes, pages, true);
+        return Cache().TryReserve(SpaceOp_, bytes, pages, true);
     }
 
     Y_FORCE_INLINE void
@@ -1569,7 +1689,6 @@ public: // Cache helpers
     Y_FORCE_INLINE TCachePageRefImpl<TTraits> BuildPageRef(
         TCacheItemRefImpl<TTraits>&& ref) const noexcept
     {
-        Y_DEBUG_ABORT_UNLESS(&TCacheImpl<TTraits>::Get() == &Cache_);
         return Items().BuildPageRef(std::move(ref));
     }
 
@@ -1580,7 +1699,6 @@ public: // Cache helpers
     Y_FORCE_INLINE TCacheCollectionRefImpl<TTraits> BuildCollectionRef(
         TCacheItemRefImpl<TTraits>&& ref) const noexcept
     {
-        Y_DEBUG_ABORT_UNLESS(&TCacheImpl<TTraits>::Get() == &Cache_);
         return Items().BuildCollectionRef(std::move(ref));
     }
 
@@ -1589,52 +1707,52 @@ public: // Cache helpers
     }
 
     Y_FORCE_INLINE void ReleaseReplacing(TCacheItem cacheItem) noexcept {
-        Cache_.ReleaseReplacing(SpaceOp_, cacheItem);
+        Cache().ReleaseReplacing(SpaceOp_, cacheItem);
     }
 
     Y_FORCE_INLINE void ReleaseReplaced(TCacheItem cacheItem) noexcept {
-        Cache_.ReleaseReplaced(SpaceOp_, cacheItem);
+        Cache().ReleaseReplaced(SpaceOp_, cacheItem);
     }
 
     Y_FORCE_INLINE typename TCacheCollections<TTraits>::TOperation Collections() noexcept {
-        return { Cache_, SpaceOp_ };
+        return { SpaceOp_ };
     }
 
     Y_FORCE_INLINE typename TCacheEviction<TTraits>::TOperation Eviction() noexcept {
-        return { Cache_, SpaceOp_ };
+        return { SpaceOp_ };
     }
 
     Y_FORCE_INLINE typename TCacheItems<TTraits>::TOperation Items() const noexcept {
-        return { Cache_, SpaceOp_ };
+        return { SpaceOp_ };
     }
 
     Y_FORCE_INLINE bool RelocatePage(ui32 index) noexcept {
-        return Cache_.RelocatePage(SpaceOp_, index);
+        return Cache().RelocatePage(SpaceOp_, index);
     }
 
     Y_FORCE_INLINE EShrinkCutStatus ReclaimShrinkHandle(ui32 index) noexcept {
-        return Cache_.ReclaimShrinkHandle(SpaceOp_, index);
+        return Cache().ReclaimShrinkHandle(SpaceOp_, index);
     }
 
 public: // Resizing
     Y_FORCE_INLINE EResizeStep PrepareBucketSplit() noexcept {
-        return Cache_.Table_.PrepareBucketSplit(SpaceOp_);
+        return Cache().Table().PrepareBucketSplit(SpaceOp_);
     }
 
     Y_FORCE_INLINE EResizeStep ActivateBucketSplitOrMerge() noexcept {
-        return Cache_.Table_.ActivateBucketSplitOrMerge(SpaceOp_);
+        return Cache().Table().ActivateBucketSplitOrMerge(SpaceOp_);
     }
 
     Y_FORCE_INLINE EResizeStep PublishBucketSplit() noexcept {
-        return Cache_.Table_.PublishBucketSplit(SpaceOp_);
+        return Cache().Table().PublishBucketSplit(SpaceOp_);
     }
 
     Y_FORCE_INLINE EResizeStep CloseBucketSplit() noexcept {
-        return Cache_.Table_.CloseBucketSplit(SpaceOp_);
+        return Cache().Table().CloseBucketSplit(SpaceOp_);
     }
 
     Y_FORCE_INLINE EResizeStep RemoveBucketSplit() noexcept {
-        return Cache_.Table_.RemoveBucketSplit(SpaceOp_);
+        return Cache().Table().RemoveBucketSplit(SpaceOp_);
     }
 
     Y_FORCE_INLINE void PublishPageReplacement(
@@ -1642,7 +1760,7 @@ public: // Resizing
         TCacheItem replacement,
         const TCacheKey& key) noexcept
     {
-        Cache_.Table_.PublishPageReplacement(source, replacement, key, SpaceOp_);
+        Cache().Table().PublishPageReplacement(source, replacement, key, SpaceOp_);
     }
 
 private:
@@ -1653,20 +1771,17 @@ private:
     Y_FORCE_INLINE void ApplyPageStickiness(
         TCollection& collection,
         const TCachePageRefImpl<TTraits>& hit) {
-        if (Cache_.Collections_.WantsStickyPage(collection)) {
+        if (Cache().CollectionOps().WantsStickyPage(collection)) {
             Collections().MakePageSticky(hit.CacheItem().CacheItem());
         }
     }
 
     Y_FORCE_INLINE TCacheOperationView(
-            TCacheImpl<TTraits>& cache,
             TSpaceOperation& spaceOp) noexcept
-        : Cache_(cache)
-        , SpaceOp_(spaceOp)
+        : SpaceOp_(spaceOp)
     {}
 
 protected: // Data members
-    TCacheImpl<TTraits>& Cache_;
     TSpaceOperation& SpaceOp_;
 };
 
@@ -1686,15 +1801,15 @@ public:
 
     Y_FORCE_INLINE TCacheOperation(TCacheOperation&& other) noexcept
         : TSpaceOperation(std::move(other))
-        , TOperationView(other.Cache_, *this)
+        , TOperationView(static_cast<TSpaceOperation&>(*this))
     {}
 
 private:
     friend class TCacheImpl<TTraits>;
 
-    Y_FORCE_INLINE TCacheOperation(TCacheImpl<TTraits>& cache, TSpaceOperation&& spaceOp) noexcept
+    Y_FORCE_INLINE TCacheOperation(TSpaceOperation&& spaceOp) noexcept
         : TSpaceOperation(std::move(spaceOp))
-        , TOperationView(cache, *this)
+        , TOperationView(static_cast<TSpaceOperation&>(*this))
     {}
 };
 
@@ -1799,7 +1914,7 @@ public:
         const TCacheCollectionRefImpl<TTraits>& collection,
         NTable::NPage::TPageId pageId) const noexcept
     {
-        const auto& descriptor = *collection.GetCollection(Cache_).PageCollection();
+        const auto& descriptor = *collection.GetCollection(Operation_->Cache()).PageCollection();
         if (pageId >= descriptor.MetaPages()
             || (pageId == 0 && descriptor.Page(0).Type == ui32(NTable::NPage::EPage::Skip)))
         {
@@ -1807,6 +1922,10 @@ public:
         }
         const auto offset = descriptor.GetPageOffsetAndType(pageId).first;
         return HashPageKey(collection.CacheItem(), static_cast<ui64>(offset));
+    }
+
+    Y_FORCE_INLINE TCacheImpl<TTraits>& Cache() const noexcept {
+        return Operation_->Cache();
     }
 
     Y_FORCE_INLINE void Restart() noexcept;
@@ -1817,7 +1936,6 @@ private:
     Y_FORCE_INLINE explicit TCacheOpBatch(TCacheImpl<TTraits>& cache) noexcept;
     Y_FORCE_INLINE void FinishPage() noexcept;
 
-    TCacheImpl<TTraits>& Cache_;
     std::optional<TOperation> Operation_;
     ui64 Serial_;
     ui32 OpPageCount_ = 0;
@@ -1825,16 +1943,14 @@ private:
 
 template <class TTraits>
 Y_FORCE_INLINE TCacheOpBatch<TTraits>::TCacheOpBatch(TCacheOpBatch&& other) noexcept
-    : Cache_(other.Cache_)
-    , Operation_(std::move(other.Operation_))
+    : Operation_(std::move(other.Operation_))
     , Serial_(other.Serial_)
     , OpPageCount_(other.OpPageCount_)
 {}
 
 template <class TTraits>
 Y_FORCE_INLINE TCacheOpBatch<TTraits>::TCacheOpBatch(TCacheImpl<TTraits>& cache) noexcept
-    : Cache_(cache)
-    , Operation_(cache.BeginOperation())
+    : Operation_(cache.BeginOperation())
     , Serial_(++Operation_->Hazard().BatchSerial)
 {}
 
@@ -1856,9 +1972,10 @@ Y_FORCE_INLINE auto TCacheOpBatch<TTraits>::ProcessPage(TAction&& action) {
 
 template <class TTraits>
 Y_FORCE_INLINE void TCacheOpBatch<TTraits>::Restart() noexcept {
+    auto& cache = Operation_->Cache();
     Operation_.reset();
     OpPageCount_ = 0;
-    Operation_.emplace(Cache_.BeginOperation());
+    Operation_.emplace(cache.BeginOperation());
     Serial_ = ++Operation_->Hazard().BatchSerial;
 }
 
@@ -1874,14 +1991,14 @@ template <class TTraits>
 Y_FORCE_INLINE typename TCacheImpl<TTraits>::TOperationView TCacheImpl<TTraits>::BindOperation(
     TSpaceOperation& spaceOp) noexcept
 {
-    return TOperationView(*this, spaceOp);
+    return TOperationView(spaceOp);
 }
 
 template <class TTraits>
 Y_FORCE_INLINE typename TCacheImpl<TTraits>::TOperation
 TCacheImpl<TTraits>::BeginOperation() noexcept
 {
-    return TOperation(*this, Space_->BeginOperation());
+    return TOperation(Space().BeginOperation());
 }
 
 template <class TTraits>
@@ -1901,7 +2018,7 @@ Y_FORCE_INLINE bool TCacheOperationView<TTraits>::AcquirePage(
     TCachePageRefImpl<TTraits>& result) noexcept
 {
     result.Drop();
-    auto ref = Cache_.AcquirePageItem(SpaceOp_, page);
+    auto ref = Cache().AcquirePageItem(SpaceOp_, page);
     if (!ref) {
         return false;
     }

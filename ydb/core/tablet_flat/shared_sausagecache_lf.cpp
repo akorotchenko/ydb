@@ -487,11 +487,10 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
         {
             return false;
         }
-        auto space = TCacheSpace::Create(current, reserved, *threads);
         TProdTraits traits;
         traits.NotificationActorSystem = TActivationContext::ActorSystem();
         traits.NotificationActor = SelfId();
-        Cache = TCache::Create(std::move(space), targetLimit, std::move(traits));
+        Cache = TCache::Create(current, reserved, *threads, targetLimit, std::move(traits));
         if (Cache) {
             Y_ENSURE(Cache->UpdateCurrentLimit(GetTargetCacheCurrentLimitBytes()));
             UpdateSoftLimitOverride();
@@ -502,7 +501,7 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
     TCacheMetadataFetches& EnsureCollectionLoads() {
         if (!CollectionLoads) {
             Y_ENSURE(InitializeCache(), "Cannot initialize shared cache");
-            CollectionLoads = MakeHolder<TCacheMetadataFetches>(*Cache, SelfId());
+            CollectionLoads = MakeHolder<TCacheMetadataFetches>(Cache->Accounting(), SelfId());
         }
         return *CollectionLoads;
     }
@@ -532,7 +531,7 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
 
     void Handle(TEvCollectionData::TPtr& ev, const TActorContext&) {
         if (CollectionLoads) {
-            CollectionLoads->Data(ev->Sender, *ev->Get());
+            CollectionLoads->Data(*Cache, ev->Sender, *ev->Get());
             RetryResourceWaits();
         }
     }
@@ -1629,7 +1628,7 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
             }
         }
         if (CollectionLoads) {
-            CollectionLoads->Pump();
+            CollectionLoads->Pump(*Cache);
         }
         const size_t count = ResourceWaits.size();
         // Demand promotion during admission can remove another waiting entry

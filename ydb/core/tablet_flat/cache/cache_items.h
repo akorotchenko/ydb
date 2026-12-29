@@ -54,12 +54,8 @@ public:
         return size + NActors::TSharedData::OverheadSize;
     }
 
-    explicit TCacheItems(TCacheImpl<TTraits>& cache) noexcept
-        : Cache_(cache)
-    {}
-
     Y_FORCE_INLINE TOperation BindOperation(TSpaceOperation& spaceOp) noexcept {
-        return { Cache_, spaceOp };
+        return { spaceOp };
     }
 
     // Payload lifetime
@@ -123,7 +119,7 @@ private:
 
     void ReleaseDemotedPage(TOperationItemRef<TTraits>& owner, THandleState cold) noexcept {
         if (!cold.IsPageKind() || !cold.IsColdInTier(ECacheTier::Regular)
-            || cold.Refs() != 1 || !Cache_.SoftLimit())
+            || cold.Refs() != 1 || !Cache().SoftLimit())
         {
             return;
         }
@@ -132,7 +128,7 @@ private:
         owner.Disarm();
         auto& spaceOp = owner.SpaceOperation();
         if (auto* collection = ReleaseItem(spaceOp, item, cold.Raw())) {
-            Cache_.Collections_.BindOperation(spaceOp).DropPageReference(*collection);
+            Cache().CollectionOps().BindOperation(spaceOp).DropPageReference(*collection);
         }
     }
 
@@ -195,7 +191,13 @@ private:
     Y_FORCE_INLINE void Release(TCacheItem cacheItem) noexcept;
 
     // Dependencies
-    TCacheImpl<TTraits>& Cache_;
+    Y_FORCE_INLINE TCacheImpl<TTraits>& Cache() noexcept {
+        return static_cast<TCacheImpl<TTraits>&>(*this);
+    }
+
+    Y_FORCE_INLINE const TCacheImpl<TTraits>& Cache() const noexcept {
+        return static_cast<const TCacheImpl<TTraits>&>(*this);
+    }
 };
 
 // Leave operation constructors implicitly instantiated
@@ -206,12 +208,12 @@ public:
 
     // Structural protection
     Y_FORCE_INLINE TCacheItemRefImpl<TTraits> TryAcquireStructural(TCacheItem item) noexcept {
-        return Cache_.Items_.TryAcquireItemRef(SpaceOp_, item);
+        return Cache().Items().TryAcquireItemRef(SpaceOp_, item);
     }
 
     // Reference acquisition
     Y_FORCE_INLINE TCacheItemRefImpl<TTraits> TryAcquireRetiredItemRef(TCacheItem item) noexcept {
-        return Cache_.Items_.TryAcquireRetiredItemRef(SpaceOp_, item);
+        return Cache().Items().TryAcquireRetiredItemRef(SpaceOp_, item);
     }
 
     Y_FORCE_INLINE EAcquireStatus TryAcquire(
@@ -220,69 +222,69 @@ public:
         TCacheItemRefImpl<TTraits>& ref,
         bool preload = false) noexcept
     {
-        return Cache_.Items_.TryAcquire(SpaceOp_, found, allowPending, ref, preload);
+        return Cache().Items().TryAcquire(SpaceOp_, found, allowPending, ref, preload);
     }
 
     Y_FORCE_INLINE TCacheItemRefImpl<TTraits> TryAcquireHotItemRef(
         TCacheItem item,
         ECacheTier expectedTier) noexcept
     {
-        return Cache_.Items_.TryAcquireHotItemRef(SpaceOp_, item, expectedTier);
+        return Cache().Items().TryAcquireHotItemRef(SpaceOp_, item, expectedTier);
     }
 
     Y_FORCE_INLINE TCacheItemRefImpl<TTraits> AcquireMoreCollectionRef(TCacheItem item) noexcept {
-        return Cache_.Items_.AcquireMoreCollectionRef(item);
+        return Cache().Items().AcquireMoreCollectionRef(item);
     }
 
     // Shrink waiting
     Y_FORCE_INLINE bool TryRegisterShrinkWait(TCacheItem item, THandleState expected) noexcept {
-        return Cache_.Items_.TryRegisterShrinkWait(SpaceOp_, item, expected);
+        return Cache().Items().TryRegisterShrinkWait(SpaceOp_, item, expected);
     }
 
     // Reference construction
     Y_FORCE_INLINE TCachePageRefImpl<TTraits> BuildPageRef(
         TCacheItemRefImpl<TTraits>&& ref) const noexcept
     {
-        return Cache_.Items_.BuildPageRef(SpaceOp_, std::move(ref));
+        return Cache().Items().BuildPageRef(SpaceOp_, std::move(ref));
     }
 
     Y_FORCE_INLINE TCacheCollectionRefImpl<TTraits> BuildCollectionRef(
         TCacheItemRefImpl<TTraits>&& ref) const noexcept
     {
-        return Cache_.Items_.BuildCollectionRef(SpaceOp_, std::move(ref));
+        return Cache().Items().BuildCollectionRef(SpaceOp_, std::move(ref));
     }
 
     // Reference release
     Y_FORCE_INLINE TCollection* ReleaseItem(TCacheItem cacheItem) noexcept {
-        return Cache_.Items_.ReleaseItem(SpaceOp_, cacheItem);
+        return Cache().Items().ReleaseItem(SpaceOp_, cacheItem);
     }
 
     // Allocation
     Y_FORCE_INLINE ui32 TryAllocateHandle() noexcept {
-        return Cache_.Items_.TryAllocateHandle(SpaceOp_);
+        return Cache().Items().TryAllocateHandle(SpaceOp_);
     }
 
     Y_FORCE_INLINE TCacheItem Allocate() noexcept {
-        return Cache_.Items_.Allocate(SpaceOp_);
+        return Cache().Items().Allocate(SpaceOp_);
     }
 
     Y_FORCE_INLINE TCacheItem AllocateForPreload() noexcept {
-        return Cache_.Items_.AllocateForPreload(SpaceOp_);
+        return Cache().Items().AllocateForPreload(SpaceOp_);
     }
 
     Y_FORCE_INLINE TCacheItem TryAllocateReservedItem(ui64 bytes, ui64 pages) noexcept {
-        return Cache_.Items_.TryAllocateReservedItem(SpaceOp_, bytes, pages);
+        return Cache().Items().TryAllocateReservedItem(SpaceOp_, bytes, pages);
     }
 
     // Candidate cleanup
     Y_FORCE_INLINE void RecycleCandidate(TCacheItem cacheItem, bool producerRef = false) noexcept {
-        Cache_.Items_.RecycleCandidate(SpaceOp_, cacheItem, producerRef);
+        Cache().Items().RecycleCandidate(SpaceOp_, cacheItem, producerRef);
     }
 
     Y_FORCE_INLINE void
     DiscardCandidate(TCacheItem cacheItem, EItemKind kind, ui64 reservedBytes) noexcept
     {
-        Cache_.Items_.DiscardCandidate(SpaceOp_, cacheItem, kind, reservedBytes);
+        Cache().Items().DiscardCandidate(SpaceOp_, cacheItem, kind, reservedBytes);
     }
 
     // Handle initialization
@@ -301,7 +303,7 @@ public:
         bool lazyFetch = false,
         bool producerRef = false) noexcept
     {
-        Cache_.Items_.InitializePage(
+        Cache().Items().InitializePage(
             SpaceOp_, cacheItem, collection, offset, hashHigh16, size, type, crc32, sticky,
             reserved, collectionOwnerHeld, owner, lazyFetch, producerRef);
     }
@@ -309,7 +311,7 @@ public:
     Y_FORCE_INLINE void InitializeCollection(
         TCacheItem cacheItem, const TLogoBlobID& id, ui16 hashHigh16) noexcept
     {
-        Cache_.Items_.InitializeCollection(SpaceOp_, cacheItem, id, hashHigh16);
+        Cache().Items().InitializeCollection(SpaceOp_, cacheItem, id, hashHigh16);
     }
 
 private:
@@ -317,15 +319,15 @@ private:
     friend class TCacheImpl<TTraits>;
     friend class TCacheOperationView<TTraits>;
 
-    Y_FORCE_INLINE TCacheItemsOperation(
-            TCacheImpl<TTraits>& cache,
-            TSpaceOperation& spaceOp) noexcept
-        : Cache_(cache)
-        , SpaceOp_(spaceOp)
+    Y_FORCE_INLINE TCacheItemsOperation(TSpaceOperation& spaceOp) noexcept
+        : SpaceOp_(spaceOp)
     {}
 
 private:
-    TCacheImpl<TTraits>& Cache_;
+    Y_FORCE_INLINE TCacheImpl<TTraits>& Cache() const noexcept {
+        return TCacheImpl<TTraits>::FromSpace(*SpaceOp_.View().Space);
+    }
+
     TSpaceOperation& SpaceOp_;
 };
 
@@ -376,14 +378,14 @@ template <class TTraits>
 Y_FORCE_INLINE TCacheItemRefImpl<TTraits> TCacheItems<TTraits>::AcquireMorePageRef(
     TCacheItem item) noexcept
 {
-    THandle& handle = Cache_.Space_->OwnedHandle(item);
+    THandle& handle = Cache().Space().OwnedHandle(item);
     ui64 expectedRaw = handle.State.load(std::memory_order_relaxed);
     for (;;) {
         const THandleState expected = THandleState::FromRaw(expectedRaw);
         // The source owner protects this physical item, including a withdrawn or relocated predecessor.
         Y_DEBUG_ABORT_UNLESS(
             item.Matches(expected) && expected.IsPageKind() && expected.Refs() != 0);
-        Cache_.InvokeHook(ECacheHookPoint::BeforePageRefClone, item);
+        Cache().InvokeHook(ECacheHookPoint::BeforePageRefClone, item);
         if (handle.State.compare_exchange_weak(
                 expectedRaw, expected.IncrementRefs().Raw(), std::memory_order_relaxed,
                 std::memory_order_relaxed))
@@ -398,7 +400,7 @@ Y_FORCE_INLINE TCacheItemRefImpl<TTraits> TCacheItems<TTraits>::AcquireMoreColle
     TCacheItem item) noexcept
 {
     // Ownership or a live page attachment protects this physical collection
-    THandle& handle = Cache_.Space_->OwnedHandle(item);
+    THandle& handle = Cache().Space().OwnedHandle(item);
     ui64 expectedRaw = handle.State.load(std::memory_order_relaxed);
     for (;;) {
         const THandleState expected = THandleState::FromRaw(expectedRaw);
@@ -407,7 +409,7 @@ Y_FORCE_INLINE TCacheItemRefImpl<TTraits> TCacheItems<TTraits>::AcquireMoreColle
             && expected.IsCollectionKind()
             && (expected.Refs() != 0 || expected.HasPageAttachment())
             && handle.Payload.Collection.Value);
-        Cache_.InvokeHook(ECacheHookPoint::BeforeCollectionRefClone, item);
+        Cache().InvokeHook(ECacheHookPoint::BeforeCollectionRefClone, item);
         if (handle.State.compare_exchange_weak(
                 expectedRaw, expected.IncrementRefs().Raw(), std::memory_order_relaxed,
                 std::memory_order_relaxed))
@@ -425,7 +427,7 @@ Y_FORCE_INLINE typename TCacheItems<TTraits>::EAcquireStatus TCacheItems<TTraits
     TCacheItemRefImpl<TTraits>& ref,
     bool preload) noexcept
 {
-    auto cacheOp = Cache_.BindOperation(spaceOp);
+    auto cacheOp = Cache().BindOperation(spaceOp);
     const TCacheItem cacheItem = found.Item;
     Y_DEBUG_ABORT_UNLESS(spaceOp.Contains(cacheItem) && found.IsValid());
     THandle& handle = spaceOp.Handles()[cacheItem.Index()];
@@ -455,12 +457,12 @@ Y_FORCE_INLINE typename TCacheItems<TTraits>::EAcquireStatus TCacheItems<TTraits
             continue;
         }
         if (expected.IsCold()) {
-            Cache_.UpdateColdReclaimable(
+            Cache().UpdateColdReclaimable(
                 ReclaimableBytes(handle, expected.Kind()), expected, desired);
         }
         if (expected.IsCold() && expected.IsPageKind()) {
             TOperationItemRef<TTraits> owned(spaceOp, TCacheItemRefImpl<TTraits>(cacheItem));
-            Cache_.InvokeHook(ECacheHookPoint::AfterColdRefAcquired, cacheItem);
+            Cache().InvokeHook(ECacheHookPoint::AfterColdRefAcquired, cacheItem);
             if (preload) {
                 if (cacheOp.Eviction().ReconcilePage(owned.Get())) {
                     cacheOp.Eviction().RouteOwnedHot(owned.Get(), EHotLevel::L1);
@@ -474,7 +476,7 @@ Y_FORCE_INLINE typename TCacheItems<TTraits>::EAcquireStatus TCacheItems<TTraits
             if (changed || promoted) {
                 cacheOp.Eviction().RouteOwnedHot(owned.Get(), EHotLevel::L1);
             } else {
-                Cache_.AdvanceColdMembership(spaceOp.Handles()[current.Index()]);
+                Cache().AdvanceColdMembership(spaceOp.Handles()[current.Index()]);
             }
             ref = owned.Take();
             return EAcquireStatus::Ready;
@@ -494,7 +496,7 @@ template <class TTraits>
 template <bool KnownPage>
 Y_FORCE_INLINE void TCacheItems<TTraits>::Release(TCacheItem cacheItem) noexcept {
     // The owner protects the stable handle until the release CAS
-    THandle& handle = Cache_.Space_->OwnedHandle(cacheItem);
+    THandle& handle = Cache().Space().OwnedHandle(cacheItem);
     ui64 expectedRaw = handle.State.load(std::memory_order_relaxed);
     for (;;) {
         const THandleState expected = THandleState::FromRaw(expectedRaw);
@@ -505,7 +507,7 @@ Y_FORCE_INLINE void TCacheItems<TTraits>::Release(TCacheItem cacheItem) noexcept
                 || !expected.IsHot()
                 || !expected.IsStickyNoneField()))
         {
-            auto cacheOp = Cache_.BeginOperation();
+            auto cacheOp = Cache().BeginOperation();
             cacheOp.ReleaseCleanup(cacheItem);
             return;
         }
@@ -515,7 +517,7 @@ Y_FORCE_INLINE void TCacheItems<TTraits>::Release(TCacheItem cacheItem) noexcept
         if (Y_UNLIKELY(notifyShrink)) {
             desired = desired.WithShrinkWaiter(false);
         }
-        Cache_.InvokeHook(ECacheHookPoint::BeforeHotPageRefRelease, cacheItem);
+        Cache().InvokeHook(ECacheHookPoint::BeforeHotPageRefRelease, cacheItem);
         if (!handle.State.compare_exchange_strong(
                 expectedRaw, desired.Raw(), std::memory_order_release, std::memory_order_relaxed))
         {
@@ -523,7 +525,7 @@ Y_FORCE_INLINE void TCacheItems<TTraits>::Release(TCacheItem cacheItem) noexcept
         }
         // The last owner may enable immediate unmapping; only use captured state after the CAS
         if (Y_UNLIKELY(notifyShrink)) {
-            Cache_.NotifyResourcesAvailable();
+            Cache().NotifyResourcesAvailable();
         }
         return;
     }
@@ -535,7 +537,7 @@ Y_FORCE_INLINE TCollection* TCacheItems<TTraits>::ReleaseItem(
     TCacheItem cacheItem,
     ui64 knownState) noexcept
 {
-    auto cacheOp = Cache_.BindOperation(spaceOp);
+    auto cacheOp = Cache().BindOperation(spaceOp);
     Y_DEBUG_ABORT_UNLESS(spaceOp.Contains(cacheItem));
     THandle* handle = &spaceOp.Handles()[cacheItem.Index()];
     ui64 expectedRaw = knownState ? knownState : handle->State.load(std::memory_order_relaxed);
@@ -566,7 +568,7 @@ Y_FORCE_INLINE TCollection* TCacheItems<TTraits>::ReleaseItem(
                 continue;
             }
             if (!fetch) {
-                fetch = Cache_.Fetches_.EnsureState(*handle, cacheItem);
+                fetch = Cache().FetchOps().EnsureState(*handle, cacheItem);
             }
             Y_DEBUG_ABORT_UNLESS(fetch && fetch->Page().CacheItem() == cacheItem);
             TOperationItemRef<TTraits> ownerRef(spaceOp, cacheItem);
@@ -577,9 +579,9 @@ Y_FORCE_INLINE TCollection* TCacheItems<TTraits>::ReleaseItem(
             && expected.IsCold()
             && expected.IsPageKind()
             && expected.Refs() == 1
-            && (Cache_.SoftLimit() == 0
+            && (Cache().SoftLimit() == 0
                 || (expected.Tier() == ECacheTier::InMemory
-                    && Cache_.Eviction_.NeedsInMemoryTrim()
+                    && Cache().Eviction().NeedsInMemoryTrim()
                     && cacheOp.Eviction().WantsInMemoryPage(*handle))))
         {
             TOperationItemRef<TTraits> ownerRef(spaceOp, cacheItem);
@@ -597,7 +599,7 @@ Y_FORCE_INLINE TCollection* TCacheItems<TTraits>::ReleaseItem(
             && expected.IsPageKind()
             && expected.Refs() == 1)
         {
-            Cache_.InvokeHook(ECacheHookPoint::BeforeLastColdModeCheck, cacheItem);
+            Cache().InvokeHook(ECacheHookPoint::BeforeLastColdModeCheck, cacheItem);
             const bool wantsInMemory = cacheOp.Eviction().WantsInMemoryPage(*handle);
             if ((expected.Tier() == ECacheTier::InMemory) != wantsInMemory) {
                 TOperationItemRef<TTraits> owned(spaceOp, TCacheItemRefImpl<TTraits>(cacheItem));
@@ -639,7 +641,7 @@ Y_FORCE_INLINE bool TCacheItems<TTraits>::TryReleaseItemRef(
     TCacheItem cacheItem,
     ui64& expectedRaw) noexcept
 {
-    auto cacheOp = Cache_.BindOperation(spaceOp);
+    auto cacheOp = Cache().BindOperation(spaceOp);
     THandle& handle = spaceOp.Handles()[cacheItem.Index()];
     const THandleState expected = THandleState::FromRaw(expectedRaw);
     const bool publishCold = expected.IsCold() && expected.Refs() == 1;
@@ -682,10 +684,10 @@ Y_FORCE_INLINE bool TCacheItems<TTraits>::TryReleaseItemRef(
         desired = desired.WithShrinkWaiter(false);
     }
     if (publishCold) {
-        Cache_.InvokeHook(ECacheHookPoint::BeforeLastColdRefRelease, cacheItem);
+        Cache().InvokeHook(ECacheHookPoint::BeforeLastColdRefRelease, cacheItem);
     }
     if (lastCollectionRef) {
-        Cache_.InvokeHook(ECacheHookPoint::BeforeLastCollectionRefRelease, cacheItem);
+        Cache().InvokeHook(ECacheHookPoint::BeforeLastCollectionRefRelease, cacheItem);
     }
     if (handle.State.compare_exchange_weak(
             expectedRaw, desired.Raw(), std::memory_order_release, std::memory_order_relaxed))
@@ -698,18 +700,18 @@ Y_FORCE_INLINE bool TCacheItems<TTraits>::TryReleaseItemRef(
         }
         if (notifyCollectionRelease) {
             // No owner remains to use the metadata or hand writer-held Sticky pages to an executor
-            Cache_.NotifyCollectionReleased(
+            Cache().NotifyCollectionReleased(
                 collectionId, TCollectionCacheItem::FromValidated(cacheItem));
         }
         if (releaseCollection) {
-            Cache_.InvokeHook(ECacheHookPoint::BeforeCollectionHotPublished, cacheItem);
+            Cache().InvokeHook(ECacheHookPoint::BeforeCollectionHotPublished, cacheItem);
             cacheOp.Eviction().RouteHot(EHotLevel::L1, cacheItem);
         }
-        Cache_.UpdateColdReclaimable(coldBytes, expected, desired);
+        Cache().UpdateColdReclaimable(coldBytes, expected, desired);
         if (publishCold) {
             // Acquire membership updates carried by earlier reference releases after a refcount ABA
             std::atomic_thread_fence(std::memory_order_acquire);
-            Cache_.InvokeHook(ECacheHookPoint::AfterLastColdRefReleased, cacheItem);
+            Cache().InvokeHook(ECacheHookPoint::AfterLastColdRefReleased, cacheItem);
             cacheOp.Eviction().PublishCold(cacheItem, coldTier);
         }
         if (notifyShrink
@@ -719,7 +721,7 @@ Y_FORCE_INLINE bool TCacheItems<TTraits>::TryReleaseItemRef(
                 && !desired.HasPageAttachment()
                 && expected.IsStickyNoneField()))
         {
-            Cache_.NotifyResourcesAvailable();
+            Cache().NotifyResourcesAvailable();
         }
         return true;
     }
@@ -758,7 +760,7 @@ inline TCacheItemRefImpl<TTraits> TCacheItems<TTraits>::TryAcquireItemRef(
             if (expected.IsCold()) {
                 // Acquire the payload published through State before reading its size.
                 std::atomic_thread_fence(std::memory_order_acquire);
-                Cache_.UpdateColdReclaimable(
+                Cache().UpdateColdReclaimable(
                     ReclaimableBytes(handle, expected.Kind()), expected, desired);
             }
             return TCacheItemRefImpl<TTraits>(cacheItem);

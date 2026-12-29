@@ -84,12 +84,12 @@ private:
     {
         // A missing resolver is the explicit terminal-shutdown abandonment path
         if (cache) {
-            cache->Items_.Release(item);
+            cache->Items().Release(item);
         }
     }
 
     static Y_FORCE_INLINE void Release(TSpaceOperation& spaceOp, TCacheItem item) noexcept {
-        auto cacheOp = TCacheImpl<TTraits>::Get().BindOperation(spaceOp);
+        auto cacheOp = TCacheImpl<TTraits>::BindOperation(spaceOp);
         cacheOp.ReleaseCleanup(item);
     }
 
@@ -221,6 +221,7 @@ public:
 
 private:
     friend class TCachePageRefImpl<TTraits>;
+    friend class TCacheImpl<TTraits>;
 
     template <class T>
     friend NActors::TSharedData SharePageBuffer(TCachePageConstRefImpl<T> page) noexcept;
@@ -291,34 +292,10 @@ public:
     }
 
     Y_FORCE_INLINE const NActors::TSharedData& GetData() const& noexcept {
-        return GetData(TCacheImpl<TTraits>::Get());
+        return TCacheImpl<TTraits>::Get().GetData(*this);
     }
 
-    Y_FORCE_INLINE const NActors::TSharedData& GetData(
-        const TCacheImpl<TTraits>& cache) const& noexcept
-    {
-        return Borrow().WithHandle(cache, [](const THandle& handle) -> const NActors::TSharedData& {
-            return handle.Payload.Page;
-        });
-    }
-
-    Y_FORCE_INLINE const NActors::TSharedData& GetData(
-        const TCacheImpl<TTraits>& cache,
-        bool& sticky) const& noexcept
-    {
-        return Borrow().WithHandle(
-            cache, [&](const THandle& handle) -> const NActors::TSharedData& {
-                const auto state =
-                    THandleState::FromRaw(handle.State.load(std::memory_order_acquire));
-                sticky = state.IsReplacing() || state.IsReplaced() ? cache.IsPageSticky(CacheItem())
-                                                                   : state.IsSticky();
-                return handle.Payload.Page;
-            });
-    }
-
-    const NActors::TSharedData& GetData(const TCacheImpl<TTraits>&, bool&) const&& = delete;
     const NActors::TSharedData& GetData() const&& = delete;
-    const NActors::TSharedData& GetData(const TCacheImpl<TTraits>&) const&& = delete;
 
     Y_FORCE_INLINE NActors::TSharedData BuildSharedData() const noexcept {
         return WithHandle([](const THandle& handle) {
@@ -332,7 +309,7 @@ public:
             return {};
         }
         TCacheImpl<TTraits>& cache = TCacheImpl<TTraits>::Get();
-        return TCachePageRefImpl(cache.Items_.AcquireMorePageRef(Ref_.CacheItem()));
+        return TCachePageRefImpl(cache.Items().AcquireMorePageRef(Ref_.CacheItem()));
     }
 
     Y_FORCE_INLINE TCachePageConstRefImpl<TTraits> Borrow() const& noexcept {
@@ -465,7 +442,7 @@ public:
             return {};
         }
         TCacheImpl<TTraits>& cache = TCacheImpl<TTraits>::Get();
-        return TCacheCollectionRefImpl(cache.Items_.AcquireMoreCollectionRef(Ref_.CacheItem()));
+        return TCacheCollectionRefImpl(cache.Items().AcquireMoreCollectionRef(Ref_.CacheItem()));
     }
 
     Y_FORCE_INLINE TCacheCollectionConstRefImpl<TTraits> Borrow() const& noexcept {
@@ -561,7 +538,7 @@ Y_FORCE_INLINE decltype(auto) TCachePageConstRefImpl<TTraits>::WithHandle(
 {
     Y_DEBUG_ABORT_UNLESS(*this);
     const TCacheItem item = CacheItem_;
-    const THandle& handle = cache.Space_->OwnedHandle(item);
+    const THandle& handle = cache.Space().OwnedHandle(item);
     Y_DEBUG_ABORT_UNLESS([&] {
         const THandleState state =
             THandleState::FromRaw(handle.State.load(std::memory_order_acquire));
@@ -595,7 +572,7 @@ Y_FORCE_INLINE TLogoBlobID TCachePageConstRefImpl<TTraits>::GetCollectionId() co
         TCacheImpl<TTraits>& cache = TCacheImpl<TTraits>::Get();
         const TCacheItem item = TCacheItem::FromRaw(page.Key0.load(std::memory_order_relaxed));
         // The page owner retains its collection's handle and metadata through its page attachment
-        const auto& collection = cache.Space_->OwnedHandle(item);
+        const auto& collection = cache.Space().OwnedHandle(item);
         Y_DEBUG_ABORT_UNLESS([&] {
             const THandleState state =
                 THandleState::FromRaw(collection.State.load(std::memory_order_acquire));
@@ -613,7 +590,7 @@ Y_FORCE_INLINE const TCollection& TCacheCollectionConstRefImpl<TTraits>::GetColl
 {
     Y_DEBUG_ABORT_UNLESS(*this);
     auto& cache = TCacheImpl<TTraits>::Get();
-    const auto& handle = cache.Space_->OwnedHandle(CacheItem_);
+    const auto& handle = cache.Space().OwnedHandle(CacheItem_);
     const auto state = THandleState::FromRaw(handle.State.load(std::memory_order_acquire));
     const auto* collection = handle.Payload.Collection.Value.load();
     Y_DEBUG_ABORT_UNLESS(
@@ -634,7 +611,7 @@ Y_FORCE_INLINE TCollection& TCacheCollectionRefImpl<TTraits>::GetCollection(
     const TCacheImpl<TTraits>& cache) const noexcept
 {
     Y_DEBUG_ABORT_UNLESS(Ref_);
-    const THandle& handle = cache.Space_->OwnedHandle(Ref_.CacheItem());
+    const THandle& handle = cache.Space().OwnedHandle(Ref_.CacheItem());
     Y_DEBUG_ABORT_UNLESS([&] {
         const THandleState state =
             THandleState::FromRaw(handle.State.load(std::memory_order_acquire));
@@ -648,7 +625,7 @@ Y_FORCE_INLINE bool TCacheCollectionRefImpl<TTraits>::IsSoleReference() const no
     Y_DEBUG_ABORT_UNLESS(Ref_);
     auto& cache = TCacheImpl<TTraits>::Get();
     const THandleState state = THandleState::FromRaw(
-        cache.Space_->OwnedHandle(Ref_.CacheItem()).State.load(std::memory_order_acquire));
+        cache.Space().OwnedHandle(Ref_.CacheItem()).State.load(std::memory_order_acquire));
     Y_DEBUG_ABORT_UNLESS(
         Ref_.CacheItem().Matches(state) && state.IsCollectionKind() && state.Refs() != 0);
     return state.Refs() == 1;

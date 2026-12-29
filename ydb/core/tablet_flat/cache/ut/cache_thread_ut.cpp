@@ -401,7 +401,7 @@ Y_UNIT_TEST_SUITE(TCacheThreadTest) {
         TCacheCapacityConfig capacity;
         UNIT_ASSERT(TryCalculateCacheFootprint(5, 4096, 0, 1, capacity));
         auto cache = TCacheImpl<TTestTraits>::Create(
-            TCacheSpace::Create(capacity, capacity, threadHazards), capacity.Limit);
+            capacity, capacity, threadHazards, capacity.Limit);
         UNIT_ASSERT(cache);
         TCacheThreadTestAccess::SetTestCache(*cache);
         Y_DEFER {

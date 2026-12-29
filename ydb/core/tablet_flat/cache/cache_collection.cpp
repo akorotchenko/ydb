@@ -10,7 +10,7 @@ TCacheCollectionConstRef TCollection::Borrow() const& noexcept {
 
 void TCollection::SetSkipBTreeIndexV1Shadow(bool skip) {
     auto& cache = TCache::Get();
-    cache.Collections_.SetSkipBTreeIndexV1Shadow(*this, skip);
+    cache.CollectionOps().SetSkipBTreeIndexV1Shadow(*this, skip);
 }
 
 void TCollection::DrainStickyPages() {

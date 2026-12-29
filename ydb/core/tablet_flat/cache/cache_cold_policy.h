@@ -11,10 +11,6 @@ class TSpaceOperation;
 template <class TTraits>
 class TCacheColdPolicy {
 public:
-    explicit TCacheColdPolicy(TCacheImpl<TTraits>& cache) noexcept
-        : Cache_(cache)
-    {}
-
     // Claims one ticket per membership after the final reference decrement
     void PublishCold(
         TSpaceOperation& spaceOp,
@@ -32,7 +28,13 @@ private:
     Enqueue(TSpaceOperation& spaceOp, const TCacheTierView& tier, TColdCacheItem item) noexcept;
 
 private:
-    TCacheImpl<TTraits>& Cache_;
+    Y_FORCE_INLINE TCacheImpl<TTraits>& Cache() noexcept {
+        return static_cast<TCacheImpl<TTraits>&>(*this);
+    }
+
+    Y_FORCE_INLINE const TCacheImpl<TTraits>& Cache() const noexcept {
+        return static_cast<const TCacheImpl<TTraits>&>(*this);
+    }
 };
 
 } // namespace NKikimr::NSharedCache

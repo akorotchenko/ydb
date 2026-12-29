@@ -941,16 +941,13 @@ Y_UNIT_TEST_SUITE(TCacheTierStorageTest) {
 
     Y_UNIT_TEST(CacheAcceptsPairedLayoutAndRejectsMissingHotTier) {
         const auto capacity = PairedCapacity(6);
-        auto [threads, space] = TCacheThreadTestAccess::MakeSpace(capacity, capacity, 2);
-        UNIT_ASSERT(space);
-        auto cache = TCacheImpl<TTestTraits>::Create(std::move(space), capacity.Limit);
+        TCacheThreadSubSystem threads(2);
+        auto cache = TCacheImpl<TTestTraits>::Create(capacity, capacity, threads, capacity.Limit);
         UNIT_ASSERT(cache);
         auto invalid = capacity;
         invalid.Tiers[ECacheTier::Regular].HotSlots += invalid.Tiers[ECacheTier::InMemory].HotSlots;
         invalid.Tiers[ECacheTier::InMemory].HotSlots = 0;
-        auto [badThreads, badSpace] = TCacheThreadTestAccess::MakeSpace(invalid, invalid, 2);
-        UNIT_ASSERT(badSpace);
-        UNIT_ASSERT(!TCacheImpl<TTestTraits>::Create(std::move(badSpace), invalid.Limit));
+        UNIT_ASSERT(!TCacheImpl<TTestTraits>::Create(invalid, invalid, threads, invalid.Limit));
     }
 
     Y_UNIT_TEST(PairedCapacityRejectsMixedCapacityAndPresenceChanges) {

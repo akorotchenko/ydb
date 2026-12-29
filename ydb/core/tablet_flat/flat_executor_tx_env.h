@@ -25,10 +25,13 @@ namespace NTabletFlatExecutor {
         using TSeat = TCacheSeat;
         using TPageCollection = NSharedCache::TCollection;
 
-        TCachePageAccess(TBackend& cache, TSeat& seat)
-            : Cache(cache)
-            , Seat(seat)
+        explicit TCachePageAccess(TSeat& seat)
+            : Seat(seat)
         {}
+
+        TBackend& Backend() const noexcept {
+            return OpBatch_ ? OpBatch_->Cache() : TBackend::Get();
+        }
 
         static TPageCollection* Locate(const NTable::TPartStore* partStore, NTable::ELargeObj lob, ui64 ref) {
             return CheckedCast<const NTable::TCachePartStore*>(partStore)->Locate(lob, ref);
@@ -37,7 +40,7 @@ namespace NTabletFlatExecutor {
         TPageCollection* GetPageCollection(const NTable::TPartStore* partStore, ui32 slot) {
             const auto& ref =
                 CheckedCast<const NTable::TCachePartStore*>(partStore)->PageCollections.at(slot);
-            return ref ? &ref.GetCollection(Cache) : nullptr;
+            return ref ? &ref.GetCollection(Backend()) : nullptr;
         }
 
         static const TLogoBlobID& GetCollectionId(const TPageCollection* pageCollection) noexcept {
@@ -59,7 +62,7 @@ namespace NTabletFlatExecutor {
             if (OpBatch_) {
                 return false;
             }
-            OpBatch_.emplace(Cache.BeginOpBatch());
+            OpBatch_.emplace(TBackend::Get().BeginOpBatch());
             return true;
         }
 
@@ -85,7 +88,7 @@ namespace NTabletFlatExecutor {
             if (const auto pinned = pinnedPages.find(offset, insertCtx);
                 pinned != pinnedPages.end())
             {
-                return &pinned->second.GetData(Cache);
+                return &Backend().GetData(pinned->second);
             }
 
             typename TEnv::TRequestGroup* group = nullptr;
@@ -121,7 +124,8 @@ namespace NTabletFlatExecutor {
                 const auto status = cacheOp.FindOrInsertPage(
                     *pageCollection, offset, pageHash, resolve, page, fetch, pending);
                 if (status != NSharedCache::ECacheResultStatus::Hit) {
-                    const auto location = pending ? Cache.PendingLocation(pending) : resolve();
+                    const auto location =
+                        pending ? cacheOp.Cache().PendingLocation(pending) : resolve();
                     if (group) {
                         group->Offsets.emplace_direct(offsetCtx, offset);
                     } else {
@@ -154,7 +158,7 @@ namespace NTabletFlatExecutor {
                 pinnedPages.emplace_direct(insertCtx, offset, std::move(sharedBody));
             const auto& page = pinned->second;
             bool sticky;
-            const auto& data = page.GetData(Cache, sticky);
+            const auto& data = Backend().GetData(page, sticky);
 
             env.Stats.NewlyPinnedPages++;
             if (!sticky) {
@@ -164,13 +168,17 @@ namespace NTabletFlatExecutor {
         }
 
     private:
-        TBackend& Cache;
         TSeat& Seat;
         std::optional<TBackend::TOpBatch> OpBatch_;
     };
 
     template <class TPageAccess>
     struct TPageCollectionReadEnvImpl : public ITransactionPages {
+        explicit TPageCollectionReadEnvImpl(typename TPageAccess::TSeat& seat)
+            requires std::is_same_v<TPageAccess, TCachePageAccess>
+            : Cache(seat)
+        {}
+
         TPageCollectionReadEnvImpl(typename TPageAccess::TBackend& cache, typename TPageAccess::TSeat& seat)
             : Cache(cache, seat)
         {}
@@ -382,7 +390,7 @@ namespace NTabletFlatExecutor {
 
     struct TPageCollectionReadEnv : public TPageCollectionReadEnvImpl<TCachePageAccess> {
         TPageCollectionReadEnv(TCacheSeat& seat)
-            : TPageCollectionReadEnvImpl(TCache::Get(), seat)
+            : TPageCollectionReadEnvImpl(seat)
         {}
 
     protected:
