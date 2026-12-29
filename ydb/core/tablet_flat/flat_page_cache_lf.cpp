@@ -321,6 +321,7 @@ public:
                 .WaitPad = std::move(waitPad),
                 .TraceId = std::move(traceId),
             });
+        event->CollectionItem = request.Collection.CacheItem();
         if (event->WaitPad && event->WaitPad.Get() == request.PreparedPad) {
             event->PreparedLocations = request.PreparedLocations;
             event->Pages.clear();

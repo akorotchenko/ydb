@@ -225,6 +225,7 @@ struct TEvRequest : public TEventLocal<TEvRequest, EvRequest> {
 
     const EPriority Priority;
     TIntrusiveConstPtr<NPageCollection::IPageCollection> PageCollection;
+    TCollectionCacheItem CollectionItem{};
     TVector<TPageLocation> Pages;
     // Immutable request suffix owned by WaitPad
     TArrayRef<const TPageLocation> PreparedLocations;

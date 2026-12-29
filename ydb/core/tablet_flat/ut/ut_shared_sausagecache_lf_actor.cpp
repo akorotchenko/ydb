@@ -4155,10 +4155,14 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
         const auto& descriptor = sharedCache.Collection1;
         sharedCache.Attach(sharedCache.Sender1, descriptor);
         auto collection = NTable::NTest::AdmitCollection(TCache::Get(), descriptor);
+        sharedCache.Attach(sharedCache.Sender1, sharedCache.Collection2);
+        auto other = NTable::NTest::AdmitCollection(TCache::Get(), sharedCache.Collection2);
         const auto request = [&](const TVector<TPageLocation>& locations, EPriority priority) {
             const ui64 cookie = ++sharedCache.RequestId;
             auto* msg =
                 new TEvRequest(priority, descriptor, TVector<TPageLocation>{}, cookie);
+            // A valid item for another label must fall back to the requested collection.
+            msg->CollectionItem = other.CacheItem();
             for (const auto& location : locations) {
                 TCacheItemRef pending;
                 TPageFetch fetch;
@@ -4178,6 +4182,7 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
             sharedCache.CheckResults(std::move(expected));
         };
         request({ _P(0) }, EPriority::Fast);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PageCollectionOwners->Val(), 2);
         // A raw request probes the resident page during actor admission.
         sharedCache.Request(sharedCache.Sender1, descriptor, { _P(0) });
         sharedCache.CheckResults({ TFetch{ sharedCache.RequestId, descriptor, { _P(0) } } });

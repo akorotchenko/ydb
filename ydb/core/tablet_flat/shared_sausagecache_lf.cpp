@@ -74,8 +74,8 @@ struct TRequest {
     ui64 EventCookie = 0;
     ui64 Cookie = 0;
     TIntrusivePtr<TPageRequestCompletion> Completion;
+    TCollectionCacheItem TrackedCollection{};
     bool Cancelled = false;
-    bool CollectionTracked = false;
     NBlockIO::EPriority Priority{};
     bool ReadAhead = false;
     bool HasAdmittedPages = false;
@@ -855,10 +855,14 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
 
     TCollection* TryAttachCollection(
         const TIntrusiveConstPtr<NPageCollection::IPageCollection>& pageCollection,
-        const TActorId& owner)
+        const TActorId& owner,
+        TCollectionCacheItem hint = {})
     {
         TCacheCollectionRef ref;
-        auto* admitted = TryEnsureCollection(pageCollection, ref);
+        auto* admitted = hint ? GetTrackedCollection(hint, pageCollection->Label()) : nullptr;
+        if (!admitted) {
+            admitted = TryEnsureCollection(pageCollection, ref);
+        }
         if (!admitted) {
             return nullptr;
         }
@@ -1128,7 +1132,7 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
         auto [requestIt, inserted] = Requests.emplace(
             completionId, TRequest{ id, sender, eventCookie, msg.Cookie, completion });
         Y_ENSURE(inserted);
-        requestIt->second.CollectionTracked = bool(owner);
+        requestIt->second.TrackedCollection = owner ? owner->CacheItem : TCollectionCacheItem{};
         if (const auto& pad = completion->WaitPad(); pad && pad->PostponedForResources) {
             Requests.at(completionId).Cancelled = true;
             completion->PostponeForResources();
@@ -1345,7 +1349,7 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
                 return nullptr;
             }
             admission.CollectionItem = owner->CacheItem;
-            Requests.at(admission.Completion->CompletionId()).CollectionTracked = true;
+            Requests.at(admission.Completion->CompletionId()).TrackedCollection = owner->CacheItem;
             ++owner->GetActorState()->PendingRequests;
             RecordPendingInMemoryPages(*owner, admission.Completion->Locations());
         }
@@ -1822,7 +1826,7 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
                 return page.Type == NTable::NPage::EPage::Globs;
             });
         } else {
-            collection = TryAttachCollection(msg->PageCollection, ev->Sender);
+            collection = TryAttachCollection(msg->PageCollection, ev->Sender, msg->CollectionItem);
         }
         if (collection) {
             RecordPendingInMemoryPages(*collection, msg->Locations());
@@ -1897,9 +1901,9 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
         auto requestIt = Requests.find(completionId);
         Y_ENSURE(requestIt != Requests.end());
         const TLogoBlobID collectionId = requestIt->second.CollectionId;
-        const bool collectionTracked = requestIt->second.CollectionTracked;
+        const auto tracked = requestIt->second.TrackedCollection;
         Requests.erase(requestIt);
-        if (auto* collection = collectionTracked ? FindTrackedCollection(collectionId) : nullptr) {
+        if (auto* collection = tracked ? GetTrackedCollection(tracked, collectionId) : nullptr) {
             Y_ENSURE(collection->GetActorState()->PendingRequests != 0);
             --collection->GetActorState()->PendingRequests;
             TryDropExpiredCollection(*collection);

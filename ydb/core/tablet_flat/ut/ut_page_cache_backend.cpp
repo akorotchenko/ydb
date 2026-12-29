@@ -341,6 +341,7 @@ Y_UNIT_TEST_SUITE_F(TLFPageCacheBackend, ::NKikimr::NTable::NTest::TTableCacheTe
                 ++sent;
                 UNIT_ASSERT(!regular.IsSoleReference());
                 const auto& request = *CheckedCast<NSharedCache::TEvRequest*>(event.Get());
+                UNIT_ASSERT(request.CollectionItem == regular.CacheItem());
                 UNIT_ASSERT(request.PageCollection.Get() == regular->PageCollection().Get());
                 UNIT_ASSERT(request.Pages.empty());
                 UNIT_ASSERT(request.Fetches.data() == fetches);
