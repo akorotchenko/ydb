@@ -4,10 +4,13 @@
 #include "cache_thread.h"
 #include "cache_tier.h"
 
+#include <util/generic/function_ref.h>
+
 #include <array>
 
 namespace NActors {
 
+struct TActivationContext;
 class TActorSystem;
 
 }
@@ -98,9 +101,18 @@ struct TProdTraits {
         const noexcept;
     void NotifyCollectionReady(const TLogoBlobID& collectionId, TCollectionCacheItem cacheItem)
         const noexcept;
+
+    struct TInMemoryEvictionSink {
+        NActors::TActivationContext* Activation;
+        NActors::TActorSystem* ActorSystem;
+        TActorId Actor;
+        TFunctionRef<void(TCollection&, ui64, const NTable::NPage::TPageLocation&)> Queue;
+    };
+
+    static inline thread_local constinit const TInMemoryEvictionSink* LocalEvictions = nullptr;
+
     void NotifyInMemoryPageEviction(
-        const TLogoBlobID& collectionId,
-        TCollectionCacheItem cacheItem,
+        TCollection& owner,
         ui64 generation,
         NTable::NPage::TPageLocation location) const noexcept;
 
@@ -115,8 +127,7 @@ struct TTestTraits {
     void Invoke(ECacheHookPoint point, TCacheItem cacheItem) const noexcept;
 
     void NotifyInMemoryPageEviction(
-        const TLogoBlobID&,
-        TCollectionCacheItem,
+        TCollection&,
         ui64,
         NTable::NPage::TPageLocation) const noexcept
     {}

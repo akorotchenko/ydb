@@ -453,7 +453,7 @@ void TCacheEviction<TTraits>::FinishErase(
         && owner->IsInMemoryEligiblePage(handle.Metadata.Type))
     {
         Cache_.NotifyInMemoryPageEviction(
-            owner->Id(), owner->CacheItem, owner->InMemoryGeneration(),
+            *owner, owner->InMemoryGeneration(),
             NTable::NPage::TPageLocation(
                 NTable::NPage::TPageOffset::FromRaw(key.Word(1)), handle.Payload.Page.size(),
                 handle.Metadata.Type, handle.Metadata.Crc32));

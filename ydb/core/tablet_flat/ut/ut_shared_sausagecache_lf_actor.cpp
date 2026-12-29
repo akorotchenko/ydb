@@ -7781,6 +7781,10 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
         sharedCache.CheckResults({});
         UNIT_ASSERT_VALUES_EQUAL(
             sharedCache.Counters->ActiveInMemoryBytes->Val(), 6 * PAGE_TOTAL_SIZE);
+        ui32 evictionEvents = 0;
+        auto observer = sharedCache.Runtime.AddObserver<TEvInMemoryPageEvicted>([&](auto&) {
+            ++evictionEvents;
+        });
         sharedCache.SetLimit(0);
         for (ui32 pass = 0; pass < 400
              && sharedCache.Counters->ActivePages->Val() + sharedCache.Counters->PassivePages->Val()
@@ -7800,6 +7804,28 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
         sharedCache.CheckFetches({});
         UNIT_ASSERT_VALUES_EQUAL(
             sharedCache.Counters->ActiveInMemoryBytes->Val(), 4 * PAGE_TOTAL_SIZE);
+
+        UNIT_ASSERT_VALUES_EQUAL(evictionEvents, 0);
+
+        // A caller outside the actor must still use the asynchronous eviction route
+        auto& cache = TCache::Get();
+        TCacheCollectionRef collection;
+        UNIT_ASSERT(
+            cache.Find(sharedCache.Collection1->Label(), collection) == ECacheResultStatus::Hit);
+        {
+            auto op = cache.BeginOperation();
+            NSharedCache::NDetail::TFoundItem found;
+            UNIT_ASSERT(
+                op.FindPage(collection.CacheItem(), static_cast<ui64>(_P(0).Offset), found)
+                == ECacheResultStatus::Hit);
+            UNIT_ASSERT(op.Eviction().EvictFromHot(found.Item.Index()));
+            UNIT_ASSERT(op.Eviction().ReclaimCold(ECacheTier::InMemory));
+        }
+        sharedCache.CheckFetches({ TFetch{ 10, sharedCache.Collection1, { _P(0) } } });
+        observer.Remove();
+        UNIT_ASSERT_VALUES_EQUAL(evictionEvents, 1);
+        sharedCache.Provide(sharedCache.Collection1, { _P(0) });
+        sharedCache.CheckResults({});
     }
 
     Y_UNIT_TEST(InMemory_ReloadPagesLimitedInFly) {

@@ -4,6 +4,7 @@
 
 #include <ydb/core/base/appdata_fwd.h>
 
+#include <ydb/library/actors/core/actor.h>
 #include <ydb/library/actors/core/actorsystem.h>
 
 #include <util/generic/cast.h>
@@ -70,16 +71,22 @@ TCacheAccounting GetCacheAccounting() noexcept {
 }
 
 void TProdTraits::NotifyInMemoryPageEviction(
-    const TLogoBlobID& collectionId,
-    TCollectionCacheItem cacheItem,
+    TCollection& owner,
     ui64 generation,
     NTable::NPage::TPageLocation location) const noexcept
 {
+    if (const auto* sink = LocalEvictions; sink && sink->Activation == NActors::TlsActivationContext
+        && sink->ActorSystem == NotificationActorSystem && sink->Actor == NotificationActor)
+    {
+        sink->Queue(owner, generation, location);
+        return;
+    }
     if (NotificationActorSystem && NotificationActor) {
         NotificationActorSystem->Send(
             NotificationActor,
-            new TEvInMemoryPageEvicted(collectionId, cacheItem, generation, std::move(location)), 0,
-            0);
+            new TEvInMemoryPageEvicted(
+                owner.Id(), owner.CacheItem, generation, std::move(location)),
+            0, 0);
     }
 }
 

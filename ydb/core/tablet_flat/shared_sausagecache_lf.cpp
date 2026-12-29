@@ -1920,15 +1920,23 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
         }
     }
 
+    bool QueueEvictedInMemoryPage(
+        TCollection& collection,
+        ui64 generation,
+        const TPageLocation& location) {
+        const auto* state = collection.GetActorState();
+        return state
+            && state->InMemoryOwners
+            && collection.GetCacheMode() == ECacheMode::TryKeepInMemory
+            && collection.InMemoryGeneration() == generation
+            && collection.IsInMemoryEligiblePage(location.Type)
+            && PendingInMemoryPages[collection.Id()].emplace(location).second;
+    }
+
     void Handle(NSharedCache::TEvInMemoryPageEvicted::TPtr& ev, const TActorContext&) {
         const auto* msg = ev->Get();
-        if (auto* collection = GetTrackedCollection(msg->CacheItem, msg->CollectionId); collection
-            && (collection->GetCacheMode() == ECacheMode::TryKeepInMemory)
-            && collection->GetActorState()->InMemoryOwners
-            && collection->InMemoryGeneration() == msg->Generation
-            && collection->IsInMemoryEligiblePage(msg->Location.Type))
-        {
-            PendingInMemoryPages[msg->CollectionId].emplace(msg->Location);
+        if (auto* collection = GetTrackedCollection(msg->CacheItem, msg->CollectionId)) {
+            QueueEvictedInMemoryPage(*collection, msg->Generation, msg->Location);
         }
     }
 
@@ -2793,7 +2801,7 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
             auto& pagesToLoad = it->second;
 
             if (!(collection->GetCacheMode() == ECacheMode::TryKeepInMemory)) {
-                PendingInMemoryPages.erase(it);
+                PendingInMemoryPages.erase(collectionId);
                 continue;
             }
 
@@ -2825,12 +2833,13 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
                         TOperationItemRef<TProdTraits> page(cacheOp.SpaceOperation());
                         status = cacheOp.FindForPreload(
                             collection->CacheItem, static_cast<ui64>(location.Offset), page.Get());
-                    }
-                    if (status == ECacheResultStatus::Hit) {
-                        locationIt = pagesToLoad.erase(locationIt);
-                        Walks.IndexPagesChanged(collectionId);
-                        ScheduleWalkContinuation();
-                        continue;
+                        if (status == ECacheResultStatus::Hit) {
+                            // Dropping the last cold reference can immediately requeue this location
+                            locationIt = pagesToLoad.erase(locationIt);
+                            Walks.IndexPagesChanged(collectionId);
+                            ScheduleWalkContinuation();
+                            continue;
+                        }
                     }
                     if (status == ECacheResultStatus::Pending
                         || IsInMemoryPreloadInFlight(*collection, location.Offset))
@@ -2913,7 +2922,7 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
                 break;
             }
 
-            PendingInMemoryPages.erase(it);
+            PendingInMemoryPages.erase(collectionId);
             continue;
         }
         return growthBytes;
@@ -3010,6 +3019,24 @@ public:
             DeferredEvents.emplace_back(ev.Release());
             return;
         }
+        bool queuedEviction = false;
+        const auto enqueue = [&](TCollection& collection, ui64 generation,
+                                 const TPageLocation& location) {
+            queuedEviction |= QueueEvictedInMemoryPage(collection, generation, location);
+        };
+        const TProdTraits::TInMemoryEvictionSink sink{
+            TlsActivationContext,
+            TActivationContext::ActorSystem(),
+            SelfId(),
+            enqueue,
+        };
+        const auto* previous = std::exchange(
+            TProdTraits::LocalEvictions,
+            ev->GetTypeRewrite() == TEvents::TSystem::PoisonPill ? nullptr : &sink);
+        Y_DEFER {
+            TProdTraits::LocalEvictions = previous;
+        };
+
         switch (ev->GetTypeRewrite()) {
             HFunc(NSharedCache::TEvCacheReadyRequest, Handle);
             HFunc(NSharedCache::TEvCollectionRequest, Handle);
@@ -3052,6 +3079,8 @@ public:
             Walks.Advance();
         }
         DoGC();
+        // Earlier evictions are visible to this pass; later ones may need a fresh budget snapshot
+        queuedEviction = false;
         bool needsInMemoryCredit = false;
         const ui64 inMemoryGrowthBytes = TryLoadInMemoryCollections(needsInMemoryCredit);
         const auto inMemoryGrowth = std::pair{ inMemoryGrowthBytes, needsInMemoryCredit };
@@ -3081,6 +3110,9 @@ public:
         }
         if (Walks.HasActiveWalks()) {
             Walks.FinishReady();
+        }
+        if (queuedEviction) {
+            ScheduleLimitMaintenance();
         }
     }
 
