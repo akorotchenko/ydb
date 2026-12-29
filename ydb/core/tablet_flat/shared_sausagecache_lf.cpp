@@ -1190,38 +1190,29 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
     void AdoptAdmittedPages(TEvRequest& msg, TRequest& request, TCollection& owner, ui32 fallback) {
         const auto& locations = request.Completion->Locations();
         ui32 index = fallback;
-        ui64 bytes = 0;
-        auto bind = [&] {
-            bytes += locations[index].Size;
-            return index++;
-        };
         auto* first = !msg.Fetches.empty()
                 && !msg.Pending
                 && !request.ReadAhead
                 && request.Priority == NBlockIO::EPriority::Fast
             ? &request.Completion->Slot(fallback)
             : nullptr;
-        // A promotion splits the batch and clears first. Split batches and queued retries
-        // must size their own pages again before reserving.
         TFetchBatchSize measured;
         TVector<TPageFetch> readAhead;
         for (auto& fetch : msg.Fetches) {
             // A read-ahead waiter can subscribe before the owner reaches the actor's queues.
             bool promoted = false;
-            if (first ? fetch.MeasureAndCheckWaiters(*Cache, measured) : fetch.HasActiveWaiters()) {
-                fetch.ForEachActiveWaiter([&](const TPageFetchWaiter& waiter) {
-                    const auto* subscriber = dynamic_cast<const TRequestPageWaiter*>(&waiter);
-                    if (subscriber) {
-                        auto it = Requests.find(subscriber->GetCompletion().CompletionId());
-                        promoted |= it != Requests.end() && it->second.ReadAhead;
-                    }
-                });
-            }
+            fetch.MeasureAndVisitWaiters(*Cache, measured, [&](const TPageFetchWaiter& waiter) {
+                const auto* subscriber = dynamic_cast<const TRequestPageWaiter*>(&waiter);
+                if (subscriber) {
+                    auto it = Requests.find(subscriber->GetCompletion().CompletionId());
+                    promoted |= it != Requests.end() && it->second.ReadAhead;
+                }
+            });
             if (first && promoted) {
                 TPageFetchBatch::AdoptRange({ msg.Fetches.data(), index - fallback }, first);
                 first = nullptr;
             }
-            const auto pageIndex = bind();
+            const auto pageIndex = index++;
             if (!first) {
                 fetch.Adopt(request.Completion->Slot(pageIndex));
             }
@@ -1229,18 +1220,23 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
                 readAhead.push_back(std::move(fetch));
             }
         }
+        // Splitting the batch, adding promoted pages or retrying requires a fresh measurement.
+        bool intact = readAhead.empty();
         if (readAhead) {
             EraseIf(msg.Fetches, [](const auto& fetch) {
                 return !fetch;
             });
         }
         const bool promote = request.ReadAhead || !QueueForPriority(request.Priority);
+        ui64 bytes = measured.PayloadBytes;
         for (auto& pending : msg.Pending) {
             const auto offset = locations[index].Offset;
+            bytes += locations[index].Size;
             Cache->SubscribePending(
-                std::move(pending), new TRequestPageWaiter(request.Completion, bind()));
+                std::move(pending), new TRequestPageWaiter(request.Completion, index++));
             if (promote) {
                 if (auto queued = TakeQueuedPage(request.CollectionId, offset)) {
+                    intact = false;
                     msg.Fetches.push_back(std::move(queued));
                 }
             }
@@ -1269,7 +1265,7 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
             QueueFetch(
                 std::move(msg.Fetches), request.Priority, request.Sender,
                 NWilson::TTraceId(msg.TraceId), request.Completion, request.ReadAhead, first,
-                first ? &measured : nullptr);
+                intact ? &measured : nullptr);
         }
     }
 
@@ -1802,7 +1798,7 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
         } else if (msg->Fetches || msg->Pending) {
             msg->Pages.reserve(msg->Pages.size() + msg->Fetches.size() + msg->Pending.size());
             for (const auto& fetch : msg->Fetches) {
-                msg->Pages.push_back(fetch.Location());
+                msg->Pages.push_back(fetch.Location(*Cache));
             }
             for (const auto& pending : msg->Pending) {
                 msg->Pages.push_back(Cache->PendingLocation(pending));

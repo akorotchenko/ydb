@@ -274,14 +274,17 @@ public:
 
         auto requests = pages.ObtainToLoad();
         for (auto& [collectionId, request] : requests) {
-            NSharedCache::TCache::Get().Find(collectionId, request.Collection);
+            auto& cache = NSharedCache::TCache::Get();
+            cache.Find(collectionId, request.Collection);
             Y_ENSURE(request.Collection, "Trying to get unknown page collection " << collectionId);
             auto& locations = waitPad.WorkingSetPages[collectionId];
             const size_t prefix = locations.size();
             locations.reserve(prefix + request.PageCount());
+            const bool sticky =
+                request.Collection->GetCacheMode() == NTable::NPage::ECacheMode::Sticky;
             const auto account = [&](const auto& location) {
                 locations.push_back(location);
-                if (request.Collection->GetCacheMode() != NTable::NPage::ECacheMode::Sticky) {
+                if (!sticky) {
                     waitPad.WorkingSetBytes += location.Size + NActors::TSharedData::OverheadSize;
                 }
             };
@@ -289,10 +292,10 @@ public:
                 account(location);
             }
             for (const auto& fetch : request.Fetches) {
-                account(fetch.Location());
+                account(fetch.Location(cache));
             }
             for (const auto& pending : request.Pending) {
-                account(NSharedCache::TCache::Get().PendingLocation(pending));
+                account(cache.PendingLocation(pending));
             }
             request.PreparedPad = &waitPad;
             request.PreparedLocations = MakeConstArrayRef(locations).Slice(prefix);

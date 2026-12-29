@@ -255,13 +255,14 @@ public:
         return true;
     }
 
-    Y_FORCE_INLINE bool MeasureAndCheckWaiters(
+    Y_FORCE_INLINE void MeasureAndVisitWaiters(
         const TCacheImpl<TTraits>& cache,
-        TFetchBatchSize& total) const noexcept
+        TFetchBatchSize& total,
+        TFunctionRef<void(const TPageFetchWaiter&)> visitor) const noexcept
     {
         const auto& handle = cache.Space_->OwnedHandle(Page_.CacheItem());
         const auto* fetch = AddPendingSize(handle, total);
-        return (Primary_ && Primary_->IsActive()) || (fetch && fetch->HasActiveWaiters());
+        VisitActiveWaiters(fetch, visitor);
     }
 
     Y_FORCE_INLINE bool HasActiveWaiters() const noexcept {
@@ -275,12 +276,7 @@ public:
     Y_FORCE_INLINE void ForEachActiveWaiter(
         TFunctionRef<void(const TPageFetchWaiter&)> visitor) const noexcept
     {
-        if (Primary_ && Primary_->IsActive()) {
-            Primary_->Visit(visitor);
-        }
-        if (const auto* fetch = State()) {
-            fetch->ForEachActiveWaiter(visitor);
-        }
+        VisitActiveWaiters(State(), visitor);
     }
 
     Y_FORCE_INLINE std::optional<ui64> ReservedSize() const noexcept;
@@ -311,6 +307,18 @@ private:
     explicit TPageFetchImpl(TPageCacheItem page) noexcept
         : Page_(page)
     {}
+
+    Y_FORCE_INLINE void VisitActiveWaiters(
+        const TPageFetchState* fetch,
+        TFunctionRef<void(const TPageFetchWaiter&)> visitor) const noexcept
+    {
+        if (Primary_ && Primary_->IsActive()) {
+            Primary_->Visit(visitor);
+        }
+        if (fetch) {
+            fetch->ForEachActiveWaiter(visitor);
+        }
+    }
 
     Y_FORCE_INLINE const TPageFetchState* AddPendingSize(
         const THandle& handle,

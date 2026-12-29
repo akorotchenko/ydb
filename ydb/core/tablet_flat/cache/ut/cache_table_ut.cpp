@@ -7328,9 +7328,13 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         UNIT_ASSERT_VALUES_EQUAL(cache.ReservedBytes(), 2 * bytes);
         UNIT_ASSERT_VALUES_EQUAL(cache.ReservedPages(), 2);
         TFetchBatchSize measured;
+        ui32 visited = 0;
         for (const auto& page : pages) {
-            UNIT_ASSERT(page.MeasureAndCheckWaiters(cache, measured));
+            page.MeasureAndVisitWaiters(cache, measured, [&](const TPageFetchWaiter&) {
+                ++visited;
+            });
         }
+        UNIT_ASSERT_VALUES_EQUAL(visited, pages.size());
         UNIT_ASSERT_VALUES_EQUAL(measured.Waiting, 1);
         UNIT_ASSERT_VALUES_EQUAL(measured.ReservationBytes, bytes);
         UNIT_ASSERT_VALUES_EQUAL(measured.PayloadBytes, 3 * 4096);
