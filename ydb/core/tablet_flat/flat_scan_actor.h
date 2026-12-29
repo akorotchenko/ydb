@@ -33,6 +33,9 @@ namespace NKikimr {
 namespace NTabletFlatExecutor {
 namespace NOps {
 
+    using NBlockIO::EPriority;
+    using NSharedCache::MakeSharedPageCacheId;
+
     class TDriver final
             : public NActors::TActorWithExceptionHandler<::NActors::TActor<TDriver>>
             , private NTable::TFeed

@@ -78,7 +78,7 @@ public:
     void NotifyChanged(bool changed) const {
         if (changed && System_) {
             System_->Send(new NActors::IEventHandle(
-                MakeSharedPageCacheId(), ReplyTo_,
+                NSharedCache::MakeSharedPageCacheId(), ReplyTo_,
                 new NSharedCache::TEvCollectionRequestUpdate(WorkingSet)));
         }
     }

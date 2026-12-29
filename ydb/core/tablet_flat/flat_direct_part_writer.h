@@ -259,7 +259,7 @@ namespace NTabletFlatExecutor {
                 Y_ENSURE(res.PageCollections, "Direct write produced a part without page collections");
 
                 auto environment = PageCache.AddWrittenPages(res.PageCollections, [&ctx](THolder<IEventBase> event) {
-                    ctx.Send(MakeSharedPageCacheId(), event.Release());
+                    ctx.Send(NSharedCache::MakeSharedPageCacheId(), event.Release());
                 });
 
                 TVector<NTable::TPageCollectionComponents> comps(res.PageCollections.size());

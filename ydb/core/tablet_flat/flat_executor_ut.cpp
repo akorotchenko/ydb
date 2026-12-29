@@ -6,6 +6,8 @@
 #include "util_fmt_abort.h"
 #include "shared_cache_counters.h"
 #include "shared_cache_events.h"
+#include "shared_cache_events_lf.h"
+#include "shared_sausagecache.h"
 #include <ydb/core/base/counters.h>
 #include <ydb/core/cms/console/console.h>
 #include <ydb/core/protos/feature_flags.pb.h>
@@ -16,6 +18,10 @@
 
 namespace NKikimr {
 namespace NTabletFlatExecutor {
+
+    using NSharedCache::EWakeupTag;
+    using NSharedCache::MakeSharedPageCacheId;
+    using NSharedCache::TCacheCounters;
 
     struct TRowsModel {
         enum : ui32  {

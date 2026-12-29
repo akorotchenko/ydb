@@ -88,7 +88,7 @@ namespace NWriter {
         }
 
     private:
-        TPageLocation Write(TSharedData page, EPage type, ui32 group) override
+        NTable::NPage::TPageLocation Write(TSharedData page, EPage type, ui32 group) override
         {
             return Blocks.at(group)->Write(std::move(page), type);
         }

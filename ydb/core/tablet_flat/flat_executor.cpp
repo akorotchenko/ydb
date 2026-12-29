@@ -63,6 +63,7 @@
 namespace NKikimr {
 namespace NTabletFlatExecutor {
 
+using NSharedCache::MakeSharedPageCacheId;
 
 LWTRACE_USING(TABLET_FLAT_PROVIDER)
 

@@ -1009,7 +1009,7 @@ namespace NTabletFlatExecutor {
             for (auto &result : Results) {
                 Y_ENSURE(result.PageCollections, "Compaction produced a part without page collections");
                 auto environment = PageCache.AddWrittenPages(result.PageCollections, [this](THolder<IEventBase> event) {
-                    Send(MakeSharedPageCacheId(), event.Release());
+                    Send(NSharedCache::MakeSharedPageCacheId(), event.Release());
                 });
 
                 TVector<NTable::TPageCollectionComponents> comps(result.PageCollections.size());

@@ -11,6 +11,7 @@
 #include <ydb/core/tablet_flat/flat_part_store_cache.h>
 #include <ydb/core/tablet_flat/flat_part_store.h>
 #include <ydb/core/tablet_flat/shared_cache_events.h>
+#include <ydb/core/tablet_flat/shared_cache_events_lf.h>
 #include "ydb/core/tablet_flat/shared_sausagecache.h"
 #include <ydb/core/protos/datashard_config.pb.h>
 
