@@ -4144,6 +4144,14 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
             sharedCache.CheckResults(std::move(expected));
         };
         request({ _P(0) }, EPriority::Fast);
+        // A raw request probes the resident page during actor admission.
+        sharedCache.Request(sharedCache.Sender1, descriptor, { _P(0) });
+        sharedCache.CheckResults({ TFetch{ sharedCache.RequestId, descriptor, { _P(0) } } });
+        sharedCache.CheckFetches({});
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->CacheHitPages->Val(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PendingRequests->Val(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->SucceedRequests->Val(), 2);
+
         request({ _P(1), _P(2) }, EPriority::Fast);
         request({ _P(3) }, EPriority::Bulk);
         request({ _P(4) }, EPriority::Bkgr);
@@ -4151,7 +4159,7 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
         observer.Remove();
         UNIT_ASSERT_VALUES_EQUAL(answers, 0);
         UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PendingRequests->Val(), 0);
-        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->SucceedRequests->Val(), 6);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->SucceedRequests->Val(), 7);
     }
 
     Y_UNIT_TEST(Request_Basics) {

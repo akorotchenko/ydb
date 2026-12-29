@@ -2567,45 +2567,33 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
             && data.Pages.size() == pages.size();
         bool failed = false;
         ui32 published = 0;
-        bool wake = false;
-        TStackVec<ui64, 4> answered;
         {
-            // Waiters may finish here too. Retire requests only after the operation and queue updates
-            auto* local =
-                TProdTraits::GetLocalNotifications(TActivationContext::ActorSystem(), SelfId());
-            auto* previous = local ? std::exchange(local->Answered, &answered) : nullptr;
-            Y_DEFER {
-                if (local) {
-                    local->Answered = previous;
-                }
-            };
-            {
-                auto cacheOp = Cache->BeginOperation();
-                for (ui32 index = 0; index < pages.size(); ++index) {
-                    const auto& page = pages[index];
-                    if (valid) {
-                        const auto location = page.Location(*Cache);
-                        if (data.Pages[index].Offset == location.Offset
-                            && data.Pages[index].Data.size() == location.Size)
+            auto cacheOp = Cache->BeginOperation();
+            for (ui32 index = 0; index < pages.size(); ++index) {
+                const auto& page = pages[index];
+                if (valid) {
+                    const auto location = page.Location(*Cache);
+                    if (data.Pages[index].Offset == location.Offset
+                        && data.Pages[index].Data.size() == location.Size)
+                    {
+                        if (!pages.MakeReady(
+                                cacheOp, index, std::move(data.Pages[index].Data),
+                                &data.PendingBuffers, &published))
                         {
-                            if (!pages.MakeReady(
-                                    cacheOp, index, std::move(data.Pages[index].Data),
-                                    &data.PendingBuffers, &published)) {
-                                failed = true;
-                            }
-                            continue;
+                            failed = true;
                         }
+                        continue;
                     }
-                    failed = true;
-                    pages.FailReady(cacheOp, index);
                 }
-                // Publish all ready pages to future probes and wake waiters armed during the loop
-                if (published) {
-                    wake = Cache->ClaimResourceWake();
-                }
+                failed = true;
+                pages.FailReady(cacheOp, index);
             }
-            pages.FinishBatch(published);
+            // Publish all ready pages to future probes and wake waiters armed during the loop
+            if (published) {
+                TProdTraits::LocalNotifications->ResourceWake = Cache->ClaimResourceWake();
+            }
         }
+        pages.FinishBatch(published);
         if (failed) {
             PruneQueues();
         }
@@ -2619,15 +2607,6 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
             RequestFromQueue(ScanRequests);
         }
 
-        for (ui64 completionId : answered) {
-            OnRequestAnswered(completionId, NKikimrProto::OK);
-        }
-        if (wake) {
-            StalledInMemoryGrowth = {};
-        }
-        if (!answered.empty() || wake) {
-            RetryResourceWaits();
-        }
         ActualizeCacheSizeLimit();
     }
 
@@ -3029,6 +3008,7 @@ public:
             DeferredEvents.emplace_back(ev.Release());
             return;
         }
+        TStackVec<ui64, 4> answered;
         bool queuedEviction = false;
         const auto enqueue = [&](TCollection& collection, ui64 generation,
                                  const TPageLocation& location) {
@@ -3039,6 +3019,7 @@ public:
             TActivationContext::ActorSystem(),
             SelfId(),
             enqueue,
+            &answered,
         };
         auto* previous = std::exchange(
             TProdTraits::LocalNotifications,
@@ -3080,6 +3061,19 @@ public:
                 CollectionLoads->Ready(ev->Get<TEvCollectionReady>()->CollectionId);
                 RetryResourceWaits();
                 break;
+        }
+
+        // A hit can complete during admission while Requests or a queue is being traversed.
+        // Fall back to events during cleanup so reentry cannot extend the list we are draining.
+        sink.Answered = nullptr;
+        for (ui64 completionId : answered) {
+            OnRequestAnswered(completionId, NKikimrProto::OK);
+        }
+        if (sink.ResourceWake) {
+            StalledInMemoryGrowth = {};
+        }
+        if (!answered.empty() || sink.ResourceWake) {
+            RetryResourceWaits();
         }
 
         // Advance is a no-op without new work; FinishReady only checks runs whose state changed.

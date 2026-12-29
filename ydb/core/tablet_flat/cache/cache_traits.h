@@ -110,6 +110,7 @@ struct TProdTraits {
         TActorId Actor;
         TFunctionRef<void(TCollection&, ui64, const NTable::NPage::TPageLocation&)> Queue;
         TStackVec<ui64, 4>* Answered = nullptr;
+        bool ResourceWake = false;
     };
 
     static inline thread_local constinit TLocalNotifications* LocalNotifications = nullptr;
