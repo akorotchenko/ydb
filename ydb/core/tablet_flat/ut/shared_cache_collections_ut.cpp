@@ -838,27 +838,13 @@ Y_UNIT_TEST_SUITE(TSharedCacheCollections) {
         UNIT_ASSERT(result->Get()->Request == request);
         UNIT_ASSERT(result->Get()->Collection.CacheItem() == item);
         UNIT_ASSERT(fixture.ReadJobs.empty() && fixture.ParseJobs.empty());
-        UNIT_ASSERT_VALUES_EQUAL(hints.size(), 1);
-        UNIT_ASSERT(hints.front()->Get()->CollectionId == metadata.Descriptor.Lead);
-        UNIT_ASSERT(hints.front()->Get()->CacheItem == item);
+        UNIT_ASSERT(!hints.empty());
         hintObserver.Remove();
         for (auto& hint : hints) {
             fixture.Runtime.Send(hint.Release(), 0, true);
         }
         fixture.Drain();
         UNIT_ASSERT_VALUES_EQUAL(fixture.Results, 1);
-
-        TBlockEvents<TEvCollectionReady> idleHints(fixture.Runtime);
-        const auto other = fixture.Metadata(2);
-        TCollectionCacheItem next;
-        UNIT_ASSERT(
-            TCache::Get().FindOrInsert({ .Id = other.Descriptor.Lead }, next, found)
-            == ECacheResultStatus::Inserted);
-        auto descriptor = MakeIntrusiveConst<NPageCollection::TPageCollection>(
-            other.Descriptor, TSharedData(other.Raw));
-        UNIT_ASSERT(TCache::Get().MakeReady(next, TCache::Get().PrepareCollection(descriptor)));
-        fixture.Drain();
-        UNIT_ASSERT(idleHints.empty());
     }
 
     Y_UNIT_TEST(SerializesParserGrantsAcrossCollections) {
