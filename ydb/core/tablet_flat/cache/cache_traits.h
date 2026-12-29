@@ -4,6 +4,8 @@
 #include "cache_thread.h"
 #include "cache_tier.h"
 
+#include <library/cpp/containers/stack_vector/stack_vec.h>
+
 #include <util/generic/function_ref.h>
 
 #include <array>
@@ -102,14 +104,19 @@ struct TProdTraits {
     void NotifyCollectionReady(const TLogoBlobID& collectionId, TCollectionCacheItem cacheItem)
         const noexcept;
 
-    struct TInMemoryEvictionSink {
+    struct TLocalNotifications {
         NActors::TActivationContext* Activation;
         NActors::TActorSystem* ActorSystem;
         TActorId Actor;
         TFunctionRef<void(TCollection&, ui64, const NTable::NPage::TPageLocation&)> Queue;
+        TStackVec<ui64, 4>* Answered = nullptr;
     };
 
-    static inline thread_local constinit const TInMemoryEvictionSink* LocalEvictions = nullptr;
+    static inline thread_local constinit TLocalNotifications* LocalNotifications = nullptr;
+
+    static TLocalNotifications* GetLocalNotifications(
+        NActors::TActorSystem* actorSystem,
+        const TActorId& actor) noexcept;
 
     void NotifyInMemoryPageEviction(
         TCollection& owner,

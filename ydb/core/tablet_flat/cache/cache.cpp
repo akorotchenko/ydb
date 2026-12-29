@@ -70,14 +70,25 @@ TCacheAccounting GetCacheAccounting() noexcept {
     return cache->Accounting();
 }
 
+TProdTraits::TLocalNotifications* TProdTraits::GetLocalNotifications(
+        NActors::TActorSystem* actorSystem,
+        const TActorId& actor) noexcept
+{
+    auto* sink = LocalNotifications;
+    return sink
+            && sink->Activation == NActors::TlsActivationContext
+            && sink->ActorSystem == actorSystem
+            && sink->Actor == actor
+        ? sink
+        : nullptr;
+}
+
 void TProdTraits::NotifyInMemoryPageEviction(
     TCollection& owner,
     ui64 generation,
     NTable::NPage::TPageLocation location) const noexcept
 {
-    if (const auto* sink = LocalEvictions; sink && sink->Activation == NActors::TlsActivationContext
-        && sink->ActorSystem == NotificationActorSystem && sink->Actor == NotificationActor)
-    {
+    if (auto* sink = GetLocalNotifications(NotificationActorSystem, NotificationActor)) {
         sink->Queue(owner, generation, location);
         return;
     }

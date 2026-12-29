@@ -532,10 +532,11 @@ public:
     }
 
     // Called after every page has been consumed, including failed pages.
-    ui64 FinishBatch(ui32 published, const NActors::TActorId& currentActor = {}) noexcept {
-        const ui64 answered = published ? First_->FinishPublished(published, currentActor) : 0;
+    void FinishBatch(ui32 published) noexcept {
+        if (published) {
+            First_->FinishPublished(published);
+        }
         First_.Drop();
-        return answered;
     }
 
     bool MakeReady(

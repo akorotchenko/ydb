@@ -2568,34 +2568,44 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
         bool failed = false;
         ui32 published = 0;
         bool wake = false;
+        TStackVec<ui64, 4> answered;
         {
-            auto cacheOp = Cache->BeginOperation();
-            for (ui32 index = 0; index < pages.size(); ++index) {
-                const auto& page = pages[index];
-                if (valid) {
-                    const auto location = page.Location(*Cache);
-                    if (data.Pages[index].Offset == location.Offset
-                        && data.Pages[index].Data.size() == location.Size)
-                    {
-                        if (!pages.MakeReady(
-                                cacheOp, index, std::move(data.Pages[index].Data),
-                                &data.PendingBuffers, &published))
-                        {
-                            failed = true;
-                        }
-                        continue;
-                    }
+            // Waiters may finish here too. Retire requests only after the operation and queue updates
+            auto* local =
+                TProdTraits::GetLocalNotifications(TActivationContext::ActorSystem(), SelfId());
+            auto* previous = local ? std::exchange(local->Answered, &answered) : nullptr;
+            Y_DEFER {
+                if (local) {
+                    local->Answered = previous;
                 }
-                failed = true;
-                pages.FailReady(cacheOp, index);
+            };
+            {
+                auto cacheOp = Cache->BeginOperation();
+                for (ui32 index = 0; index < pages.size(); ++index) {
+                    const auto& page = pages[index];
+                    if (valid) {
+                        const auto location = page.Location(*Cache);
+                        if (data.Pages[index].Offset == location.Offset
+                            && data.Pages[index].Data.size() == location.Size)
+                        {
+                            if (!pages.MakeReady(
+                                    cacheOp, index, std::move(data.Pages[index].Data),
+                                    &data.PendingBuffers, &published)) {
+                                failed = true;
+                            }
+                            continue;
+                        }
+                    }
+                    failed = true;
+                    pages.FailReady(cacheOp, index);
+                }
+                // Publish all ready pages to future probes and wake waiters armed during the loop
+                if (published) {
+                    wake = Cache->ClaimResourceWake();
+                }
             }
-            // Publish all ready pages to future probes and wake waiters armed during the loop
-            if (published) {
-                wake = Cache->ClaimResourceWake();
-            }
+            pages.FinishBatch(published);
         }
-
-        const ui64 answered = pages.FinishBatch(published, SelfId());
         if (failed) {
             PruneQueues();
         }
@@ -2609,13 +2619,13 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
             RequestFromQueue(ScanRequests);
         }
 
-        if (answered) {
-            OnRequestAnswered(answered, NKikimrProto::OK);
+        for (ui64 completionId : answered) {
+            OnRequestAnswered(completionId, NKikimrProto::OK);
         }
         if (wake) {
             StalledInMemoryGrowth = {};
         }
-        if (answered || wake) {
+        if (!answered.empty() || wake) {
             RetryResourceWaits();
         }
         ActualizeCacheSizeLimit();
@@ -3024,17 +3034,17 @@ public:
                                  const TPageLocation& location) {
             queuedEviction |= QueueEvictedInMemoryPage(collection, generation, location);
         };
-        const TProdTraits::TInMemoryEvictionSink sink{
+        TProdTraits::TLocalNotifications sink{
             TlsActivationContext,
             TActivationContext::ActorSystem(),
             SelfId(),
             enqueue,
         };
-        const auto* previous = std::exchange(
-            TProdTraits::LocalEvictions,
+        auto* previous = std::exchange(
+            TProdTraits::LocalNotifications,
             ev->GetTypeRewrite() == TEvents::TSystem::PoisonPill ? nullptr : &sink);
         Y_DEFER {
-            TProdTraits::LocalEvictions = previous;
+            TProdTraits::LocalNotifications = previous;
         };
 
         switch (ev->GetTypeRewrite()) {

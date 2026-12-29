@@ -461,10 +461,10 @@ private:
     bool PublishPage(ui32 index, TCachePageRef& page) noexcept;
     TAction Update(EAction action, EReplyMode replyMode) noexcept;
     TAction FinishPage(TAction action, ui32 count = 1) noexcept;
-    void Apply(TAction action, bool notify = true) noexcept;
+    void Apply(TAction action) noexcept;
     void ReleasePages() noexcept;
     THolder<TEvResult> TakeResult(ui64 reply) noexcept;
-    void SendResult(THolder<TEvResult> result, bool notify) noexcept;
+    void SendResult(THolder<TEvResult> result) noexcept;
 
 private:
     NActors::TActorSystem* const ActorSystem_;

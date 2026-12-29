@@ -4112,7 +4112,7 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
         ReviewFailedRequestWithMemoryWait(true);
     }
 
-    Y_UNIT_TEST(FastDemandBatchAnswersLocally) {
+    Y_UNIT_TEST(DemandBatchesAndQueuedWaitersAnswerLocally) {
         TSharedPageCacheMock sharedCache;
         ui32 answers = 0;
         auto observer = sharedCache.Runtime.AddObserver<TEvRequestAnswered>([&](auto&) {
@@ -4121,10 +4121,10 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
         const auto& descriptor = sharedCache.Collection1;
         sharedCache.Attach(sharedCache.Sender1, descriptor);
         auto collection = NTable::NTest::AdmitCollection(TCache::Get(), descriptor);
-        const auto request = [&](const TVector<TPageLocation>& locations) {
+        const auto request = [&](const TVector<TPageLocation>& locations, EPriority priority) {
             const ui64 cookie = ++sharedCache.RequestId;
             auto* msg =
-                new TEvRequest(EPriority::Fast, descriptor, TVector<TPageLocation>{}, cookie);
+                new TEvRequest(priority, descriptor, TVector<TPageLocation>{}, cookie);
             for (const auto& location : locations) {
                 TCacheItemRef pending;
                 TPageFetch fetch;
@@ -4135,16 +4135,23 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
             }
             sharedCache.Send(sharedCache.Sender1, msg, ui64(ERequestTypeCookie::Transaction));
             sharedCache.CheckFetches({ TFetch{ 10 * locations.size(), descriptor, locations } });
+            TVector<TFetch> expected{ TFetch{ cookie, descriptor, locations } };
+            if (priority != EPriority::Fast) {
+                sharedCache.Request(sharedCache.Sender2, descriptor, locations, priority);
+                expected.push_back(TFetch{ sharedCache.RequestId, descriptor, locations });
+            }
             sharedCache.Provide(descriptor, locations);
-            sharedCache.CheckResults({ TFetch{ cookie, descriptor, locations } });
+            sharedCache.CheckResults(std::move(expected));
         };
-        request({ _P(0) });
-        request({ _P(1), _P(2) });
+        request({ _P(0) }, EPriority::Fast);
+        request({ _P(1), _P(2) }, EPriority::Fast);
+        request({ _P(3) }, EPriority::Bulk);
+        request({ _P(4) }, EPriority::Bkgr);
         sharedCache.Runtime.SimulateSleep(TDuration::MilliSeconds(1));
         observer.Remove();
         UNIT_ASSERT_VALUES_EQUAL(answers, 0);
         UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PendingRequests->Val(), 0);
-        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->SucceedRequests->Val(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->SucceedRequests->Val(), 6);
     }
 
     Y_UNIT_TEST(Request_Basics) {
