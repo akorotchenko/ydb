@@ -951,7 +951,23 @@ void TExecutor::AddPartStorePageCollections(ui32 tableId, const NTable::TPartVie
 
 TPageCacheStats TExecutor::GetPageCollectionStats() const {
     TPageCacheStats stats;
-    PageCache->ReadStats(stats);
+    if (!PageCache->ReadStats(stats)) {
+        return {};
+    }
+    if (Database && PageCache->Backend() == EPageCacheBackend::LF) {
+        for (const auto& entry : Database->GetScheme().Tables) {
+            const ui32 tableId = entry.first;
+            const auto cacheModes = GetCacheModes(tableId);
+            const auto stickyColumns = GetStickyColumns(tableId);
+            Database->EnumerateTableParts(tableId, [&](const NTable::TPartView& partView) {
+                const auto* partStore = partView.As<NTable::TPartStore>();
+                const auto stickyGroups = MakeStickyGroups(partView, stickyColumns);
+                auto modes = GetPartStoreCacheModes(tableId, partView, cacheModes);
+                PageCache->ReadCollectionModes(*partStore, modes, stickyGroups);
+                AddLFPartStats(*partStore, modes, stats);
+            });
+        }
+    }
     return stats;
 }
 
@@ -4648,8 +4664,7 @@ void TExecutor::UpdateCounters(const TActorContext &ctx) {
     TAutoPtr<TTabletCountersBase> externalTabletCounters;
 
     if (CounterEventsInFlight.RefCount() == 1) {
-        TPageCacheStats pageStats{};
-        const bool hasPageStats = PageCache->ReadStats(pageStats);
+        const auto pageStats = GetPageCollectionStats();
         UpdateUsedTabletMemory(pageStats);
 
         if (Counters) {
@@ -4729,16 +4744,13 @@ void TExecutor::UpdateCounters(const TActorContext &ctx) {
                 Counters->Simple()[TExecutorCounters::GC_BARRIERS_ACTIVE].Set(gcInfo.BarriersSetSize);
             }
 
-            if (hasPageStats) {
-                Counters->Simple()[TExecutorCounters::CACHE_TOTAL_COLLECTIONS].Set(
-                    pageStats.PageCollections);
-                Counters->Simple()[TExecutorCounters::CACHE_TOTAL_SHARED_BODY].Set(
-                    pageStats.SharedBodyBytes);
-                Counters->Simple()[TExecutorCounters::CACHE_TOTAL_STICKY].Set(
-                    pageStats.StickyBytes);
-                Counters->Simple()[TExecutorCounters::CACHE_TOTAL_TRY_KEEP_IN_MEMORY].Set(
-                    pageStats.TryKeepInMemoryBytes);
-            }
+            Counters->Simple()[TExecutorCounters::CACHE_TOTAL_COLLECTIONS].Set(
+                pageStats.PageCollections);
+            Counters->Simple()[TExecutorCounters::CACHE_TOTAL_SHARED_BODY].Set(
+                pageStats.SharedBodyBytes);
+            Counters->Simple()[TExecutorCounters::CACHE_TOTAL_STICKY].Set(pageStats.StickyBytes);
+            Counters->Simple()[TExecutorCounters::CACHE_TOTAL_TRY_KEEP_IN_MEMORY].Set(
+                pageStats.TryKeepInMemoryBytes);
 
             Counters->Simple()[TExecutorCounters::CACHE_TOTAL_USED].Set(TransactionPagesMemory);
 

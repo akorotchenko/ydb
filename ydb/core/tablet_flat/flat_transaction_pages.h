@@ -343,6 +343,11 @@ public:
 
 const IPageCacheProtocol& GetLFPageCacheProtocol() noexcept;
 
+void AddLFPartStats(
+    const NTable::TPartStore& partStore,
+    TConstArrayRef<NTable::NPage::ECacheMode> modes,
+    TPageCacheStats& stats);
+
 THolder<IExecutorPageCache> MakeLFExecutorPageCache();
 THolder<IExecutorPageCache> MakeExecutorPageCache(const TAppData& appData);
 

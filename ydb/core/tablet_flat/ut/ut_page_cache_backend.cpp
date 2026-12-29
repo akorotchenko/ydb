@@ -178,7 +178,7 @@ Y_UNIT_TEST_SUITE_F(TLFPageCacheBackend, ::NKikimr::NTable::NTest::TTableCacheTe
         UNIT_ASSERT(part->PageCollections[dataSlot]->GetCacheMode() == ECacheMode::TryKeepInMemory);
     }
 
-    Y_UNIT_TEST(RegistrationSamplesLocalCollectionBytesAcrossReplayAndModeUpdates) {
+    Y_UNIT_TEST(ActivePartStatsFollowResidentPagesAndRequestedModes) {
         auto backend = MakeLFExecutorPageCache();
         TPageCacheStats stats;
         UNIT_ASSERT(!backend->ReadStats(stats));
@@ -214,21 +214,28 @@ Y_UNIT_TEST_SUITE_F(TLFPageCacheBackend, ::NKikimr::NTable::NTest::TTableCacheTe
         UNIT_ASSERT(pseudo->CacheMode == NTable::NPage::ECacheMode::Regular);
         UNIT_ASSERT(pseudo->BtreeSeeds.empty() && !pseudo->ReplayStickyWalk);
 
-        UNIT_ASSERT(backend->ReadStats(stats));
-        UNIT_ASSERT_VALUES_EQUAL(stats.PageCollections, 2);
+        using NTable::NPage::ECacheMode;
+        const auto snapshot = [&](ECacheMode mode) {
+            UNIT_ASSERT(backend->ReadStats(stats));
+            TVector<ECacheMode> modes(part->GetPageCollectionCount(), ECacheMode::Regular);
+            modes[0] = mode;
+            AddLFPartStats(*part, modes, stats);
+        };
+        snapshot(ECacheMode::TryKeepInMemory);
+        UNIT_ASSERT_VALUES_EQUAL(stats.PageCollections, part->GetPageCollectionCount() + 1);
         UNIT_ASSERT_VALUES_EQUAL(stats.SharedBodyBytes, 0);
         UNIT_ASSERT_VALUES_EQUAL(stats.TryKeepInMemoryBytes, descriptor->BackingSize());
         const auto location = descriptor->GetLocation(0);
         const auto bytes = location.Size + TSharedData::OverheadSize;
         auto page = NTable::NTest::AdmitPage(TCache::Get(), descriptor, location, std::move(body));
         UNIT_ASSERT(page);
-        UNIT_ASSERT(backend->ReadStats(stats));
+        snapshot(ECacheMode::TryKeepInMemory);
         UNIT_ASSERT_VALUES_EQUAL(stats.SharedBodyBytes, bytes);
         UNIT_ASSERT_VALUES_EQUAL(stats.StickyBytes, 0);
         backend->UpdateAttachment(
             *part, 0, NTable::NPage::ECacheMode::Sticky, {}, EAttachmentUpdate::CacheMode, send);
-        UNIT_ASSERT(backend->ReadStats(stats));
-        UNIT_ASSERT_VALUES_EQUAL(stats.PageCollections, 2);
+        snapshot(ECacheMode::Sticky);
+        UNIT_ASSERT_VALUES_EQUAL(stats.PageCollections, part->GetPageCollectionCount() + 1);
         UNIT_ASSERT_VALUES_EQUAL(stats.StickyBytes, bytes);
         UNIT_ASSERT_VALUES_EQUAL(stats.TryKeepInMemoryBytes, 0);
 
@@ -241,8 +248,8 @@ Y_UNIT_TEST_SUITE_F(TLFPageCacheBackend, ::NKikimr::NTable::NTest::TTableCacheTe
         const auto* update = CheckedCast<NSharedCache::TEvAttach*>(sent.back().Get());
         UNIT_ASSERT(update->CacheMode == NTable::NPage::ECacheMode::Regular);
         UNIT_ASSERT(update->BtreeSeeds.empty() && !update->ReplayStickyWalk);
-        UNIT_ASSERT(backend->ReadStats(stats));
-        UNIT_ASSERT_VALUES_EQUAL(stats.PageCollections, 1);
+        snapshot(ECacheMode::Regular);
+        UNIT_ASSERT_VALUES_EQUAL(stats.PageCollections, part->GetPageCollectionCount() + 1);
         UNIT_ASSERT_VALUES_EQUAL(stats.SharedBodyBytes, bytes);
         UNIT_ASSERT_VALUES_EQUAL(stats.StickyBytes, 0);
         UNIT_ASSERT_VALUES_EQUAL(stats.TryKeepInMemoryBytes, 0);
@@ -250,7 +257,7 @@ Y_UNIT_TEST_SUITE_F(TLFPageCacheBackend, ::NKikimr::NTable::NTest::TTableCacheTe
             TCache::Get().BeginOperation().Eviction().EvictFromHot(page.CacheItem().Index()));
         page.Drop();
         UNIT_ASSERT(TCache::Get().ReclaimCold());
-        UNIT_ASSERT(backend->ReadStats(stats));
+        snapshot(ECacheMode::Regular);
         UNIT_ASSERT_VALUES_EQUAL(stats.SharedBodyBytes, 0);
         auto detach = backend->DetachCollection(descriptor->Label());
         UNIT_ASSERT(
