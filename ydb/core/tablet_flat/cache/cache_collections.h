@@ -89,9 +89,10 @@ private:
         return collection.Payload.Collection.Value.load();
     }
 
-    static Y_FORCE_INLINE void SubtractExactBytes(std::atomic<ui64>& counter, ui64 bytes) noexcept {
-        const ui64 previous = counter.fetch_sub(bytes, std::memory_order_relaxed);
-        Y_ABORT_UNLESS(previous >= bytes);
+    Y_FORCE_INLINE void PublishInMemoryEligibleBytesIfNeeded(TCollection& owner) noexcept {
+        if (owner.CacheMode_.load(std::memory_order_relaxed) == ECacheMode::TryKeepInMemory) {
+            PublishInMemoryEligibleBytes(owner);
+        }
     }
 
     void SetPageAttachment(TSpaceOperation& spaceOp, TCollection& owner, bool attached) noexcept;

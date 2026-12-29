@@ -64,7 +64,7 @@ void TCacheCollections<TTraits>::AccountReadyPageAdmission(
 {
     UpdateResidentPageBytes(owner, type, bytes);
     UpdateReadyPageBytes(owner, type, bytes);
-    PublishInMemoryEligibleBytes(owner);
+    PublishInMemoryEligibleBytesIfNeeded(owner);
 }
 
 template <class TTraits>
@@ -74,7 +74,7 @@ void TCacheCollections<TTraits>::AddResidentPageBytes(
     i64 bytes) noexcept
 {
     UpdateResidentPageBytes(owner, type, bytes);
-    PublishInMemoryEligibleBytes(owner);
+    PublishInMemoryEligibleBytesIfNeeded(owner);
 }
 
 template <class TTraits>
@@ -83,17 +83,19 @@ void TCacheCollections<TTraits>::UpdateResidentPageBytes(
     NTable::NPage::EPage type,
     i64 bytes) noexcept
 {
-    const auto add = [&](std::atomic<ui64>& counter) {
+    const auto add = [&](std::atomic<ui64>& counter, std::memory_order order) {
         if (bytes >= 0) {
-            counter.fetch_add(static_cast<ui64>(bytes), std::memory_order_relaxed);
+            counter.fetch_add(static_cast<ui64>(bytes), order);
         } else {
-            SubtractExactBytes(counter, static_cast<ui64>(-bytes));
+            const ui64 removed = static_cast<ui64>(-bytes);
+            const ui64 previous = counter.fetch_sub(removed, order);
+            Y_ABORT_UNLESS(previous >= removed);
         }
     };
-    add(owner.ResidentPageBytes_);
     if (type == NTable::NPage::EPage::BTreeIndex) {
-        add(owner.BTreeIndexV1ResidentBytes_);
+        add(owner.BTreeIndexV1ResidentBytes_, std::memory_order_relaxed);
     }
+    add(owner.ResidentPageBytes_, std::memory_order_acq_rel);
 }
 
 template <class TTraits>
@@ -103,7 +105,7 @@ void TCacheCollections<TTraits>::AddReadyPageBytes(
     i64 bytes) noexcept
 {
     UpdateReadyPageBytes(owner, type, bytes);
-    PublishInMemoryEligibleBytes(owner);
+    PublishInMemoryEligibleBytesIfNeeded(owner);
 }
 
 template <class TTraits>
@@ -112,10 +114,10 @@ void TCacheCollections<TTraits>::UpdateReadyPageBytes(
     NTable::NPage::EPage type,
     i64 bytes) noexcept
 {
-    owner.InMemoryEligibleReadyBytes_.fetch_add(bytes, std::memory_order_relaxed);
     if (type == NTable::NPage::EPage::BTreeIndex) {
         owner.BTreeIndexV1ReadyBytes_.fetch_add(bytes, std::memory_order_relaxed);
     }
+    owner.InMemoryEligibleReadyBytes_.fetch_add(bytes, std::memory_order_acq_rel);
 }
 
 template <class TTraits>
@@ -991,6 +993,12 @@ bool TCacheCollections<TTraits>::SetPagesCacheMode(
         value.InMemoryGeneration_.fetch_add(1, std::memory_order_acq_rel);
     }
     value.CacheMode_.store(mode, std::memory_order_release);
+    if (inMemory) {
+        // Acquire earlier page updates (including V1 deltas) and publish the mode
+        // to later aggregate updates before they decide whether to publish bytes.
+        value.ResidentPageBytes_.fetch_add(0, std::memory_order_acq_rel);
+        value.InMemoryEligibleReadyBytes_.fetch_add(0, std::memory_order_acq_rel);
+    }
     PublishInMemoryEligibleBytes(value);
     if (inMemory || (previousMode == ECacheMode::Sticky && mode == ECacheMode::Regular)) {
         // Publish the destination mode before withdrawing the previous Sticky ownership.

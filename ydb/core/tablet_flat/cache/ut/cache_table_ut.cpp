@@ -2869,34 +2869,52 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
     };
 
     Y_UNIT_TEST(PageCompletionPublishesCollectionBytesOnce) {
-        TPageAttachmentFixture fixture;
-        auto& cache = *fixture.Cache;
-        ui32 publications = 0;
-        TTestTraits hooks{
-            &publications,
-            [](void* context, ECacheHookPoint point, TCacheItem) noexcept {
-                if (point == ECacheHookPoint::BeforeInMemoryEligibleBytesPublished) {
-                    ++*static_cast<ui32*>(context);
-                }
-            },
-        };
-        TTestCachePageRef held;
-        TPageCacheItem page;
-        {
+        for (auto mode : { ECacheMode::Regular, ECacheMode::Sticky, ECacheMode::TryKeepInMemory }) {
+            TPageAttachmentFixture fixture;
+            auto& cache = *fixture.Cache;
+            UNIT_ASSERT(cache.SetCollectionPagesCacheMode(fixture.Item, mode));
+            ui32 publications = 0;
+            TTestTraits hooks{
+                &publications,
+                [](void* context, ECacheHookPoint point, TCacheItem) noexcept {
+                    if (point == ECacheHookPoint::BeforeInMemoryEligibleBytesPublished) {
+                        ++*static_cast<ui32*>(context);
+                    }
+                },
+            };
+            TTestCachePageRef held;
             TCacheHookGuard guard(cache, hooks);
-            page = InsertOwnedSizedPage(cache, fixture.Item, 0, 64, 'p', held);
+            const auto page = InsertOwnedSizedPage(cache, fixture.Item, 0, 64, 'p', held);
+            UNIT_ASSERT_VALUES_EQUAL(publications, mode == ECacheMode::TryKeepInMemory ? 1 : 0);
+            const auto* owner = TCacheTestAccess::CollectionValue(cache, fixture.Item.Index());
+            const ui64 bytes = held.size() + NActors::TSharedData::OverheadSize;
+            UNIT_ASSERT_VALUES_EQUAL(owner->ResidentPageBytes(), bytes);
+            UNIT_ASSERT_VALUES_EQUAL(owner->InMemoryEligibleReadyBytes(), bytes);
+            if (mode == ECacheMode::Sticky) {
+                UNIT_ASSERT(cache.SetCollectionPagesCacheMode(fixture.Item, ECacheMode::Regular));
+            }
+            publications = 0;
+            // Keep admission without an in-memory budget already leaves the page cold.
+            if (mode != ECacheMode::TryKeepInMemory) {
+                UNIT_ASSERT(TCacheTestAccess::EvictFromHot(cache, page));
+            }
+            UNIT_ASSERT(TCacheTestAccess::RetirePageResult(cache, page));
+            UNIT_ASSERT_VALUES_EQUAL(owner->ResidentPageBytes(), bytes);
+            UNIT_ASSERT_VALUES_EQUAL(owner->InMemoryEligibleReadyBytes(), 0);
+            UNIT_ASSERT_VALUES_EQUAL(publications, mode == ECacheMode::TryKeepInMemory ? 1 : 0);
+            if (mode == ECacheMode::Sticky) {
+                UNIT_ASSERT(
+                    cache.SetCollectionPagesCacheMode(fixture.Item, ECacheMode::TryKeepInMemory));
+            }
+            UNIT_ASSERT_VALUES_EQUAL(
+                cache.InMemoryEligibleResidentBytes(), mode == ECacheMode::Regular ? 0 : bytes);
+            UNIT_ASSERT_VALUES_EQUAL(cache.InMemoryEligibleReadyBytes(), 0);
+            publications = 0;
+            held.Drop();
+            UNIT_ASSERT_VALUES_EQUAL(publications, mode == ECacheMode::Regular ? 0 : 1);
+            UNIT_ASSERT_VALUES_EQUAL(cache.InMemoryEligibleResidentBytes(), 0);
+            UNIT_ASSERT_VALUES_EQUAL(owner->ResidentPageBytes(), 0);
         }
-        UNIT_ASSERT_VALUES_EQUAL(publications, 1);
-        const auto* owner = TCacheTestAccess::CollectionValue(cache, fixture.Item.Index());
-        const ui64 bytes = held.size() + NActors::TSharedData::OverheadSize;
-        UNIT_ASSERT_VALUES_EQUAL(owner->ResidentPageBytes(), bytes);
-        UNIT_ASSERT_VALUES_EQUAL(owner->InMemoryEligibleReadyBytes(), bytes);
-        UNIT_ASSERT(TCacheTestAccess::EvictFromHot(cache, page));
-        UNIT_ASSERT(TCacheTestAccess::RetirePageResult(cache, page));
-        UNIT_ASSERT_VALUES_EQUAL(owner->ResidentPageBytes(), bytes);
-        UNIT_ASSERT_VALUES_EQUAL(owner->InMemoryEligibleReadyBytes(), 0);
-        held.Drop();
-        UNIT_ASSERT_VALUES_EQUAL(owner->ResidentPageBytes(), 0);
     }
 
     Y_UNIT_TEST(PageSetOwnsOneCollectionAttachment) {
@@ -10796,8 +10814,12 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
                 == ECacheResultStatus::Inserted);
             const auto page = fetch.CacheItem();
             TCacheGate gate;
-            gate.Slots[0].Arm(
-                ECacheHookPoint::BeforeInMemoryEligibleBytesPublished, collection.CacheItem());
+            if (initiallyKeep) {
+                gate.Slots[0].Arm(
+                    ECacheHookPoint::BeforeInMemoryEligibleBytesPublished, collection.CacheItem());
+            } else {
+                gate.Slots[0].Arm(ECacheHookPoint::BeforeReadyStatePublication, page.CacheItem());
+            }
             TCacheHookGuard guard(*fixture.Cache, gate.Hooks);
             bool ready = false;
             TGateThread publisher(gate, [&] {
@@ -10809,7 +10831,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
                 ready = MakeFetchReady(fetch, MakePageData(page.Index()));
             });
             gate.Slots[0].Wait();
-            // The mode update must complete while another publisher is stopped at the hook.
+            // The mode update must complete while the page thread is paused.
             UNIT_ASSERT(fixture.Cache->SetCollectionPagesCacheMode(
                 collection, initiallyKeep ? ECacheMode::Regular : ECacheMode::TryKeepInMemory));
             gate.Slots[0].Release();
