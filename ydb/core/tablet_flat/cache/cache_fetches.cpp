@@ -168,7 +168,8 @@ bool TCachePageFetches<TTraits>::CompleteLazy(
         Finish(owner, *fetch, true);
     } else {
         FinishReady(
-            owner, {}, false, primary, publication, nullptr, std::move(data), std::move(pending));
+            owner, nullptr, {}, false, primary, publication, nullptr, std::move(data),
+            std::move(pending));
     }
     return true;
 }
@@ -256,8 +257,8 @@ void TCachePageFetches<TTraits>::FinishFailed(
         reserved ? TCacheItems<TTraits>::PendingPayloadBytes(handle, EItemKind::Page) : 0;
     const auto completion = fetch.Completion();
     auto primary = std::move(fetch.Primary_);
-    DeletePendingFetch(handle);
     handle.Payload.InitializePage({});
+    ReleaseFetch(fetch);
     if (reserved) {
         Cache_.ReleaseReservation(reservedBytes, 1);
     }
@@ -302,13 +303,14 @@ void TCachePageFetches<TTraits>::Finish(
     const bool preload = fetch.Preload_.load(std::memory_order_relaxed);
     auto primary = std::move(fetch.Primary_);
     FinishReady(
-        finalizerRef, std::move(fetch.InMemoryReservation_), preload, primary.Get(), nullptr,
+        finalizerRef, &fetch, std::move(fetch.InMemoryReservation_), preload, primary.Get(), nullptr,
         waiters, fetch.TakeData(), std::move(fetch.PendingBuffers_));
 }
 
 template <class TTraits>
 void TCachePageFetches<TTraits>::FinishReady(
     TOperationItemRef<TTraits>& finalizerRef,
+    TPageFetchState* fetch,
     TInMemoryReservation inMemory,
     bool preload,
     TPageRequestSlot* primary,
@@ -322,8 +324,10 @@ void TCachePageFetches<TTraits>::FinishReady(
     THandle& handle = spaceOp.Handles()[page.Index()];
     {
         Cache_.InvokeHook(ECacheHookPoint::BeforePageReadyState, page);
-        DeletePendingFetch(handle);
         handle.Payload.InitializePage(std::move(data));
+        if (fetch) {
+            ReleaseFetch(*fetch);
+        }
         TCollection* owner = Cache_.Collections_.BindOperation(spaceOp).PageCollection(handle);
         Cache_.Memory_.CompleteReservedPage();
         Cache_.MakeReadyState(spaceOp, page, EHandleState::Hot, owner, &inMemory, &pending);

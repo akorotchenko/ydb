@@ -207,8 +207,8 @@ TCache::~TCacheImpl()
             // The actor system may already be gone; final cleanup cannot deliver completions.
             if (TPageFetchState* fetch = handle.Payload.PendingPage.Fetch) {
                 fetch->AbandonWaiters();
+                Fetches_.DeletePendingFetch(handle, *fetch);
             }
-            Fetches_.DeletePendingFetch(handle);
         } else if (state.IsReady() || state.IsTombstone()) {
             Items_.DeletePayload(handle, state.Kind(), state.State());
         }

@@ -63,9 +63,8 @@ TCacheItem TCache::PreparePageReplacement(
     // Relocation transfers the source's sticky charge; claiming a second budget slot would double count it.
     cacheOp.InitializePage(
         replacementItem, collection, offset, hashHigh16, size, type, crc32, EStickyState::None,
-        true, true);
+        true, true, nullptr, /* lazyFetch */ true, /* producerRef */ false);
     THandle& replacement = spaceOp.Handles()[replacementItem.Index()];
-    Fetches_.DeletePendingFetch(replacement);
     replacement.Payload.InitializePage(std::move(data));
     const THandleState initialized =
         THandleState::FromRaw(replacement.State.load(std::memory_order_relaxed));

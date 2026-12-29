@@ -48,13 +48,20 @@ public:
     }
 
     Y_FORCE_INLINE void DeletePendingFetch(THandle& handle) noexcept {
-        TPageFetchState* fetch = handle.Payload.PendingPage.Fetch;
-        handle.Payload.PendingPage.Fetch = nullptr;
-        if (fetch) {
-            fetch->InMemoryReservation_.Reset();
-            fetch->PendingBuffers_.Reset(Cache_.Accounting());
-            fetch->UnRef();
+        if (TPageFetchState* fetch = handle.Payload.PendingPage.Fetch) {
+            DeletePendingFetch(handle, *fetch);
         }
+    }
+
+    Y_FORCE_INLINE void DeletePendingFetch(THandle& handle, TPageFetchState& fetch) noexcept {
+        handle.Payload.PendingPage.Fetch = nullptr;
+        ReleaseFetch(fetch);
+    }
+
+    Y_FORCE_INLINE void ReleaseFetch(TPageFetchState& fetch) noexcept {
+        fetch.InMemoryReservation_.Reset();
+        fetch.PendingBuffers_.Reset(Cache_.Accounting());
+        fetch.UnRef();
     }
 
     // A structural reference keeps this pending payload alive through publication
@@ -99,6 +106,7 @@ private:
         bool reserved) noexcept;
     void FinishReady(
         TOperationItemRef<TTraits>& finalizerRef,
+        TPageFetchState* fetch,
         TInMemoryReservation inMemory,
         bool preload,
         TPageRequestSlot* primary,
