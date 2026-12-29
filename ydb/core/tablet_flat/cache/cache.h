@@ -415,6 +415,11 @@ public:
         return Memory_.AdmissionGeneration();
     }
 
+    // Only the shared-cache actor owns the canonical metadata load map
+    void SetCollectionReadyHints(bool enabled) noexcept {
+        CollectionReadyHints_.store(enabled, std::memory_order_relaxed);
+    }
+
     Y_FORCE_INLINE bool ClaimResourceWake() noexcept {
         return Memory_.NotifyResourcesAvailable();
     }
@@ -1220,6 +1225,7 @@ private:
     std::conditional_t<std::is_same_v<TTraits, TTestTraits>, TTestCacheBudget, TCacheBudget>
         Memory_;
     TCacheRequestCounters RequestCounters_;
+    std::atomic<bool> CollectionReadyHints_{ false };
     std::atomic<ui64> PreloadPayloadLimit_{ Max<ui64>() };
     mutable TCacheAccount Account_;
     TCacheItems<TTraits> Items_;

@@ -809,40 +809,16 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
         UNIT_ASSERT_VALUES_EQUAL(cache.HardLimit(), 64_MB);
     }
 
-    Y_UNIT_TEST(CollectionReadyHintUsesPublishedKeyAndIdentity) {
+    Y_UNIT_TEST(IdleCollectionPublicationSkipsReadyHints) {
         TSharedPageCacheMock sharedCache;
         auto& cache = TCache::Get();
         auto source = MakeIntrusiveConst<TPageCollectionMock>(ui64{ 19801 }, ui32{ 0 });
-        const TLogoBlobID id = source->Label();
-        ui32 notifications = 0;
-        bool ready = false;
-        TCollectionCacheItem notified;
-        NActors::TTestActorRuntimeBase::TEventFilter previousFilter;
-        previousFilter = sharedCache.Runtime.SetEventFilter(
-            [&](NActors::TTestActorRuntimeBase& runtime, TAutoPtr<IEventHandle>& event) {
-                if (event->GetRecipientRewrite() == sharedCache.ActorId
-                    && event->GetTypeRewrite() == TEvCollectionReady::EventType)
-                {
-                    ++notifications;
-                    const auto* msg = event->Get<TEvCollectionReady>();
-                    notified = msg->CacheItem;
-                    TCacheCollectionRef published;
-                    ready = msg->CollectionId == id
-                        && cache.FindCollection(id, published) == ECacheCollectionLookupStatus::Hit
-                        && published.CacheItem() == notified
-                        && published->PageCollection().Get() == source.Get();
-                    return true;
-                }
-                return previousFilter(runtime, event);
-            });
-        Y_DEFER {
-            sharedCache.Runtime.SetEventFilter(std::move(previousFilter));
-        };
+        TBlockEvents<TEvCollectionReady> hints(sharedCache.Runtime);
         auto collection = NTable::NTest::AdmitCollection(cache, source);
-        UNIT_ASSERT(ready && collection.CacheItem() == notified);
         auto joined = NTable::NTest::AdmitCollection(cache, source);
         UNIT_ASSERT(joined.Get() == collection.Get());
-        UNIT_ASSERT_VALUES_EQUAL(notifications, 1);
+        sharedCache.Runtime.SimulateSleep(TDuration::MilliSeconds(1));
+        UNIT_ASSERT(hints.empty());
     }
 
     void CheckInitialCollectionMode(ECacheMode ownerMode, bool actorCreates) {

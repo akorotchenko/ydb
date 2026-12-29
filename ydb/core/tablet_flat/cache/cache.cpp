@@ -492,8 +492,15 @@ bool TCache::MakeReady(
     }
     cacheOp.MakeReadyState(cacheItem);
     Y_UNUSED(value.Release());
-    TTraits::NotifyCollectionReady(id, TCollectionCacheItem::FromValidated(cacheItem));
-    NotifyResourcesAvailable();
+    // Pair with ArmResourceWait before the loader's first lookup. Either that lookup sees
+    // this publication or the acquire RMW here observes the preceding hint enablement
+    const bool wake = ClaimResourceWake();
+    if (std::is_same_v<TTraits, TTestTraits> || CollectionReadyHints_.load(std::memory_order_relaxed)) {
+        TTraits::NotifyCollectionReady(id, TCollectionCacheItem::FromValidated(cacheItem));
+    }
+    if (wake) {
+        TTraits::NotifyResourcesAvailable();
+    }
     return true;
 }
 

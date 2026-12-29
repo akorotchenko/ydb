@@ -59,6 +59,9 @@ TCacheMetadataFetches::TCacheMetadataFetches(
 }
 
 TCacheMetadataFetches::~TCacheMetadataFetches() {
+    if (!Loads_.empty()) {
+        Cache_.SetCollectionReadyHints(false);
+    }
     for (auto& [_, job] : Jobs_) {
         job.RawBuffers.Reset(Cache_.Accounting());
     }
@@ -90,6 +93,10 @@ void TCacheMetadataFetches::Request(
     auto [it, inserted] = Loads_.try_emplace(request.Descriptor.Lead);
     auto& load = it->second;
     if (inserted) {
+        if (Loads_.size() == 1) {
+            // RetryResourceWaits arms the cache after Request and before Pump probes the table
+            Cache_.SetCollectionReadyHints(true);
+        }
         load.Id = NextLoadId_++;
         load.CollectionId = request.Id;
         load.Priority = message.Priority;
@@ -394,6 +401,9 @@ void TCacheMetadataFetches::Retain(TLoad& load) {
     WorkWaits_.erase(key);
     ParserWaits_.erase(key);
     Loads_.erase(key);
+    if (Loads_.empty()) {
+        Cache_.SetCollectionReadyHints(false);
+    }
 }
 
 void TCacheMetadataFetches::Forget(const TLoad& load, const TWaiter& waiter) {
@@ -432,6 +442,9 @@ void TCacheMetadataFetches::Erase(TLoad& load) {
     WorkWaits_.erase(id);
     ParserWaits_.erase(id);
     Loads_.erase(it);
+    if (Loads_.empty()) {
+        Cache_.SetCollectionReadyHints(false);
+    }
 }
 
 bool TCacheMetadataFetches::StartJob(TLoad& load) {
