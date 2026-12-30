@@ -550,7 +550,12 @@ bool TCacheEviction<TTraits>::EraseCold(
             || Cache().CollectionOps().IsUnregisteredAndUnreferenced(
                 *handle.Payload.Collection.Value));
     }
-    FinishErase(spaceOp, ownerRef.CacheItem(), coldState.Kind(), pageCollection);
+    const auto item = ownerRef.CacheItem();
+    FinishErase(spaceOp, item, coldState.Kind(), pageCollection);
+    ownerRef.Disarm();
+    if (auto* owner = Cache().Items().ReleaseTombstone(spaceOp, item, pageCollection)) {
+        cacheOp.Collections().DropPageReference(*owner);
+    }
     return true;
 }
 

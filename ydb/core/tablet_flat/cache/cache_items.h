@@ -135,7 +135,10 @@ private:
     Y_FORCE_INLINE bool
     TryReleaseItemRef(TSpaceOperation& spaceOp, TCacheItem cacheItem, ui64& expectedRaw) noexcept;
 
-    TCollection* ReleaseTombstone(TSpaceOperation& spaceOp, TCacheItem cacheItem) noexcept;
+    TCollection* ReleaseTombstone(
+        TSpaceOperation& spaceOp,
+        TCacheItem cacheItem,
+        TCollection* pageCollection = nullptr) noexcept;
 
     // Allocation
     ui32 TakeSpareHandle(TSpaceOperation& spaceOp) noexcept;

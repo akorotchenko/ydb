@@ -87,7 +87,8 @@ TCacheItemRefImpl<TTraits> TCacheItems<TTraits>::TryAcquireHotItemRef(
 template <class TTraits>
 TCollection* TCacheItems<TTraits>::ReleaseTombstone(
     TSpaceOperation& spaceOp,
-    TCacheItem cacheItem) noexcept
+    TCacheItem cacheItem,
+    TCollection* pageCollection) noexcept
 {
     auto cacheOp = Cache().BindOperation(spaceOp);
     THandle& handle = spaceOp.Handles()[cacheItem.Index()];
@@ -132,8 +133,10 @@ TCollection* TCacheItems<TTraits>::ReleaseTombstone(
             continue;
         }
 
-        TCollection* owner =
-            expected.IsPageKind() ? cacheOp.Collections().PageCollection(handle) : nullptr;
+        TCollection* owner = pageCollection;
+        if (!owner && expected.IsPageKind()) {
+            owner = cacheOp.Collections().PageCollection(handle);
+        }
         TLogoBlobID collectionId;
         if (expected.IsCollectionKind()) {
             const TCacheKey key = LoadCacheKey(handle, expected.Kind());
