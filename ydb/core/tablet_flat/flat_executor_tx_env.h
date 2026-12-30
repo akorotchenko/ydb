@@ -97,7 +97,7 @@ namespace NTabletFlatExecutor {
                 const auto it = env.ToLoad.find(pageCollection->Id());
                 if (it != env.ToLoad.end()) {
                     group = &it->second;
-                    if (group->Offsets.contains(offset, offsetCtx)) {
+                    if (group->Contains(offset, offsetCtx, *this)) {
                         return nullptr;
                     }
                 }
@@ -126,26 +126,8 @@ namespace NTabletFlatExecutor {
                 if (status != NSharedCache::ECacheResultStatus::Hit) {
                     const auto location =
                         pending ? cacheOp.Cache().PendingLocation(pending) : resolve();
-                    if (group) {
-                        group->Offsets.emplace_direct(offsetCtx, offset);
-                    } else {
-                        group = &env.ToLoad[pageCollection->Id()];
-                        group->Offsets.insert(offset);
-                    }
-                    env.Stats.ToLoadPages++;
-                    env.Stats.ToLoadBytes += location.Size;
-                    auto& request = group->Request;
-                    if (fetch) {
-                        if (!request.Fetches.empty() && location.Offset < group->LastFetchOffset) {
-                            group->FetchesOrdered = false;
-                        }
-                        group->LastFetchOffset = location.Offset;
-                        request.Fetches.push_back(std::move(fetch));
-                    } else if (pending) {
-                        request.Pending.push_back(std::move(pending));
-                    } else {
-                        request.Locations.push_back(location);
-                    }
+                    RecordMiss(
+                        env, group, offset, offsetCtx, *pageCollection, location, fetch, pending);
                 }
                 return page;
             });
@@ -158,7 +140,7 @@ namespace NTabletFlatExecutor {
                 pinnedPages.emplace_direct(insertCtx, offset, std::move(sharedBody));
             const auto& page = pinned->second;
             bool sticky;
-            const auto& data = Backend().GetData(page, sticky);
+            const auto& data = OpBatch_->Cache().GetData(page, sticky);
 
             env.Stats.NewlyPinnedPages++;
             if (!sticky) {
@@ -168,6 +150,35 @@ namespace NTabletFlatExecutor {
         }
 
     private:
+        template <class TEnv>
+        static Y_NO_INLINE void RecordMiss(
+                TEnv& env,
+                typename TEnv::TRequestGroup* group,
+                NTable::TPageOffset offset,
+                THashSet<NTable::TPageOffset>::insert_ctx offsetCtx,
+                const TPageCollection& collection,
+                const NTable::NPage::TPageLocation& location,
+                NSharedCache::TPageFetch& fetch,
+                NSharedCache::TCacheItemRef& pending)
+        {
+            if (!group) {
+                group = &env.ToLoad[collection.Id()];
+            } else if (group->Offsets) {
+                group->Offsets->emplace_direct(offsetCtx, offset);
+            }
+            group->LastOffset = offset;
+            env.Stats.ToLoadPages++;
+            env.Stats.ToLoadBytes += location.Size;
+            auto& request = group->Request;
+            if (fetch) {
+                request.Fetches.push_back(std::move(fetch));
+            } else if (pending) {
+                request.Pending.push_back(std::move(pending));
+            } else {
+                request.Locations.push_back(location);
+            }
+        }
+
         TSeat& Seat;
         std::optional<TBackend::TOpBatch> OpBatch_;
     };
@@ -270,10 +281,38 @@ namespace NTabletFlatExecutor {
             THashSet<TPageLocation, NTable::NPage::TPageLocationByOffsetHash, TLocationEqual>;
 
         struct TRequestGroup {
-            THashSet<NTable::TPageOffset> Offsets;
+            THolder<THashSet<NTable::TPageOffset>> Offsets;
             TTransactionPageRequest Request;
-            NTable::TPageOffset LastFetchOffset;
-            bool FetchesOrdered = true;
+            NTable::TPageOffset LastOffset;
+
+            Y_NO_INLINE bool Contains(
+                    NTable::TPageOffset offset,
+                    THashSet<NTable::TPageOffset>::insert_ctx& offsetCtx,
+                    const TCachePageAccess& access)
+            {
+                if (offset == LastOffset) {
+                    return true;
+                }
+                // Ordered misses are unique until the first backward step.
+                if (!Offsets) {
+                    if (offset > LastOffset) {
+                        return false;
+                    }
+                    auto& cache = access.Backend();
+                    Offsets = MakeHolder<THashSet<NTable::TPageOffset>>();
+                    Offsets->reserve(Request.PageCount());
+                    for (const auto& location : Request.Locations) {
+                        Offsets->insert(location.Offset);
+                    }
+                    for (const auto& fetch : Request.Fetches) {
+                        Offsets->insert(fetch.Location(cache).Offset);
+                    }
+                    for (const auto& pending : Request.Pending) {
+                        Offsets->insert(cache.PendingLocation(pending).Offset);
+                    }
+                }
+                return Offsets->contains(offset, offsetCtx);
+            }
         };
 
         static bool IsExpectedPageKind(NTable::NPage::EPage type, bool index) noexcept {
@@ -346,7 +385,7 @@ namespace NTabletFlatExecutor {
                 for (auto& [id, group] : ToLoad) {
                     auto& request = group.Request;
                     std::sort(request.Locations.begin(), request.Locations.end());
-                    if (!group.FetchesOrdered) {
+                    if (group.Offsets) {
                         std::sort(
                             request.Fetches.begin(), request.Fetches.end(),
                             [](const auto& left, const auto& right) {

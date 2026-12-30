@@ -303,6 +303,32 @@ Y_UNIT_TEST_SUITE_F(TPageReadEnv, NTable::NTest::TTableCacheTest) {
             });
     }
 
+    Y_UNIT_TEST(BackwardMissDeduplicatesPendingAndFetchedPages) {
+        TReadFixture<true> f;
+        f.Backend->WithTransactionPages(
+            f.Database, *f.Seat, [&](ITransactionPages& pages, TTransactionEnv&) {
+                UNIT_ASSERT(!pages.TryGetPage(f.Part.Get(), f.Locations[1], {}));
+                auto held = pages.ObtainToLoad();
+                UNIT_ASSERT_VALUES_EQUAL(held.size(), 1);
+                UNIT_ASSERT_VALUES_EQUAL(held.begin()->second.Fetches.size(), 1);
+
+                for (ui32 index : { 1, 2, 1, 0, 2, 0 }) {
+                    UNIT_ASSERT(!pages.TryGetPage(f.Part.Get(), f.Locations[index], {}));
+                }
+                UNIT_ASSERT_VALUES_EQUAL(pages.GetStats().ToLoadPages, 4);
+                auto requests = pages.ObtainToLoad();
+                UNIT_ASSERT_VALUES_EQUAL(requests.size(), 1);
+                const auto& request = requests.begin()->second;
+                UNIT_ASSERT_VALUES_EQUAL(request.PageCount(), 3);
+                UNIT_ASSERT(request.Locations.empty());
+                UNIT_ASSERT_VALUES_EQUAL(request.Pending.size(), 1);
+                UNIT_ASSERT_VALUES_EQUAL(request.Fetches.size(), 2);
+                UNIT_ASSERT(TCache::Get().PendingLocation(request.Pending.front()).Offset == f.Locations[1].Offset);
+                UNIT_ASSERT(request.Fetches[0].Location().Offset == f.Locations[0].Offset);
+                UNIT_ASSERT(request.Fetches[1].Location().Offset == f.Locations[2].Offset);
+            });
+    }
+
     Y_UNIT_TEST(TransactionMissIsRememberedUntilRequestsAreTaken) {
         TReadFixture<true> f;
         const auto& location = f.Locations.front();
