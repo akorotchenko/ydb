@@ -11,6 +11,7 @@
 #include "flat_store_solid.h"
 #include <util/generic/hash_set.h>
 #include <algorithm>
+#include <iterator>
 #include <optional>
 #include <type_traits>
 #include <utility>
@@ -284,6 +285,7 @@ namespace NTabletFlatExecutor {
             THolder<THashSet<NTable::TPageOffset>> Offsets;
             TTransactionPageRequest Request;
             NTable::TPageOffset LastOffset;
+            bool Descending = false;
 
             Y_NO_INLINE bool Contains(
                     NTable::TPageOffset offset,
@@ -293,9 +295,13 @@ namespace NTabletFlatExecutor {
                 if (offset == LastOffset) {
                     return true;
                 }
-                // Ordered misses are unique until the first backward step.
+                // Ordered misses are unique until the first change of direction.
                 if (!Offsets) {
-                    if (offset > LastOffset) {
+                    const bool descending = offset < LastOffset;
+                    if (Request.PageCount() == 1) {
+                        Descending = descending;
+                    }
+                    if (descending == Descending) {
                         return false;
                     }
                     auto& cache = access.Backend();
@@ -384,13 +390,23 @@ namespace NTabletFlatExecutor {
                 TPageRequests requests;
                 for (auto& [id, group] : ToLoad) {
                     auto& request = group.Request;
-                    std::sort(request.Locations.begin(), request.Locations.end());
                     if (group.Offsets) {
+                        std::sort(request.Locations.begin(), request.Locations.end());
                         std::sort(
                             request.Fetches.begin(), request.Fetches.end(),
                             [](const auto& left, const auto& right) {
                                 return left.Offset() < right.Offset();
                             });
+                    } else if (group.Descending) {
+                        if (request.Locations.size() > 1) {
+                            request.Locations = TVector<TPageLocation>(
+                                request.Locations.rbegin(), request.Locations.rend());
+                        }
+                        if (request.Fetches.size() > 1) {
+                            request.Fetches = TVector<NSharedCache::TPageFetch>(
+                                std::make_move_iterator(request.Fetches.rbegin()),
+                                std::make_move_iterator(request.Fetches.rend()));
+                        }
                     }
                     requests.emplace(id, std::move(request));
                 }

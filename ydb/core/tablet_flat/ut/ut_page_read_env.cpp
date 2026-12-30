@@ -329,6 +329,43 @@ Y_UNIT_TEST_SUITE_F(TPageReadEnv, NTable::NTest::TTableCacheTest) {
             });
     }
 
+    Y_UNIT_TEST_TWIN(DescendingMissesReturnAscendingFetches, ChangeDirection) {
+        TReadFixture<true> f;
+        f.Backend->WithTransactionPages(
+            f.Database, *f.Seat, [&](ITransactionPages& pages, TTransactionEnv&) {
+                for (ui32 index : { 2, 1, ChangeDirection ? 2 : 1, 0 }) {
+                    UNIT_ASSERT(!pages.TryGetPage(f.Part.Get(), f.Locations[index], {}));
+                }
+                UNIT_ASSERT_VALUES_EQUAL(pages.GetStats().ToLoadPages, 3);
+                auto requests = pages.ObtainToLoad();
+                UNIT_ASSERT_VALUES_EQUAL(requests.size(), 1);
+                const auto& request = requests.begin()->second;
+                UNIT_ASSERT_VALUES_EQUAL(request.Fetches.size(), 3);
+                for (ui32 index : xrange(3)) {
+                    UNIT_ASSERT(request.Fetches[index].Location() == f.Locations[index]);
+                }
+            });
+    }
+
+    Y_UNIT_TEST(DescendingMissesReturnAscendingLocationsForDetachedCollection) {
+        TReadFixture<true> f;
+        const auto item = f.Part->PageCollections.at(f.Part->DataSlot({})).CacheItem();
+        UNIT_ASSERT(TCache::Get().DetachCollection(item));
+        f.Backend->WithTransactionPages(
+            f.Database, *f.Seat, [&](ITransactionPages& pages, TTransactionEnv&) {
+                for (ui32 index : { 2, 1, 1, 0 }) {
+                    UNIT_ASSERT(!pages.TryGetPage(f.Part.Get(), f.Locations[index], {}));
+                }
+                auto requests = pages.ObtainToLoad();
+                UNIT_ASSERT_VALUES_EQUAL(requests.size(), 1);
+                const auto& request = requests.begin()->second;
+                UNIT_ASSERT_VALUES_EQUAL(request.Locations.size(), 3);
+                for (ui32 index : xrange(3)) {
+                    UNIT_ASSERT(request.Locations[index] == f.Locations[index]);
+                }
+            });
+    }
+
     Y_UNIT_TEST(TransactionMissIsRememberedUntilRequestsAreTaken) {
         TReadFixture<true> f;
         const auto& location = f.Locations.front();
