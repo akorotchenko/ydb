@@ -1631,7 +1631,7 @@ Y_UNIT_TEST_SUITE(TCacheTableKeyTest) {
         UNIT_ASSERT_VALUES_EQUAL(handle.Payload.LoadWord(0), 33);
         UNIT_ASSERT_VALUES_EQUAL(handle.Metadata.HashHigh16.load(), hashHigh16);
     }
-    Y_UNIT_TEST(HashUsesEveryTypedKeyWord) {
+    Y_UNIT_TEST(TypedHashesMatchPageAndCollectionContracts) {
         const auto token = MakeCollectionCacheItem(1, 2);
         UNIT_ASSERT_VALUES_UNEQUAL(HashPageKey(token, 10), HashPageKey(token, 11));
         UNIT_ASSERT_VALUES_UNEQUAL(
@@ -1640,7 +1640,7 @@ Y_UNIT_TEST_SUITE(TCacheTableKeyTest) {
         const auto base = HashCollectionKey(TLogoBlobID(1, 2, 3));
         UNIT_ASSERT_VALUES_UNEQUAL(base, HashCollectionKey(TLogoBlobID(2, 2, 3)));
         UNIT_ASSERT_VALUES_UNEQUAL(base, HashCollectionKey(TLogoBlobID(1, 3, 3)));
-        UNIT_ASSERT_VALUES_UNEQUAL(base, HashCollectionKey(TLogoBlobID(1, 2, 4)));
+        UNIT_ASSERT_VALUES_EQUAL(base, HashCollectionKey(TLogoBlobID(1, 2, 4ULL << 32)));
     }
     Y_UNIT_TEST(CrossKindHashTieUsesKind) {
         const auto page = TCacheKey::Page(MakeCollectionCacheItem(1, 2), 3);
@@ -5129,15 +5129,14 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
 
     Y_UNIT_TEST(UniformCollectionLookupChecksThirdWord) {
         TFixture fixture;
-        std::array<TLogoBlobID, 3> ids;
-        ui32 foundIds = 0;
-        for (ui64 value = 1; foundIds < ids.size(); ++value) {
-            UNIT_ASSERT(value < (1u << 20));
-            const TLogoBlobID id(130, 50024, value);
-            if ((HashCollectionKey(id) & 63) == 0) {
-                ids[foundIds++] = id;
-            }
-        }
+        // The third word participates in equality even when the hashes match.
+        const std::array<TLogoBlobID, 3> ids{
+            TLogoBlobID(130, 50024, 1),
+            TLogoBlobID(130, 50024, (1ULL << 32) | 1),
+            TLogoBlobID(130, 50024, 3),
+        };
+        UNIT_ASSERT_VALUES_EQUAL(HashCollectionKey(ids[0]), HashCollectionKey(ids[1]));
+        UNIT_ASSERT_VALUES_EQUAL(HashCollectionKey(ids[0]), HashCollectionKey(ids[2]));
         auto first = MakeReviewRetainedCollection(fixture, ids[0]);
         TTestCacheCollectionRef result;
         UNIT_ASSERT(fixture.Cache->Find(ids[1], result) == ECacheResultStatus::Miss);
@@ -11407,7 +11406,7 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         TLogoBlobID missingCollectionId;
         for (ui64 value = 1; !missingCollectionId; ++value) {
             UNIT_ASSERT(value < (1u << 20));
-            const TLogoBlobID id(111, 50022, value);
+            const TLogoBlobID id(111, 50022 + value, 1);
             if ((HashCollectionKey(id) & mask) == splitBit) {
                 if (!collectionId) {
                     collectionId = id;

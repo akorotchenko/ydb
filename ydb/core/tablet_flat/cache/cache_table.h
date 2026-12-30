@@ -387,8 +387,7 @@ Y_FORCE_INLINE ui32 HashPageKey(TCollectionCacheItem collection, ui64 offset) no
 
 Y_FORCE_INLINE ui32 HashCollectionKey(const TLogoBlobID& id) noexcept {
     const ui64* words = id.GetRaw();
-    const ui64 hash = NDetail::HashCacheKeyWord(words[0], words[1]);
-    return NDetail::FinishCacheKeyHash(NDetail::HashCacheKeyWord(hash, words[2]));
+    return NDetail::FinishCacheKeyHash(NDetail::HashCacheKeyWord(words[0], words[1]));
 }
 
 // The caller owns a fresh handle or has observed its current generation before rewriting its key
