@@ -360,34 +360,21 @@ using TCacheTable = TCacheTableImpl<>;
 
 // Inline implementations
 
-namespace NDetail {
-
-Y_FORCE_INLINE ui64 HashCacheKeyWord(ui64 hash, ui64 value) noexcept {
-    hash ^= 0x9E3779B97F4A7C15ULL + value;
-    hash ^= hash >> 30;
-    hash *= 0xBF58476D1CE4E5B9ULL;
-    hash ^= hash >> 27;
-    hash *= 0x94D049BB133111EBULL;
-    hash ^= hash >> 31;
-    return hash;
-}
-
-Y_FORCE_INLINE ui32 FinishCacheKeyHash(ui64 hash) noexcept {
-    return static_cast<ui32>(hash ^ (hash >> 32));
-}
-
-} // namespace NDetail
-
 Y_FORCE_INLINE ui32 HashPageKey(TCollectionCacheItem collection, ui64 offset) noexcept {
     ui64 hash = offset + std::rotl(collection.Raw(), 32);
     hash ^= hash >> 32;
     hash *= 0xD6E8FEB86659FD93ULL;
-    return NDetail::FinishCacheKeyHash(hash);
+    return static_cast<ui32>(hash ^ (hash >> 32));
 }
 
 Y_FORCE_INLINE ui32 HashCollectionKey(const TLogoBlobID& id) noexcept {
     const ui64* words = id.GetRaw();
-    return NDetail::FinishCacheKeyHash(NDetail::HashCacheKeyWord(words[0], words[1]));
+    ui64 hash = words[0] * 0xBF58476D1CE4E5B9ULL
+        + std::rotl(words[1], 16) * 0x94D049BB133111EBULL
+        + words[2];
+    hash ^= hash >> 32;
+    hash *= 0xD6E8FEB86659FD93ULL;
+    return static_cast<ui32>(hash ^ (hash >> 32));
 }
 
 // The caller owns a fresh handle or has observed its current generation before rewriting its key
