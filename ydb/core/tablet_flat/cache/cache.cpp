@@ -1229,7 +1229,7 @@ bool TCache::FindOrInsertBatch(
         }
         spares.reserve(requests.size());
         for (size_t i = 0; i < requests.size(); ++i) {
-            const auto spare = cacheOp.Items().AllocateForPreload();
+            const auto spare = cacheOp.Items().AllocateAvailable();
             if (spare.IsNull()) {
                 return false;
             }

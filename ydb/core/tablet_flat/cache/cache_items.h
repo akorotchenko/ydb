@@ -143,6 +143,7 @@ private:
     // Allocation
     ui32 TakeSpareHandle(TSpaceOperation& spaceOp) noexcept;
     ui32 TryAllocateAvailableHandle(TSpaceOperation& spaceOp) noexcept;
+    ui32 TryReclaimSpareHandle(TSpaceOperation& spaceOp) noexcept;
     ui32 TryAllocateHandle(TSpaceOperation& spaceOp) noexcept;
     TCacheItem Allocate(TSpaceOperation& spaceOp, ui32 index) noexcept;
     TCacheItem Allocate(TSpaceOperation& spaceOp) noexcept;
@@ -269,6 +270,11 @@ public:
 
     Y_FORCE_INLINE TCacheItem Allocate() noexcept {
         return Cache().Items().Allocate(SpaceOp_);
+    }
+
+    Y_FORCE_INLINE TCacheItem AllocateAvailable() noexcept {
+        auto& items = Cache().Items();
+        return items.Allocate(SpaceOp_, items.TryAllocateAvailableHandle(SpaceOp_));
     }
 
     Y_FORCE_INLINE TCacheItem AllocateForPreload() noexcept {

@@ -5989,6 +5989,31 @@ Y_UNIT_TEST_SUITE(TCacheTableTest) {
         UNIT_ASSERT_VALUES_EQUAL(observation.Notifications, 1);
     }
 
+    Y_UNIT_TEST(HandlePressureReclaimsColdBeforeForeignSpare) {
+        TFixture fixture(5, 2);
+        auto& cache = *fixture.Cache;
+        TCacheTestAccess::ShrinkHotToMinimum(cache);
+        SeedWorkerSpare(cache, 0);
+        const ui64 spare = TCacheTestAccess::SpareItem(cache, 0);
+        UNIT_ASSERT(spare);
+        const auto collection = MakeCollectionCacheItem(47, 48);
+        const auto page = InsertReadyPage(cache, TCacheKey::Page(collection, 0));
+        UNIT_ASSERT(TCacheTestAccess::EvictFromHot(cache, page));
+        auto held = AllocateAvailableHandleCandidates(cache);
+        Y_DEFER {
+            for (const auto item : held) {
+                TCacheTestAccess::DiscardCandidate(cache, item);
+            }
+        };
+        UNIT_ASSERT_VALUES_EQUAL(TCacheTestAccess::FreeCount(cache), 0);
+        const auto claimed =
+            AllocateCollection(cache, TCacheKey::Collection(TLogoBlobID(229, 230, 1)));
+        UNIT_ASSERT(claimed);
+        held.push_back(claimed);
+        UNIT_ASSERT_VALUES_EQUAL(claimed.Index(), page.Index());
+        UNIT_ASSERT_VALUES_EQUAL(TCacheTestAccess::SpareItem(cache, 0), spare);
+    }
+
     Y_UNIT_TEST(HandlePressureReclaimsForeignSpare) {
         CheckForeignSpareRecovery(false);
     }

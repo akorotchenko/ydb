@@ -223,9 +223,11 @@ ui32 TCacheItems<TTraits>::TryAllocateAvailableHandle(TSpaceOperation& spaceOp) 
     if (const ui32 index = TakeSpareHandle(spaceOp)) {
         return index;
     }
-    if (const ui32 index = spaceOp.TryAllocateHandle()) {
-        return index;
-    }
+    return spaceOp.TryAllocateHandle();
+}
+
+template <class TTraits>
+ui32 TCacheItems<TTraits>::TryReclaimSpareHandle(TSpaceOperation& spaceOp) noexcept {
     if (spaceOp.ReclaimSpareHandle()) {
         Cache().NotifyResourcesAvailable();
         return spaceOp.TryAllocateHandle();
@@ -253,19 +255,16 @@ ui32 TCacheItems<TTraits>::TryAllocateHandle(TSpaceOperation& spaceOp) noexcept 
                 || evictionOp.ReclaimCold(ECacheTier::InMemory)
                 || progress;
         }
-        if (const ui32 index = TakeSpareHandle(spaceOp)) {
-            return index;
-        }
-        if (const ui32 index = spaceOp.TryAllocateHandle()) {
+        if (const ui32 index = TryAllocateAvailableHandle(spaceOp)) {
             return index;
         }
         if (!progress) {
-            return 0;
+            return TryReclaimSpareHandle(spaceOp);
         }
         Cache().InvokeHook(ECacheHookPoint::AfterAdmissionReclaimStep, TCacheItem{});
     }
     Cache().NotifyResourcesAvailable();
-    return 0;
+    return TryReclaimSpareHandle(spaceOp);
 }
 
 template <class TTraits>
@@ -288,7 +287,10 @@ TCacheItem TCacheItems<TTraits>::Allocate(TSpaceOperation& spaceOp) noexcept {
 
 template <class TTraits>
 TCacheItem TCacheItems<TTraits>::AllocateForPreload(TSpaceOperation& spaceOp) noexcept {
-    return Allocate(spaceOp, TryAllocateAvailableHandle(spaceOp));
+    if (const ui32 index = TryAllocateAvailableHandle(spaceOp)) {
+        return Allocate(spaceOp, index);
+    }
+    return Allocate(spaceOp, TryReclaimSpareHandle(spaceOp));
 }
 
 template <class TTraits>

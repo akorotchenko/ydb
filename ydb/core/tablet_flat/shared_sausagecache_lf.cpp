@@ -1575,7 +1575,7 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
                 return false;
             }
             progress =
-                (!handlesReady && Cache->ReclaimSpareHandle()) || Cache->ReclaimForAdmission(bytes);
+                Cache->ReclaimForAdmission(bytes) || (!handlesReady && Cache->ReclaimSpareHandle());
         }
     }
 
@@ -1635,6 +1635,7 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
             CollectionLoads->Pump(*Cache);
         }
         const size_t count = ResourceWaits.size();
+        bool retryDemand = false;
         // Demand promotion during admission can remove another waiting entry
         for (size_t index = 0; index < count && !ResourceWaits.empty(); ++index) {
             auto waiting = std::move(ResourceWaits.front());
@@ -1662,8 +1663,12 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
                 if ((demand || PrepareAdmission(*waiting)) && TryAdmitPages(*waiting)) {
                     continue;
                 }
-                if (demand && !Cache->AvailableHandleCount() && !Cache->ReclaimSpareHandle()) {
-                    Cache->ReclaimForAdmission(0);
+                if (demand && !Cache->AvailableHandleCount()) {
+                    if (Cache->ReclaimForAdmission(0)) {
+                        retryDemand = true;
+                    } else {
+                        Cache->ReclaimSpareHandle();
+                    }
                 }
                 if (RestartBlockedWalk(*waiting)) {
                     TryAdmitPages(*waiting);
@@ -1714,6 +1719,9 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>,
                     }
                 }
             }
+        }
+        if (retryDemand && !ResourceWaits.empty()) {
+            Send(SelfId(), new TEvResourcesAvailable);
         }
         if (ResourceWaits.empty()
             && PseudoPublishWaits.empty()
