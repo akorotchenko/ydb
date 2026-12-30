@@ -482,8 +482,8 @@ Y_UNIT_TEST_SUITE(TCacheHotLayoutTest) {
         auto a = first.MakeColdRing();
         auto b = second.MakeColdRing();
         UNIT_ASSERT(TCacheSpaceTestAccess::RingCursors(a) == TCacheSpaceTestAccess::RingCursors(b));
-        UNIT_ASSERT_VALUES_EQUAL(a.PutAndPop(33), 0);
-        UNIT_ASSERT_VALUES_EQUAL(b.PutAndPop(44), 0);
+        UNIT_ASSERT_VALUES_EQUAL(a.PutCold(33), 0);
+        UNIT_ASSERT_VALUES_EQUAL(b.PutCold(44), 0);
         UNIT_ASSERT_VALUES_EQUAL(a.Pop(), 33);
         UNIT_ASSERT_VALUES_EQUAL(b.Pop(), 44);
     }
